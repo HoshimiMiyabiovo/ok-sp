@@ -13,6 +13,9 @@ configs/_ok.json
 configs/devices.json
 configs/Notification.json
 configs/*Task.json
+# ok-script Qt 窗口/日志页面状态（运行时生成，非任务配置）
+configs/*_window.json
+configs/tasks_page.json
 # 借鉴机制层的待核验账本：结果不明时保留，含页面状态，人工核对后删除
 configs/daily-pending.json
 # 自定义队伍战斗代码包（个人轴，按需另备份/分享）
@@ -59,5 +62,6 @@ desktop.ini
 *.rar
 *.log
 .dsh-tmp/
+.temp/
 *.orig
 *.rej

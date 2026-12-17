@@ -536,9 +536,11 @@ class TitleIdleAndUpdateDialogTest(unittest.TestCase):
         interaction.capture.get_abs_cords = mock.Mock(return_value=(1100, 800))
         task._executor = SimpleNamespace(interaction=interaction)
         with mock.patch.object(task, "_ensure_foreground") as fg, \
+                mock.patch.object(task, "_authorize_input") as auth, \
                 mock.patch("tasks.launcher.pynput_slow_click") as slow:
             task._slow_click_box(self.confirm)
         fg.assert_called_once()
+        auth.assert_called_once()
         interaction.capture.get_abs_cords.assert_called_once_with(964, 713)
         slow.assert_called_once_with(1100, 800, hold=GAME_DIALOG_HOLD_SEC)
 
@@ -546,6 +548,7 @@ class TitleIdleAndUpdateDialogTest(unittest.TestCase):
         task = FakeLauncher()
         task._executor = SimpleNamespace(interaction=SimpleNamespace(capture=None))
         with mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "_authorize_input"), \
                 mock.patch.object(task, "click") as click:
             task._slow_click_box(self.confirm)
         click.assert_called_once_with(964, 713, down_time=GAME_DIALOG_HOLD_SEC, after_sleep=1)

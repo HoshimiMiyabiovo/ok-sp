@@ -60,6 +60,7 @@ class TodoDailyTask(MailClaimMixin, GameTaskBase):
         if not is_admin():
             raise TaskDisabledException(
                 "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
+        self._assert_claim_journal_clear()
         self._attach_game()
         self._ensure_main_world()
         self._open_todo_page()
@@ -189,12 +190,28 @@ class TodoDailyTask(MailClaimMixin, GameTaskBase):
             box = max(boxes, key=lambda b: b.y)
             self.log_info(f"点击领取: {box.name} {box}")
             self._ensure_foreground()
-            self.click(box, after_sleep=ESC_SETTLE_SEC)
+            token = self._begin_claim(
+                module_id="todo_daily",
+                action_id=f"claim_{claimed + 1}",
+                expected_page=CITY_TAB_TEXT,
+                target_key=f"{box.name}@{round(box.x)},{round(box.y)}",
+                expected_effect=f"点击后「{CLAIM_TEXT}」按钮数量由 {len(boxes)} 减少",
+            )
+            try:
+                self.click(box, after_sleep=ESC_SETTLE_SEC)
+            except Exception:
+                self._mark_claim_uncertain(token, "点击「领取」过程中抛出异常，结果未知")
+                raise
             if not self._wait_claim_count_below(len(boxes)):
+                self._mark_claim_uncertain(
+                    token,
+                    f"点击「{CLAIM_TEXT}」后 {self._ui_timeout()}s 内按钮数量未低于 {len(boxes)}")
                 self._fail_with_evidence(
                     f"点击「{CLAIM_TEXT}」后按钮没有消失（点击前有 {len(boxes)} 个，"
                     f"等待 {self._ui_timeout()}s 数量未减少）",
                     "daily_claim_failed")
+            self._confirm_claim(
+                token, f"点击后「{CLAIM_TEXT}」按钮数量由 {len(boxes)} 减少")
             claimed += 1
             self.log_info(f"已领取第 {claimed} 项")
 

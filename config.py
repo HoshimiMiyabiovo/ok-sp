@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 
 from tasks.combat.hotkeys import make_combat_hotkey_option
+from tasks.wgc_compat import install as install_wgc_compat
 
 ROOT = Path(__file__).resolve().parent
 
@@ -49,6 +50,10 @@ def reset_saved_device_interaction(config_folder: Path):
 
 
 reset_saved_device_interaction(ROOT / "configs")
+
+# ok-script 3.0.13 把 WGC 可用性误绑到无边框功能版本（20348）：在 Windows 10
+# 19041–20347 上补一个激活探针，避免 WGC 被静默禁用；区间外/非 Windows 是 no-op。
+install_wgc_compat()
 
 config = {
     "version": version,

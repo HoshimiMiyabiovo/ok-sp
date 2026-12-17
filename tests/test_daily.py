@@ -14,6 +14,7 @@ from ok import TaskDisabledException
 from tasks.daily import (
     CITY_TAB_TEXT, CLAIM_TEXT, ESC_MENU_ENTRY_TEXT, TodoDailyTask,
 )
+from tasks.framework.journal import PendingOperationError
 
 
 class FakeExecutor:
@@ -24,6 +25,41 @@ class FakeExecutor:
         self.check_enabled_calls += 1
 
 
+class FakeJournal:
+    """内存账本：记录 begin/confirm/uncertain，单测不落 configs/ 文件。"""
+
+    path = "memory"
+
+    def __init__(self):
+        self.pending = None
+        self.calls = []
+
+    def has_pending(self):
+        return self.pending is not None
+
+    def pending_message(self):
+        return "存在未核验记录" if self.pending is not None else ""
+
+    def assert_clear(self):
+        if self.pending is not None:
+            raise PendingOperationError("存在未核验记录")
+
+    def begin(self, plan):
+        self.assert_clear()
+        self.pending = plan
+        self.calls.append(("begin", plan.module_id, plan.action_id))
+        return "token"
+
+    def confirm(self, token, evidence=""):
+        if token != "token" or not str(evidence).strip():
+            raise PendingOperationError("回执不匹配或缺少证据")
+        self.pending = None
+        self.calls.append(("confirm", evidence))
+
+    def mark_uncertain(self, token, reason):
+        self.calls.append(("uncertain", reason))
+
+
 class FakeDaily(TodoDailyTask):
     """绕过 BaseTask.__init__（它会拉起运行时），只保留被测方法要用的字段。"""
 
@@ -31,6 +67,7 @@ class FakeDaily(TodoDailyTask):
         self.config = dict(config or {})
         self._executor = FakeExecutor()
         self.logs = []
+        self._claim_journal_override = FakeJournal()
 
     def log_info(self, message):
         self.logs.append(str(message))
@@ -73,7 +110,7 @@ class MainWorldTest(unittest.TestCase):
                 task._ensure_main_world()
         self.assertIn("必须从主世界开始", str(ctx.exception))
         shot.assert_called_once_with("daily_not_main_world")
-        ocr.assert_called_once_with(log=True)
+        ocr.assert_called_once_with(log=False)
 
     def test_ensure_main_world_skips_when_features_empty(self):
         task = FakeDaily()

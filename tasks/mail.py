@@ -162,6 +162,7 @@ class MailClaimMixin:
 
     def _claim_all_mails(self):
         self._foreground_frame()
+        self._assert_claim_journal_clear()
         if not self._is_mail_page():
             self._fail_with_evidence(
                 f"准备领取时不在邮件页（「{'」「'.join(MAIL_PAGE_MARKER_TEXTS)}」「{MAIL_TITLE_TEXT}」"
@@ -170,11 +171,28 @@ class MailClaimMixin:
         button = max(boxes, key=lambda b: b.y)
         self.log_info(f"点击「{CLAIM_ALL_TEXT}」: {button.name} {button}")
         self._ensure_foreground()
-        self.click(button, after_sleep=ESC_SETTLE_SEC)
+        token = self._begin_claim(
+            module_id="mail_daily",
+            action_id="claim_all",
+            expected_page=MAIL_TITLE_TEXT,
+            target_key=f"{button.name}@{round(button.x)},{round(button.y)}",
+            expected_effect=(
+                f"点击「{CLAIM_ALL_TEXT}」后出现确认框/结果提示或「{CLAIM_REWARD_TEXT}」浮层"),
+        )
+        try:
+            self.click(button, after_sleep=ESC_SETTLE_SEC)
+        except Exception:
+            self._mark_claim_uncertain(token, f"点击「{CLAIM_ALL_TEXT}」过程中抛出异常，结果未知")
+            raise
         result = self._wait_claim_result()
         if result:
             self.log_info(f"「{CLAIM_ALL_TEXT}」已点，领取结果标记：{result}")
+            self._confirm_claim(token, f"点击后识别到领取结果标记：{result}")
         elif self._cfg_bool("Require Claim Confirmation", False):
+            self._mark_claim_uncertain(
+                token,
+                f"点击「{CLAIM_ALL_TEXT}」后 {self._cfg_int('Claim Wait Seconds', CLAIM_WAIT_SEC)}s 内"
+                "未识别到确认框/结果提示/奖励浮层")
             self._fail_with_evidence(
                 f"点击「{CLAIM_ALL_TEXT}」后 {self._cfg_int('Claim Wait Seconds', CLAIM_WAIT_SEC)}s 内"
                 f"没识别到确认框（{'/'.join(CLAIM_CONFIRM_TEXTS)}）、结果提示"
@@ -187,8 +205,17 @@ class MailClaimMixin:
         if result == "reward":
             self._close_reward_overlay()
         if not self._wait_mail_page(timeout=5):
+            if not result and not self._cfg_bool("Require Claim Confirmation", False):
+                self._mark_claim_uncertain(token, "默认口径未识别到结果提示，且未确认仍在邮件页")
             self._fail_with_evidence(
                 f"点击「{CLAIM_ALL_TEXT}」后不再停在邮件页", "mail_claim_left_page")
+        if not result and not self._cfg_bool("Require Claim Confirmation", False):
+            # 2026-12-17 实机：当天已领完再点「领取全部」不会弹任何结果（领取全部幂等）。
+            # 为了不把每天正常无邮件的情况锁死，默认口径以「点击后确认仍停在邮件页」作为
+            # 可观察终态放行；需要严格「必须有回执才清除」时打开 Require Claim Confirmation。
+            self._confirm_claim(
+                token,
+                f"点击「{CLAIM_ALL_TEXT}」后未出现结果提示，确认仍停在邮件页（默认口径：已领完/空邮件，操作幂等）")
 
     def _close_reward_overlay(self):
         """关掉「领取全部」后的「已获得」奖励浮层：点底部「点击空白区域关闭」提示处。"""
@@ -299,6 +326,7 @@ class MailDailyTask(MailClaimMixin, GameTaskBase):
         if not is_admin():
             raise TaskDisabledException(
                 "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
+        self._assert_claim_journal_clear()
         self._attach_game()
         self._ensure_main_world("邮箱领取", "mail_not_main_world")
         self._claim_mail_rewards()

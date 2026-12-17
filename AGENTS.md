@@ -64,8 +64,32 @@
   还在「正在编译着色器」等加载页，既没有标题页文案也没有主世界 HUD；旧实现 `optional=True` 一见
   没有标题页就返回 False，接着 60s 主世界确认直接超时失败。现在 `_handle_title_screen(optional=True)`
   先 `_main_world_confirmed()`（主世界 HUD 全命中才快速跳过），否则照常等标题页/待唤醒菜单/更新弹窗
-  直到 `Title Screen Timeout`；`_enter_game` 里点过标题页（`title_handled=True`）按新启动给 300s
-  主世界预算，只有快速跳过才用 60s。
+直到 `Title Screen Timeout`；`_enter_game` 里点过标题页（`title_handled=True`）按新启动给 300s
+主世界预算，只有快速跳过才用 60s。
+
+## 输入守卫、待核验账本与隐私（2026-12-18）
+
+- 所有游戏内/启动器输入必须经过 `GameTaskBase` 的输入守卫（`_authorize_input` / `click` /
+  `send_key` / `send_key_down`；启动器 `pynput_slow_click` 前也要先 `_authorize_input`）：任务未停止/未暂停、
+  窗口在前台、窗口句柄+PID+客户区尺寸与 `_capture_window_identity()` 记录一致、用户未按 Ctrl/Alt/Shift/Win
+  或鼠标键。任何一项无法确认都抛 `TaskDisabledException` 拒绝输入；`send_key_up` 故意不拦截，保证能松开按键。
+  不许绕过 `_authorize_input` 直接用裸 pynput/框架 interaction 发输入。
+- 领取/消耗动作必须接 `ActionJournal`（`tasks/framework/journal.py` → `configs/daily-pending.json`）：
+  `TodoDailyTask` 每次「领取」、`MailDailyTask`「领取全部」、`StaminaTask`「进入历练」点击前 `_begin_claim`
+  写 pending，画面确认回执后 `_confirm_claim`，失败/异常 `_mark_claim_uncertain` 保留。存在 pending（含损坏
+  文件）时三个任务在 attach/输入前就拒绝；清除只靠人工核对到账后删文件，脚本不自动清除。邮箱默认口径见
+  README（无回执但仍停在邮件页按幂等放行；`Require Claim Confirmation=true` 时无回执保留 pending 并失败）。
+- 保存截图必须经 `GameTaskBase.screenshot` 的 `mask_private_frame`（左下 UID/延迟、左上头像/昵称、右上账号区；
+  识别帧不变）；失败取证的 OCR 文本用 `scrub_text` 写日志；新增诊断输出也要先脱敏。
+  `tools/check_hygiene.py` 是仓库隐私门禁（CI 跑 `--history`）：不要提交本机绝对路径、`C:\Users`、UID 标签
+  或超限大图；`ok_templates/`、`assets/templates/` 是有意入库的脱敏模板白名单。
+- 启动链：僵尸客户端进程默认只检测并明确报错（`Clean Zombie Processes` 默认 `False`，打开才终止）；
+  发现多个有效游戏窗口直接停止；`Allow TapTap Shortcut` 只在官方启动器路径无法解析且未配置 `Launcher Path`
+  时兜底；`Manual Action Texts` 默认留空，不许凭猜测填写登录/验证码/协议文案（先实机截图取证）。
+- WGC Win10 探针 `tasks/wgc_compat.py` 由 `config.py` 导入时安装（ok-script 3.0.13 把 WGC 误绑到 20348），
+  不要删或绕过。
+- 模板匹配：`GameTaskBase.find_feature` 原始匹配命中必须原样返回（不改阈值/坐标）；只有未命中才允许
+  `tasks/robust_vision.py` 的 0.9–1.1 缩放 + 灰度 DoG 兜底；新增模板补原路径/退化/负例测试。
 
 ## 反作弊（红线）
 
@@ -197,6 +221,10 @@
   半能量帧 `combat_hud_energy_partial.png` 与空能量帧（`combat_hud_full_ammo.png`/`daily_training_combat.png`）
   及脱战/主世界做负样本。
 - 跑法：`.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v`。
+  新增安全测试：`test_input_guard.py` / `test_privacy.py` / `test_process_guard.py` / `test_claim_guard.py` /
+  `test_launcher_safety.py` / `test_taptap.py` / `test_wgc_compat.py` / `test_robust_vision.py` / `test_hygiene.py`；
+  全量测试需保持离线、不向真实游戏发输入。CI（`.github/workflows/test.yml`）在 windows-latest + Python 3.12
+  跑全量离线测试 + `tools/check_hygiene.py --history`。新页面实机验证按 `docs/validation.md` 的验证单记录。
 
 ## 借鉴机制层与页面骨架（2026-12-17，默认禁用）
 
@@ -207,11 +235,10 @@
 - **红线不变**：页面骨架默认 `启用Xxx=False`、`evidence=PLANNED`，坐标配置项留空就拒绝点击；
   编排器只自动执行实机验证过的模块，未取证模块标 NOT_IMPLEMENTED 且不发输入。不许为了「跑通」
   把默认证据等级调高、猜坐标或放宽回执判定。
-- `configs/daily-pending.json` 是 pending 账本（gitignore 未显式列，但 `configs/*Task.json`
-  与运行时状态都不入库：**补一条 .gitignore 忽略它**）。只要该文件存在，任何模块都不得自动
+- `configs/daily-pending.json` 是 pending 账本（已在 `.gitignore` 中忽略）。只要该文件存在，任何模块都不得自动
   输入；清除是人工核对后删文件，脚本永不自动绕过。
 - 判定规则与机制层的单测在 `tests/test_borrowed.py`（19 个），用 `os.makedirs` 自建临时目录
-  （避开沙箱 mkdtemp 的 0700 坑）；全量 `unittest discover` 251 个测试通过。
+  （避开沙箱 mkdtemp 的 0700 坑）；全量 `unittest discover` 当前 373 个测试通过。
 - 要启用某模块按校准顺序：确认 ACE 口径 → 实机截图夹具 → 补坐标/文案配置 → 单模块手跑 →
   调高证据等级/开关。骨架只保证「结构正确、回执可核、失败不重试」，不等于拿来即跑。
 

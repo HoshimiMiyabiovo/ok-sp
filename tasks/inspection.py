@@ -22,6 +22,7 @@ from ok.util.process import is_admin
 
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import GameTaskBase
+from tasks.privacy import scrub_text
 
 # 巡检模块名 → 判定该模块页面是否出现所需的 OCR 文案（全部命中才算观察到）。
 # 文案来自本工程已取证页面；新页面要先补 ok_templates 夹具再往这里加。
@@ -78,7 +79,7 @@ class ScreenReadTask(GameTaskBase):
         if self.config.get("同时预览截图", True):
             self.screenshot("inspection_screen")
         # 只读展示；不把 OCR 结果写入任何状态判定。
-        self.info_set("识别文字（仅供核对，观察到≠已完成）", "\n".join(texts) or "未识别到文字")
+        self.info_set("识别文字（仅供核对，观察到≠已完成）", scrub_text("\n".join(texts)) or "未识别到文字")
         self.log_info(f"只读 OCR 完成，共 {len(texts)} 个文字块；未发送任何输入。")
 
 

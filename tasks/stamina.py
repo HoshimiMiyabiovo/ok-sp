@@ -65,6 +65,7 @@ class StaminaTask(GameTaskBase):
         if not is_admin():
             raise TaskDisabledException(
                 "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
+        self._assert_claim_journal_clear()
         self._attach_game()
         self._ensure_main_world("清体力", "stamina_not_main_world")
         self._open_training_tab()
@@ -284,11 +285,25 @@ class StaminaTask(GameTaskBase):
         button = max(boxes, key=lambda b: b.y)
         self.log_info(f"点击「{ENTER_DUNGEON_TEXT}」: {button}")
         self._ensure_foreground()
-        self.click(button, after_sleep=ESC_SETTLE_SEC)
+        token = self._begin_claim(
+            module_id="stamina",
+            action_id="enter_dungeon",
+            expected_page=TRAINING_DUNGEON_TEXT,
+            target_key=f"{button.name}@{round(button.x)},{round(button.y)}",
+            expected_effect=f"点击「{ENTER_DUNGEON_TEXT}」后识别到副本内 HUD「{COMBAT_MARKER_TEXT}」",
+        )
+        try:
+            self.click(button, after_sleep=ESC_SETTLE_SEC)
+        except Exception:
+            self._mark_claim_uncertain(token, f"点击「{ENTER_DUNGEON_TEXT}」过程中抛出异常，结果未知")
+            raise
         if not self._wait_combat_started():
+            self._mark_claim_uncertain(
+                token, f"点击「{ENTER_DUNGEON_TEXT}」后未识别到「{COMBAT_MARKER_TEXT}」")
             self._fail_with_evidence(
                 f"点击「{ENTER_DUNGEON_TEXT}」后未进入副本（未识别到「{COMBAT_MARKER_TEXT}」）",
                 "stamina_enter_failed")
+        self._confirm_claim(token, f"点击后识别到副本内 HUD「{COMBAT_MARKER_TEXT}」")
 
     def _wait_combat_started(self, timeout=None):
         deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)

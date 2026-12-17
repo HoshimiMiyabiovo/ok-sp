@@ -160,6 +160,13 @@ ok-sp/
 ├── configs/                   # GUI 与任务配置（运行时生成，多数不提交）
 ├── configs/custom_teams/      # 自定义队伍战斗代码包（个人轴，不提交）
 ├── tasks/launcher.py          # LauncherTask（启动链路）+ AutoStartGameTask（任务前自动拉起）
+├── tasks/game_base.py         # 公共抓帧/输入基类：InputGuard、窗口指纹、ActionJournal 接线、隐私脱敏、模板兜底
+├── tasks/input_guard.py       # 每次输入前的只读守卫（停止/前台/窗口身份/用户按键）
+├── tasks/privacy.py           # 保存截图身份区遮罩 + OCR UID/长数字清洗
+├── tasks/process_guard.py     # 僵尸客户端进程识别/清理（默认只报告，配置打开才结束）
+├── tasks/taptap.py            # TapTap 桌面快捷方式校验与兜底启动
+├── tasks/wgc_compat.py        # Windows 10 19041–20347 的 WGC 激活探针补丁
+├── tasks/robust_vision.py     # 原始匹配优先的亮度/缩放稳健兜底
 ├── tasks/stamina.py           # StaminaTask（清体力：待办事项→历练→实战锻炼→快速移动→开启历练→进入历练）
 ├── tasks/mail.py              # MailClaimMixin + MailDailyTask（邮箱：ESC→邮件图标→领取全部→退回主世界）
 ├── tasks/combat/              # 自动战斗框架（characters / character / char_registry / custom_team / base_task / auto_combat / hotkeys / flash_detector）
@@ -174,6 +181,9 @@ ok-sp/
 ├── ok_templates/              # 整图 + coco_annotations.json（模板源，generate_templates 的输入）
 ├── assets/templates/          # generate_templates 生成的特征切片（运行时用）
 ├── ok_tasks/                  # 自定义脚本任务
+├── tools/check_hygiene.py     # 仓库隐私/大图/本地路径体检（可 --history）
+├── docs/validation.md         # 实机验证单模板与当前状态
+├── .github/workflows/test.yml # CI：离线单测 + 隐私体检
 ├── logs/ screenshots/ cache/  # 运行时产物（不提交）
 └── AGENTS.md                  # 长期约定（提权、交互、ACE、取证与测试）
 ```
@@ -205,6 +215,12 @@ ok-sp/
 - **Main World Threshold**：多特征同时命中的阈值（默认 0.70）。
 - **Launcher UI Timeout / Game Start Timeout / Title Screen Timeout**：等界面 180s、等客户端 900s
   （可能先下热更）、等标题页 300s。
+- **Clean Zombie Processes**：默认 `False`。检测到无可见窗口/无响应且 1 秒 CPU 增量 < 5ms 的旧
+  客户端时，默认直接报错提示手动结束；打开后才强制结束该进程。
+- **Allow TapTap Shortcut**：默认开。官方启动器路径找不到时，校验桌面 `白银之城.url` 并发送
+  TapTap 启动请求（登录/验证码/更新仍手动完成）。
+- **Manual Action Texts / Manual Action Timeout**：默认留空 / 600s。填入实机登录/验证码/协议页的
+  OCR 文案后，识别到这些页面会等待人工处理，而不是按普通 180s 超时失败；默认留空，不猜文案。
 
 `TodoDailyTask` 沿用 `Main World Features` / `Main World Threshold`，另有 `UI Timeout`（每步等待，
 默认 15s）与 `Max Claims`（单次最多领取数，默认 20，防止按钮不消失时死循环），配置落
@@ -229,6 +245,10 @@ ok-sp/
   `CLAIM_NOTICE_TEXTS` 提示记为已确认；都没有时默认只记日志继续（不判成功），把
   `Require Claim Confirmation` 打开则改为失败取证。
 - `TodoDailyTask` 的 `Claim Mail`（默认开）决定这一项日常要不要顺带做邮箱领取。
+- `TodoDailyTask` / `MailDailyTask` / `StaminaTask` 已接入 `ActionJournal`（`configs/daily-pending.json`）：
+  点击前写 pending，画面确认回执后才清除；回执不明或异常会保留 pending，下一次运行在 attach/输入前
+  就被拦住。结果不明时人工核对后删除该文件才能继续。邮箱在默认口径下「点击后未弹结果但仍停在
+  邮件页」按已领完/空邮件放行（领取全部幂等）；开启 `Require Claim Confirmation` 后无回执即失败并保留 pending。
 
 ## 自动战斗框架（2026-12-16，仿 ok-ww，默认关闭）
 
@@ -347,7 +367,7 @@ ok-sp/
 
 ## 借鉴机制层与页面骨架（2026-12-17）
 
-参考另外三个第三方白银之城 ok-script 项目（Xicheng-Z/ok-sp、yibo/ok-spa、Els00Qan/ok-sp）
+参考另外三个第三方白银之城 ok-script 项目（Xicheng-Z/ok-sp、yiboTvT/ok-spa、Els00Qan/ok-sp）
 的实现思路，补了一套**可离线测试的安全机制 + 页面骨架**。只借鉴设计口径，不搬它们的坐标/模板
 （那是各自实机取的，直接照搬违反本工程「不猜坐标」红线）。
 
@@ -369,11 +389,34 @@ ok-sp/
 **页面骨架**（`tasks/flow_modules*.py`）：地产收益 / 活动签到 / 漫游足迹 / 侦探行令 / 咖啡工坊 /
 红藤秘弈 / 希尔伯特旅馆，全部**默认禁用**。坐标项（如 `Estate Income Point`）留空就拒绝点击；
 `evidence=PLANNED` 保证编排器不会自动启用。判定规则有 19 个离线单测（`tests/test_borrowed.py`），
-全量 `unittest discover` 251 个测试通过。
+全量 `unittest discover` 373 个测试通过。
 
 **要真正启用某模块**：确认 ACE 口径 → 实机截图补 `ok_templates/` 夹具 → 把坐标写进
 `configs/<Task>.json`（不入库）→ 单独手跑验证 → 最后才调高证据等级/打开开关。这份骨架解决的
 是「结构正确、回执可核、失败不重试」，不是「拿来即跑的日常」。
+
+## 安全、隐私与工程守卫（2026-12-18）
+
+- **输入守卫**（`tasks/input_guard.py` + `GameTaskBase`）：每次 `click` / `send_key` / `send_key_down`
+  以及启动器 `pynput_slow_click` 前只读检查：任务已停止/暂停、窗口不在前台、窗口句柄/PID/客户区
+  尺寸与绑定不一致、用户正按着 Ctrl/Alt/Shift/Win 或鼠标键。任一无法确认就拒绝输入并抛
+  `TaskDisabledException`；`send_key_up` 不拦截，保证失焦/停止时能松开按键。
+- **待核验账本** `ActionJournal` 已接入 `TodoDailyTask`（每次「领取」）、`MailDailyTask`（「领取全部」）与
+  `StaminaTask`（「进入历练」消耗精力）：点击前写 `configs/daily-pending.json`，画面确认回执才删除；
+  异常/超时/回执不明保留记录并阻止下一次运行。结果不明时人工核对到账后删除该文件；邮箱默认口径见上文。
+- **启动链边界**：识别疑似僵尸 Shipping 进程（无可见窗口/无响应且 1 秒 CPU 增量 < 5ms，且已运行
+  ≥30s）；`Clean Zombie Processes` 默认关，只报错提示，打开才结束进程。发现多个有效游戏窗口时直接停止；
+  官方启动器找不到时用桌面 TapTap 快捷方式兜底（需已核对 `白银之城.url`）；`Manual Action Texts` 配置后
+  登录/验证码/协议页等待人工处理（默认留空，不猜文案）。
+- **隐私**：`GameTaskBase.screenshot` 保存前按比例遮住左下 UID/延迟、左上头像/昵称、右上账号区
+  （识别帧不变）；失败取证的 OCR 文本用 `scrub_text` 清洗 UID 标签与 8 位以上长数字；
+  `tools/check_hygiene.py` 扫描工作区与 git 历史（本地绝对路径 / `C:\Users` / UID / 大图白名单）。
+- **识别兜底**：`find_feature` 先走 ok-script 原始匹配，未命中才用 `tasks/robust_vision.py` 的
+  0.9–1.1 缩放金字塔 + 灰度 DoG 轮廓（逐像素 min 融合，不降阈值）；负例测试防止只有轮廓相似时误过。
+- **WGC**：ok-script 3.0.13 把 WGC 可用性误绑到 20348；`config.py` 导入时安装 `tasks/wgc_compat.py`
+  的 19041–20347 激活探针补丁（区间外 no-op）。
+- **验证与 CI**：实机验证单模板见 `docs/validation.md`；`.github/workflows/test.yml` 在
+  windows-latest + Python 3.12 上跑全量离线单测与隐私体检。
 
 ## 与 game_auto 的集成
 

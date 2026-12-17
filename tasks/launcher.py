@@ -36,6 +36,7 @@ import win32gui
 from ok import BaseTask, TaskDisabledException
 from ok.device.interaction import PynputInteraction
 from ok.util.process import execute, is_admin
+from tasks import process_guard, taptap
 from tasks.game_base import (
     DEFAULT_MAIN_WORLD_FEATURES, GAME_EXE, HEARTBEAT_INTERVAL, GameTaskBase,
 )
@@ -96,6 +97,9 @@ UPDATE_DIALOG_REGION = (0.25, 0.25, 0.75, 0.8)
 GAME_DIALOG_HOLD_SEC = 0.15
 UPDATE_RESTART_TIMEOUT = 180
 MAX_UPDATE_RESTARTS = 3
+# 识别到登录/验证码/协议等需人工处理的页面后，额外给多少秒手动处理（手动文案默认留空，
+# 需用实机截图取证后填进 Manual Action Texts；不猜文案）
+MANUAL_ACTION_TIMEOUT = 600
 
 # 启动器窗口：等进程时按 exe 路径前缀限定在本站安装根，避免命中别的同名程序
 LAUNCHER_CAPTURE_CONFIG = {
@@ -148,7 +152,12 @@ class AutoStartGameTask(BaseTask):
         launcher = self.get_task_by_class(LauncherTask)
         if launcher is None:
             raise TaskDisabledException("启动任务未注册，无法自动拉起游戏")
-        if launcher._find_process(GAME_EXE):
+        try:
+            running = launcher._check_existing_game_process()
+        except Exception:
+            self._abort_pending_tasks()
+            raise
+        if running:
             self.log_info("游戏已在运行，跳过自动拉起")
             return
         self.log_info("未检测到游戏进程，交给启动任务经官方启动器拉起")
@@ -188,6 +197,13 @@ class LauncherTask(GameTaskBase):
             "Launcher UI Timeout": LAUNCHER_UI_TIMEOUT,
             "Game Start Timeout": GAME_START_TIMEOUT,
             "Title Screen Timeout": TITLE_SCREEN_TIMEOUT,
+            # 僵尸进程默认只检测并明确报错；打开后才强制结束（避免误杀正在启动/加载的游戏）
+            "Clean Zombie Processes": False,
+            # 官方启动器路径找不到时尝试桌面「白银之城.url」（TapTap 国服快捷方式）
+            "Allow TapTap Shortcut": True,
+            # 登录/验证码/协议等需人工处理的页面 OCR 文案（/ 或 , 分隔）；默认留空不猜
+            "Manual Action Texts": "",
+            "Manual Action Timeout": MANUAL_ACTION_TIMEOUT,
         })
 
     def run(self):
@@ -195,7 +211,7 @@ class LauncherTask(GameTaskBase):
             raise TaskDisabledException(
                 "白银之城的启动链是提权进程，本程序必须以管理员身份启动才能抓帧/点击"
                 "（右键程序 → 以管理员身份运行）")
-        if self._find_process(self._game_exe()):
+        if self._check_existing_game_process():
             self.log_info("游戏已在运行，直接接管窗口")
             self._attach_game()
             self._enter_game(already_running=True)
@@ -208,10 +224,24 @@ class LauncherTask(GameTaskBase):
     # ---------------- 启动器 ----------------
 
     def _launch_from_launcher(self):
-        if self._find_process(self._game_exe()):
+        if self._check_existing_game_process():
             self.log_info("检测到游戏进程已自行启动，直接接管")
             return
-        self._start_launcher()
+        try:
+            self._start_launcher()
+        except TaskDisabledException as exc:
+            configured = str(self.config.get("Launcher Path") or "").strip()
+            if configured or not self._cfg_bool("Allow TapTap Shortcut", True):
+                raise
+            self.log_info(f"官方启动器不可用（{exc}），尝试桌面 TapTap 快捷方式")
+            self._start_via_tap_tap(exc)
+            self.log_info("已请求 TapTap 启动；登录/验证码/更新请手动完成，等待游戏进程")
+            if not self._wait_process(
+                    self._game_exe(), self._cfg_int("Game Start Timeout", GAME_START_TIMEOUT),
+                    "游戏进程（TapTap 启动）"):
+                self._raise_enter_game_failed(
+                    "TapTap 启动后等待游戏进程超时；请手动完成登录/验证码/更新，或检查 TapTap 快捷方式")
+            return
         if not self._wait_process(
                 LAUNCHER_UI_EXE, self._cfg_int("Launcher UI Timeout", LAUNCHER_UI_TIMEOUT),
                 "启动器界面", exe_path_prefix=self._launcher_root()):
@@ -219,6 +249,7 @@ class LauncherTask(GameTaskBase):
                 "等待启动器界面超时。可能原因：启动器未登录、卡在更新、或 UAC 被拒绝")
         self._ensure_capture(LAUNCHER_CAPTURE_CONFIG)
         self._ensure_real_input()
+        self._capture_window_identity()
         self._click_start_until_game_starts()
 
         self.log_info("等待游戏客户端进程（如有热更会先在启动器里下载）")
@@ -235,6 +266,17 @@ class LauncherTask(GameTaskBase):
         self.log_info(f"启动官方启动器: {launcher_path}")
         if not execute(launcher_path):
             raise TaskDisabledException(f"启动器启动失败: {launcher_path}")
+
+    def _start_via_tap_tap(self, reason):
+        if not self._cfg_bool("Allow TapTap Shortcut", True):
+            raise reason
+        path = taptap.desktop_shortcut_path()
+        self.log_info(f"核对 TapTap 桌面快捷方式: {path}")
+        try:
+            url = taptap.request_launch(path)
+        except Exception as exc:
+            raise TaskDisabledException(f"{reason}；TapTap 兜底也失败: {exc}") from exc
+        self.log_info(f"已向 TapTap 发送启动请求: {url}")
 
     def _resolve_launcher_path(self):
         """按 配置 → 环境变量 → 注册表卸载项 定位安装根的 Launcher.exe。"""
@@ -322,13 +364,22 @@ class LauncherTask(GameTaskBase):
         start = time.time()
         update_seen_at = None
         last_update_log = 0.0
+        manual_deadline = None
+        last_manual_log = 0.0
+        manual_patterns = self._manual_action_patterns()
+        manual_timeout = max(1, self._cfg_int("Manual Action Timeout", MANUAL_ACTION_TIMEOUT))
         texts = self._start_button_texts()
         while True:
             now = time.time()
-            if update_seen_at is None:
+            if manual_deadline is not None:
+                if now >= manual_deadline:
+                    self._raise_enter_game_failed(
+                        f"识别到需要人工处理的登录/验证码/协议提示后，等待 {manual_timeout}s 仍未出现开始按钮")
+            elif update_seen_at is None:
                 if now - start >= timeout:
                     self._raise_enter_game_failed(
-                        f"启动器界面里没找到开始按钮（候选: {'、'.join(texts)}）")
+                        f"启动器界面里没找到开始按钮（候选: {'、'.join(texts)}）。"
+                        "如停在登录/验证码/协议/更新页面，请手动处理，或在任务配置的 Manual Action Texts 填入这些页面的 OCR 文案让任务等待人工处理")
             elif now - update_seen_at >= update_timeout:
                 raise TaskDisabledException(
                     f"启动器更新游戏超过 {update_timeout}s 未完成，请手动确认更新状态")
@@ -359,6 +410,19 @@ class LauncherTask(GameTaskBase):
                 elif now - last_update_log >= HEARTBEAT_INTERVAL:
                     last_update_log = now
                     self.log_info(f"启动器更新进行中，已等待 {int(now - update_seen_at)}s")
+            elif manual_patterns:
+                manual = self._manual_action_detected(manual_patterns)
+                if manual:
+                    if manual_deadline is None:
+                        manual_deadline = now + manual_timeout
+                        last_manual_log = now
+                        self.log_info(
+                            f"识别到需要人工处理的提示「{manual.name}」，等待手动完成后继续"
+                            f"（最长 {manual_timeout}s；不自动点击或输入登录/验证码/协议）")
+                    elif now - last_manual_log >= HEARTBEAT_INTERVAL:
+                        last_manual_log = now
+                        self.log_info(
+                            f"仍在等待人工处理（剩余 {max(0, int(manual_deadline - now))}s）")
             self._safe_sleep(1)
 
     def _wait_game_started(self, timeout):
@@ -389,6 +453,19 @@ class LauncherTask(GameTaskBase):
         except Exception as exc:
             self.log_info(f"检查启动器更新状态失败: {exc}")
             return False
+
+    def _manual_action_patterns(self):
+        raw = str(self.config.get("Manual Action Texts") or "")
+        texts = [part.strip() for part in re.split(r"[/,，、]", raw) if part.strip()]
+        return self._text_patterns(texts)
+
+    def _manual_action_detected(self, patterns):
+        try:
+            boxes = self.ocr(match=patterns, log=False)
+        except Exception as exc:
+            self.log_info(f"检查人工处理提示失败: {exc}")
+            return None
+        return boxes[0] if boxes else None
 
     # ---------------- 进游戏 ----------------
 
@@ -604,6 +681,7 @@ class LauncherTask(GameTaskBase):
         框内坐标经当前截图目标的 get_abs_cords 换算成屏幕绝对坐标（窗口化时带偏移/缩放）。
         """
         self._ensure_foreground()
+        self._authorize_input()
         center_x = int(box.x + box.width / 2)
         center_y = int(box.y + box.height / 2)
         interaction = getattr(self.executor, "interaction", None)
@@ -682,16 +760,53 @@ class LauncherTask(GameTaskBase):
         return str(self.config.get("Game Exe") or GAME_EXE)
 
     def _find_process(self, exe_name, exe_path_prefix=None):
+        matches = self._find_processes(exe_name, exe_path_prefix)
+        return matches[0] if matches else None
+
+    def _find_processes(self, exe_name, exe_path_prefix=None):
+        matches = []
         for process in psutil.process_iter(["name", "exe"]):
             try:
                 if (process.info["name"] or "").lower() != exe_name.lower():
                     continue
                 if exe_path_prefix and not self._exe_under(process, exe_path_prefix):
                     continue
-                return process
+                matches.append(process)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
-        return None
+        return matches
+
+    def _check_existing_game_process(self):
+        """返回仍在运行的游戏进程；先识别/处理僵尸进程，避免把残留僵尸当已运行。"""
+
+        processes = self._find_processes(self._game_exe())
+        if not processes:
+            return None
+        zombies = process_guard.detect_zombie_processes(self._game_exe(), processes=processes)
+        if zombies:
+            self._handle_zombie_processes(zombies)
+            dead = {zombie.pid for zombie in zombies}
+            processes = [p for p in processes if getattr(p, "pid", None) not in dead]
+        return processes[0] if processes else None
+
+    def _handle_zombie_processes(self, zombies):
+        descriptions = "；".join(zombie.describe() for zombie in zombies)
+        if not self._cfg_bool("Clean Zombie Processes", False):
+            raise TaskDisabledException(
+                f"检测到疑似僵尸游戏进程：{descriptions}。这通常是上次退出残留的无窗口进程，"
+                "继续接管只会等到标题页/主世界超时。请先手动结束该进程再运行；"
+                "或在「启动游戏」任务配置里打开 Clean Zombie Processes（默认关闭；开启后只结束"
+                "满足无可见窗口/无响应且 1 秒内 CPU 增量 < 5ms 的旧进程）。")
+        self.log_info(f"检测到疑似僵尸游戏进程（Clean Zombie Processes 已开启）：{descriptions}")
+        failed = []
+        for zombie in zombies:
+            if process_guard.terminate_process(zombie.pid):
+                self.log_info(f"已结束僵尸进程 PID {zombie.pid}")
+            else:
+                failed.append(zombie.pid)
+        if failed:
+            raise TaskDisabledException(
+                f"僵尸游戏进程无法结束（PID {failed}，可能被反作弊驱动锁死或权限不足），请重启电脑后再试")
 
     @staticmethod
     def _exe_under(process, exe_path_prefix):
