@@ -1,0 +1,290 @@
+{
+  "images": [
+    {
+      "id": 1,
+      "file_name": "main_world.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 2,
+      "file_name": "combat_hud.png",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "id": 3,
+      "file_name": "combat_hud_full_ammo.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 4,
+      "file_name": "party_hud.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 5,
+      "file_name": "combat_hud_energy_full.png",
+      "width": 1917,
+      "height": 1079
+    }
+  ],
+  "annotations": [
+    {
+      "id": 1,
+      "image_id": 1,
+      "category_id": 1,
+      "bbox": [
+        322.0,
+        40.0,
+        30.0,
+        31.0
+      ],
+      "area": 930.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 2,
+      "image_id": 1,
+      "category_id": 2,
+      "bbox": [
+        1811.0,
+        91.0,
+        56.0,
+        29.0
+      ],
+      "area": 1624.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 3,
+      "image_id": 1,
+      "category_id": 3,
+      "bbox": [
+        1820.0,
+        1025.0,
+        47.0,
+        27.0
+      ],
+      "area": 1269.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 4,
+      "image_id": 2,
+      "category_id": 4,
+      "bbox": [
+        772.0,
+        994.0,
+        200.0,
+        22.0
+      ],
+      "area": 4400.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 5,
+      "image_id": 2,
+      "category_id": 5,
+      "bbox": [
+        801.0,
+        954.0,
+        38.0,
+        20.0
+      ],
+      "area": 760.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 6,
+      "image_id": 2,
+      "category_id": 6,
+      "bbox": [
+        1768.0,
+        850.0,
+        70.0,
+        62.0
+      ],
+      "area": 4340.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 7,
+      "image_id": 2,
+      "category_id": 7,
+      "bbox": [
+        1651.0,
+        982.0,
+        20.0,
+        18.0
+      ],
+      "area": 360.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 8,
+      "image_id": 3,
+      "category_id": 8,
+      "bbox": [
+        800.0,
+        955.0,
+        109.0,
+        22.0
+      ],
+      "area": 2398.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 9,
+      "image_id": 4,
+      "category_id": 9,
+      "bbox": [
+        166.0,
+        772.0,
+        60.0,
+        60.0
+      ],
+      "area": 3600.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 10,
+      "image_id": 4,
+      "category_id": 10,
+      "bbox": [
+        96.0,
+        876.0,
+        40.0,
+        38.0
+      ],
+      "area": 1520.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 11,
+      "image_id": 4,
+      "category_id": 11,
+      "bbox": [
+        194.0,
+        962.0,
+        52.0,
+        42.0
+      ],
+      "area": 2184.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 12,
+      "image_id": 4,
+      "category_id": 12,
+      "bbox": [
+        284.0,
+        858.0,
+        34.0,
+        38.0
+      ],
+      "area": 1292.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 13,
+      "image_id": 4,
+      "category_id": 13,
+      "bbox": [
+        97.0,
+        923.0,
+        26.0,
+        30.0
+      ],
+      "area": 780.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 14,
+      "image_id": 5,
+      "category_id": 14,
+      "bbox": [
+        786.0,
+        978.0,
+        346.0,
+        14.0
+      ],
+      "area": 4844.0,
+      "iscrowd": 0
+    }
+  ],
+  "categories": [
+    {
+      "id": 1,
+      "name": "main_world_key_h",
+      "supercategory": ""
+    },
+    {
+      "id": 2,
+      "name": "main_world_key_alt",
+      "supercategory": ""
+    },
+    {
+      "id": 3,
+      "name": "main_world_key_tab",
+      "supercategory": ""
+    },
+    {
+      "id": 4,
+      "name": "combat_player_hp_bar",
+      "supercategory": ""
+    },
+    {
+      "id": 5,
+      "name": "combat_player_hp_diamonds",
+      "supercategory": ""
+    },
+    {
+      "id": 6,
+      "name": "combat_skill_e",
+      "supercategory": ""
+    },
+    {
+      "id": 7,
+      "name": "combat_ultimate_q",
+      "supercategory": ""
+    },
+    {
+      "id": 8,
+      "name": "combat_player_ammo_full",
+      "supercategory": ""
+    },
+    {
+      "id": 9,
+      "name": "char_detective",
+      "supercategory": ""
+    },
+    {
+      "id": 10,
+      "name": "char_lorin",
+      "supercategory": ""
+    },
+    {
+      "id": 11,
+      "name": "char_afu",
+      "supercategory": ""
+    },
+    {
+      "id": 12,
+      "name": "char_cordelia",
+      "supercategory": ""
+    },
+    {
+      "id": 13,
+      "name": "party_slot_badge",
+      "supercategory": ""
+    },
+    {
+      "id": 14,
+      "name": "combat_player_energy_full",
+      "supercategory": ""
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+"""阿芙战斗轴：4★ 燃烧·副C（女仆协会第 49 号女仆，霰弹枪 ⇄ 喷火枪）。"""
+
+from __future__ import annotations
+
+import time
+
+from tasks.combat.character import BaseChar
+
+
+class Afu(BaseChar):
+    """阿芙 — 4★ 燃烧·副C（备用弹药 → 零号外壳 → 专属弹药）。
+
+    输出轴依据 docs/silver_palace_combat_rotations.md 3.5：
+    普攻攒备用弹药 → 短按 E 进「零号外壳」连射 → 长按普攻连射攒专属弹药 →
+    满专属后长按普攻 Artless Strike；Q 可在连射间插入，处决提示按 F。
+    备用/专属弹药条、技能 CD、处决提示读屏尚未实机校准：E/Q/F 均以
+    action_available 门控（默认 False 不发键）；普攻与长按左键直接出手。
+    """
+
+    ULTIMATE_TIMEOUT = 0.6
+    SKILL_TIMEOUT = 0.5
+    HEAVY_ATTACK_DURATION = 0.5
+    ATTACK_BURST = 0.35
+    ATTACK_INTERVAL = 0.08
+    SHELL_VOLLEYS = 2
+    ARTLESS_STRIKES = 1
+
+    def do_perform(self):
+        start = time.time()
+        self.check_combat()
+        # 普攻攒备用弹药
+        self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
+        # 短按 E 进「零号外壳」
+        in_shell = False
+        if self.time_left(start) > 0:
+            in_shell = self.click_skill(time_out=self.SKILL_TIMEOUT)
+        if in_shell:
+            # 零号外壳：长按普攻连射，穿插 Q 与处决
+            for _ in range(self.SHELL_VOLLEYS):
+                if self.time_left(start) <= 0:
+                    break
+                self.heavy_attack(self.HEAVY_ATTACK_DURATION)
+                self.try_execute()
+                self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+                self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
+            # 专属弹药满后的长按普攻 Artless Strike
+            for _ in range(self.ARTLESS_STRIKES):
+                if self.time_left(start) <= 0:
+                    break
+                self.heavy_attack(self.HEAVY_ATTACK_DURATION)
+        else:
+            # E 未就绪/被吞：再攒一轮弹药后重试，Q 可用则放
+            self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
+            if self.time_left(start) > 0:
+                self.click_skill(time_out=self.SKILL_TIMEOUT)
+            if self.time_left(start) > 0:
+                self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+        # 绝技收尾（Use Ultimate 门控）
+        if self.time_left(start) > 0:
+            self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+            self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
+        self.switch_next_char()
