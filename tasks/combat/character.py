@@ -248,7 +248,12 @@ class BaseChar:
         return self.send_action_key("parry")
 
     def execute(self) -> bool:
-        """处决（默认 F，敌人晕眩/处决提示出现时使用）；未配置处决键时返回 False。"""
+        """处决（默认 F）：仅当 action_available('execute') 为真（处决提示可见且冷却结束）才按 F。
+
+        2026-12-19 起取消 execute 盲发：识别不到 F 键帽 + 红白圆环提示时不发键；
+        未配置处决键时 send_action_key 返回 False 并告警。"""
+        if not self.action_available("execute"):
+            return False
         return self.send_action_key("execute")
 
     def continues_normal_attack(
@@ -318,7 +323,11 @@ class BaseChar:
                 pressed = True
             if not self.action_available(action):
                 return True
-            self.task.next_frame()
+            frame = self.task.next_frame()
+            poll_flash = getattr(self.task, "poll_flash", None)
+            if callable(poll_flash):
+                poll_flash(frame)
+            self.sleep(0.02)
         if pressed:
             self.logger.warning(f"{self} {action} 按下后仍显示可用（{time_out:.1f}s 超时）")
         return False
@@ -327,12 +336,14 @@ class BaseChar:
         """释放技能并确认生效（默认对应 ok-ww 的 click_resonance）。"""
         return self._press_action("skill", time_out)
 
-    def hold_skill(self, duration: float = 1.0) -> bool:
+    def hold_skill(self, duration: float = 1.0, require_available: bool = True) -> bool:
         """长按 E 战技 duration 秒（部分角色长按 E 为蓄力/第二形态）。
 
-        技能不可用时与 click_skill 一样不发键并返回 False；长按期间不重复确认技能图标。
+        require_available=True 时与 click_skill 一样先要求 action_available('skill')；
+        侦探强化长按 E 由满能量读屏单独门控、游戏内 E 本身没有 CD，调用方传
+        require_available=False，避免被 Assumed Action Cooldown 的盲发防连按间隔挡住。
         """
-        if not self.skill_available():
+        if require_available and not self.skill_available():
             return False
         return self.hold_action_key("skill", duration)
 
@@ -408,7 +419,12 @@ class BaseChar:
     # ---------------- 小工具 ----------------
 
     def sleep(self, sec: float):
-        self.task.sleep(sec)
+        """角色轴等待：走 task.combat_sleep（期间按 ~30fps 取帧检测红黄闪光）。"""
+        combat_sleep = getattr(self.task, "combat_sleep", None)
+        if callable(combat_sleep):
+            combat_sleep(sec)
+        else:
+            self.task.sleep(sec)
 
     def check_combat(self):
         self.task.check_combat()
@@ -418,7 +434,7 @@ class BaseChar:
         return self.perform_window - self.time_elapsed_accounting_for_freeze(start)
 
     def try_execute(self) -> bool:
-        """处决提示出现时按 F；action_available("execute") 默认 False 时不发键。"""
-        if not self.action_available("execute"):
-            return False
+        """处决提示可见且冷却已过时按 F；2026-12-19 起不再盲发，未识别到提示不发键。
+
+        保留给旧角色轴/自定义队伍包；execute() 本身已做同样的提示门控。"""
         return self.execute()

@@ -2,8 +2,8 @@
 
 借鉴 RoiPalahonpo/SilverPalace-CleanLaunch 的口径：已过启动期、没有可见主窗口
 （或窗口无响应）、且 1 秒内 CPU 增量 < 5ms 的 Shipping 客户端，视为上次退出残留
-的僵尸进程。默认只识别并提示；是否结束进程由启动任务配置「Clean Zombie Processes」
-显式打开（默认关闭），避免误杀正在启动/加载的游戏。
+的僵尸进程。默认只识别并提示；是否结束进程由全局设置页「Game Install」的
+「Clean Zombie Processes」显式打开（默认关闭），避免误杀正在启动/加载的游戏。
 """
 import ctypes
 import time

@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -16,14 +17,29 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from ok import TaskDisabledException
+from ok import BaseTask, TaskDisabledException
 from ok.device.interaction import PynputInteraction
 
+from tasks import game_env
+from tasks.game_base import HEARTBEAT_INTERVAL
 from tasks.launcher import (
     DEFAULT_MAIN_WORLD_FEATURES, GAME_DIALOG_HOLD_SEC, GAME_EXE, LAUNCHER_UI_EXE, LauncherTask,
-    MAX_TITLE_CLICKS, MAX_TITLE_WAKES, MAX_UPDATE_RESTARTS, TITLE_WAKE_HOLD_SEC, TITLE_WAKE_REGION,
-    UPDATE_DIALOG_REGION, UPDATE_RESTART_TIMEOUT, pynput_slow_click,
+    MAX_TITLE_CLICKS, MAX_TITLE_WAKES, MAX_UPDATE_CLICKS, MAX_UPDATE_RESTARTS,
+    SHADER_COMPILE_MAX_SEC, SHADER_COMPILE_REGION, SHADER_COMPILE_TEXT, START_TIMEOUT,
+    TITLE_WAKE_HOLD_SEC, TITLE_WAKE_REGION, UPDATE_CLICK_VERIFY_SEC, UPDATE_DIALOG_REGION,
+    UPDATE_DIALOG_SETTLE_SEC, UPDATE_RESTART_TIMEOUT, pynput_slow_click,
 )
+
+
+def fake_base_init(self, *args, **kwargs):
+    """只建默认配置容器，不拉起运行时（同 test_one_dragon 的写法）。"""
+    self.default_config = {}
+    self.config_description = {}
+    self.info = {}
+    self._enabled = False
+    self.name = ""
+    self.description = ""
+    self.logger = mock.Mock()
 
 
 class FakeExecutor:
@@ -35,13 +51,29 @@ class FakeExecutor:
 
 
 class FakeLauncher(LauncherTask):
-    """绕过 BaseTask.__init__（它会拉起运行时），只保留被测方法要用的字段。"""
+    """绕过 BaseTask.__init__（它会拉起运行时），只保留被测方法要用的字段。
 
-    def __init__(self, config=None):
+    `config` 是任务配置；`global_config` 是设置页「Game Install」的内容（安装根/启动器路径/
+    进程名/TapTap 兜底/僵尸处理），按机器一份，任务里不再有这几栏。
+    """
+
+    def __init__(self, config=None, global_config=None):
         self.config = dict(config or {})
+        self.global_config = dict(global_config or {})
         # BaseTask.executor 是只读 property（返回 _executor），只能塞私有字段
         self._executor = FakeExecutor()
         self.logs = []
+        # 「正在编译着色器」加载页默认不出现；着色器等待用例把它设为 True 或按调用次数返回的序列
+        self.shader_compiling = False
+
+    def _shader_compiling(self):
+        value = self.shader_compiling
+        return value() if callable(value) else bool(value)
+
+    def get_global_config(self, option):
+        if option != game_env.GAME_INSTALL_NAME:
+            raise RuntimeError(f"Can not find global config {option}")
+        return self.global_config
 
     def log_info(self, message):
         self.logs.append(str(message))
@@ -87,6 +119,67 @@ class ConfigContractTest(unittest.TestCase):
         self.assertTrue(folder.replace("\\", "/").endswith("assets/templates"))
 
 
+class GameInstallConfigTest(unittest.TestCase):
+    """全局「Game Install」的读取与旧配置迁移。"""
+
+    def test_reads_global_values(self):
+        task = FakeLauncher(global_config={"Install Root": r"D:\Game",
+                                           "Clean Zombie Processes": "true"})
+        values = game_env.read_game_install(task)
+        self.assertEqual(values["Install Root"], r"D:\Game")
+        self.assertTrue(game_env.clean_zombie_processes(task))
+        self.assertTrue(game_env.allow_taptap_shortcut(task))  # 缺项 → 默认开
+
+    def test_defaults_when_task_has_no_global_config(self):
+        class Bare:
+            pass
+
+        self.assertEqual(game_env.read_game_install(Bare()), game_env.DEFAULT_GAME_INSTALL)
+        self.assertEqual(game_env.game_exe(Bare()), GAME_EXE)
+        self.assertEqual(game_env.install_root(Bare()), "")
+
+    def test_global_config_error_falls_back_to_defaults(self):
+        class Broken:
+            def get_global_config(self, option):
+                raise RuntimeError("Can not find global config")
+
+        self.assertEqual(game_env.game_exe(Broken()), GAME_EXE)
+
+    @staticmethod
+    def _workspace_temp_dir(testcase):
+        """DSH 沙箱下 tempfile.mkdtemp 的 0700 目录不可写；按仓库约定用 os.makedirs 建临时目录并清理。"""
+        import shutil
+        import uuid
+
+        folder = os.path.join(ROOT, ".temp", f"test_launcher_{uuid.uuid4().hex[:8]}")
+        os.makedirs(folder, exist_ok=True)
+        testcase.addCleanup(shutil.rmtree, folder, True)
+        return folder
+
+    def test_migrates_legacy_task_config_once(self):
+        import json
+
+        folder = self._workspace_temp_dir(self)
+        legacy = Path(folder) / "LauncherTask.json"
+        legacy.write_text(json.dumps({"Launcher Path": r"D:\Game\Launcher.exe",
+                                      "Launcher UI Timeout": 180}), encoding="utf-8")
+        self.assertTrue(game_env.migrate_legacy_task_config(folder))
+        migrated = json.loads((Path(folder) / "Game Install.json").read_text(encoding="utf-8"))
+        self.assertEqual(migrated["Launcher Path"], r"D:\Game\Launcher.exe")
+        self.assertEqual(migrated["Game Exe"], GAME_EXE)
+        # 已经在全局配置里存在 → 绝不再覆盖用户改过的值
+        self.assertFalse(game_env.migrate_legacy_task_config(folder))
+
+    def test_no_migration_when_legacy_only_holds_defaults(self):
+        import json
+
+        folder = self._workspace_temp_dir(self)
+        (Path(folder) / "LauncherTask.json").write_text(
+            json.dumps({"Launcher Path": "", "Game Exe": GAME_EXE}), encoding="utf-8")
+        self.assertFalse(game_env.migrate_legacy_task_config(folder))
+        self.assertFalse((Path(folder) / "Game Install.json").exists())
+
+
 class TaskConfigParsingTest(unittest.TestCase):
     def test_start_button_texts_default(self):
         self.assertEqual(FakeLauncher()._start_button_texts(), ["开始游戏"])
@@ -104,13 +197,56 @@ class TaskConfigParsingTest(unittest.TestCase):
         self.assertEqual(task._main_world_features(), ["main_world_bag", "main_world_esc"])
 
     def test_invalid_timeouts_fall_back(self):
-        task = FakeLauncher({"Launcher UI Timeout": "abc", "Main World Threshold": ""})
-        self.assertEqual(task._cfg_int("Launcher UI Timeout", 180), 180)
+        task = FakeLauncher({"Start Timeout": "abc", "Main World Threshold": ""})
+        self.assertEqual(task._cfg_int("Start Timeout", START_TIMEOUT), START_TIMEOUT)
         self.assertEqual(task._cfg_float("Main World Threshold", 0.7), 0.7)
 
-    def test_game_exe_override(self):
-        task = FakeLauncher({"Game Exe": "Custom-Win64-Shipping.exe"})
+    def test_start_timeout_is_single_budget(self):
+        # 2026-12-19：原来的「等界面 180s + 等客户端 900s」两栏合成 Start Timeout 一段总预算
+        self.assertEqual(FakeLauncher()._start_timeout(), START_TIMEOUT)
+        self.assertEqual(FakeLauncher({"Start Timeout": "60"})._start_timeout(), 60)
+        self.assertEqual(FakeLauncher({"Start Timeout": "0"})._start_timeout(), 1)
+
+    def test_install_fields_moved_out_of_task_config(self):
+        # 安装根/启动器路径/进程名/TapTap 兜底/僵尸处理归全局「Game Install」，
+        # 任务面板只留「怎么点、等多久、怎么算成功」（2026-12-19 分层）
+        with mock.patch.object(BaseTask, "__init__", fake_base_init):
+            task = LauncherTask()
+        for key in ("Launcher Path", "Game Exe", "Launcher UI Timeout", "Game Start Timeout",
+                    "Allow TapTap Shortcut", "Clean Zombie Processes"):
+            self.assertNotIn(key, task.default_config, key)
+        for key in ("Start Button Texts", "Title Screen Texts", "Main World Features",
+                    "Main World Threshold", "Start Timeout", "Title Screen Timeout",
+                    "Manual Action Texts", "Manual Action Timeout"):
+            self.assertIn(key, task.default_config, key)
+        # 面板自带逐字段说明，不用再把流程抄进副标题
+        self.assertIn("Start Timeout", task.config_description)
+        self.assertEqual(task.default_config["Start Timeout"], START_TIMEOUT)
+
+    def test_game_install_global_option_registered(self):
+        from config import config as app_config
+
+        names = {option.name for option in app_config["global_configs"]}
+        self.assertIn(game_env.GAME_INSTALL_NAME, names)
+        option = next(o for o in app_config["global_configs"]
+                      if o.name == game_env.GAME_INSTALL_NAME)
+        for key in ("Install Root", "Launcher Path", "Game Exe"):
+            self.assertIn(key, option.default_config)
+            self.assertIn(key, option.config_description)
+        # 路径字段用选择器：手打路径打错一个字会表现为「启动器不存在」，很难自查
+        self.assertEqual(option.config_type["Install Root"]["type"], "file_selector")
+        self.assertEqual(option.config_type["Install Root"]["selector_type"], "folder")
+        self.assertEqual(option.config_type["Launcher Path"]["selector_type"], "file")
+        # 入库默认不许带本机路径
+        self.assertEqual(option.default_config["Install Root"], "")
+        self.assertEqual(option.default_config["Launcher Path"], "")
+
+    def test_game_exe_read_from_global_config(self):
+        task = FakeLauncher(global_config={"Game Exe": "Custom-Win64-Shipping.exe"})
         self.assertEqual(task._game_exe(), "Custom-Win64-Shipping.exe")
+        # 全局配置缺项/为空时回退正式发行版进程名
+        self.assertEqual(FakeLauncher()._game_exe(), GAME_EXE)
+        self.assertEqual(FakeLauncher(global_config={"Game Exe": "  "})._game_exe(), GAME_EXE)
 
     def test_start_button_patterns_tolerate_ocr_spacing(self):
         patterns = FakeLauncher()._start_button_patterns()
@@ -202,10 +338,26 @@ class ProcessMatchTest(unittest.TestCase):
 
 class LauncherPathTest(unittest.TestCase):
     def test_configured_missing_path_raises(self):
-        task = FakeLauncher({"Launcher Path": r"D:\NoSuchDir\Launcher.exe"})
+        task = FakeLauncher(global_config={"Launcher Path": r"D:\NoSuchDir\Launcher.exe"})
         with self.assertRaises(TaskDisabledException) as ctx:
             task._resolve_launcher_path()
         self.assertIn("不存在", str(ctx.exception))
+        # 提示必须指到新位置（设置页 Game Install），不能再说「任务配置」
+        self.assertIn("Game Install", str(ctx.exception))
+
+    def test_install_root_derives_launcher_path(self):
+        # 只填安装根时，启动器路径由固定布局派生，少一份会不一致的真相
+        task = FakeLauncher(global_config={"Install Root": r"D:\Game"})
+        with mock.patch("tasks.launcher.os.path.isfile",
+                        side_effect=lambda path: path == os.path.join(r"D:\Game", "Launcher.exe")):
+            self.assertEqual(task._resolve_launcher_path(),
+                             os.path.join(r"D:\Game", "Launcher.exe"))
+
+    def test_explicit_launcher_path_wins_over_install_root(self):
+        task = FakeLauncher(global_config={"Install Root": r"D:\Game",
+                                           "Launcher Path": r"D:\Other\Launcher.exe"})
+        with mock.patch("tasks.launcher.os.path.isfile", return_value=True):
+            self.assertEqual(task._resolve_launcher_path(), r"D:\Other\Launcher.exe")
 
     def test_env_var_used_when_config_empty(self):
         task = FakeLauncher()
@@ -351,6 +503,90 @@ class TitleScreenTest(unittest.TestCase):
         title.assert_called_once_with(optional=True)
 
 
+class ShaderCompileWaitTest(unittest.TestCase):
+    """2026-12-20 实机 1.0.0.36：版本更新后的首次启动停在「正在编译着色器」加载页 5 分钟以上。
+
+    编译期间既无标题页文案也无主世界 HUD；旧实现把 Title Screen Timeout（300s）整段耗尽后
+    误报「等待标题页超时」，同批任务被连带禁用。现在编译中暂停标题页计时，另有编译总上限。
+    """
+    box = SimpleNamespace(name="CLICKTOSTART", x=744, y=742, width=433, height=39)
+
+    def _run(self, compile_until, title_at, optional=False, step=1.0):
+        """编译页持续到 compile_until 秒、标题页在 title_at 秒出现；返回 (结果, click, fail)。"""
+        clock = {"now": 0.0}
+        task = FakeLauncher({"Main World Features": "main_world_key_h"})
+        task.shader_compiling = lambda: clock["now"] < compile_until
+        result = None
+
+        def advance(seconds):
+            clock["now"] += step
+
+        def refresh(_patterns):
+            return self.box if clock["now"] >= title_at else None
+
+        with mock.patch.object(task, "_refresh_title_box", side_effect=refresh), \
+                mock.patch.object(task, "_find_update_restart_dialog", return_value=None), \
+                mock.patch.object(task, "_title_menus_visible", return_value=False), \
+                mock.patch.object(task, "_main_world_confirmed", return_value=False), \
+                mock.patch.object(task, "_wait_title_gone", return_value=True), \
+                mock.patch("tasks.launcher.time.time", side_effect=lambda: clock["now"]), \
+                mock.patch.object(task, "_safe_sleep", side_effect=advance), \
+                mock.patch.object(task, "click") as click, \
+                mock.patch.object(task, "_raise_enter_game_failed",
+                                  side_effect=TaskDisabledException("fail")) as fail, \
+                suppress(TaskDisabledException):
+            result = task._handle_title_screen(optional=optional)
+        return result, click, fail, task.logs
+
+    def test_compile_longer_than_title_timeout_does_not_fail(self):
+        result, click, fail, _ = self._run(compile_until=400, title_at=400)
+        self.assertTrue(result)
+        click.assert_called_once()
+        fail.assert_not_called()
+
+    def test_optional_mode_also_pauses_during_compile(self):
+        # 游戏已在运行但停在编译页（热更重启后）同样不能按 300s 判超时
+        result, click, fail, _ = self._run(compile_until=400, title_at=400, optional=True)
+        self.assertTrue(result)
+        click.assert_called_once()
+        fail.assert_not_called()
+
+    def test_title_budget_restarts_after_compile(self):
+        # 编译结束后标题页预算从 0 重新算：之后 299s 还没出现也不能判超时
+        result, _click, fail, _ = self._run(compile_until=400, title_at=400 + 299)
+        self.assertTrue(result)
+        fail.assert_not_called()
+
+    def test_compile_logs_are_throttled(self):
+        _, _, _, logs = self._run(compile_until=400, title_at=400)
+        compile_logs = [log for log in logs if SHADER_COMPILE_TEXT in log]
+        # 每 HEARTBEAT_INTERVAL 秒一条心跳，不是每秒一条
+        self.assertGreaterEqual(len(compile_logs), 400 // HEARTBEAT_INTERVAL)
+        self.assertLess(len(compile_logs), 400 // HEARTBEAT_INTERVAL + 3)
+
+    def test_stuck_compile_page_fails_after_cap(self):
+        result, click, fail, _ = self._run(compile_until=10 ** 9, title_at=10 ** 9, step=60.0)
+        self.assertIsNone(result)
+        click.assert_not_called()
+        fail.assert_called_once()
+        self.assertIn(SHADER_COMPILE_TEXT, fail.call_args[0][0])
+        self.assertIn(str(SHADER_COMPILE_MAX_SEC), fail.call_args[0][0])
+
+    def test_shader_check_uses_lower_center_region_and_space_tolerant_match(self):
+        task = FakeLauncher()
+        region = SimpleNamespace(name="shader")
+        # FakeLauncher 把 _shader_compiling 换成了桩，这里显式调真实实现
+        with mock.patch.object(task, "box_of_screen", return_value=region) as box_of, \
+                mock.patch.object(task, "ocr", return_value=[object()]) as ocr:
+            self.assertTrue(LauncherTask._shader_compiling(task))
+        box_of.assert_called_once_with(*SHADER_COMPILE_REGION)
+        kwargs = ocr.call_args.kwargs
+        self.assertIs(kwargs["box"], region)
+        self.assertFalse(kwargs["log"])
+        self.assertIsNotNone(kwargs["match"].search("正在编译着色 器,请耐心等待"))
+        self.assertIsNone(kwargs["match"].search("CLICK TO START"))
+
+
 class TitleIdleAndUpdateDialogTest(unittest.TestCase):
     """2026-12-16 实机 1.0.0.28：标题页待唤醒态与首次热更完成重启弹窗。"""
 
@@ -465,26 +701,58 @@ class TitleIdleAndUpdateDialogTest(unittest.TestCase):
                 mock.patch.object(task, "_slow_click_box") as slow, \
                 mock.patch.object(task, "_wait_game_restarted", return_value=True) as wait, \
                 mock.patch.object(task, "_attach_game") as attach, \
-                mock.patch.object(task, "_safe_sleep") as settle:
+                mock.patch.object(task, "_safe_sleep") as settle, \
+                mock.patch("tasks.launcher.time.time", return_value=0.0):
             task._handle_update_restart_dialog(self.confirm, 2)
         slow.assert_called_once_with(self.confirm)
-        wait.assert_called_once_with({111}, UPDATE_RESTART_TIMEOUT)
+        # 先等弹窗稳定再点，点完只等一轮验证窗口（不必等满 180s 才重试）
+        wait.assert_called_once_with({111}, UPDATE_CLICK_VERIFY_SEC)
         attach.assert_called_once()
-        settle.assert_called_once_with(1)
+        self.assertEqual([c.args[0] for c in settle.call_args_list], [UPDATE_DIALOG_SETTLE_SEC, 1])
         self.assertTrue(any("第 2/3 次" in log for log in task.logs))
+        self.assertTrue(any(f"第 1/{MAX_UPDATE_CLICKS} 次" in log for log in task.logs))
+
+    def test_update_restart_dialog_retries_click_when_swallowed(self):
+        """2026-12-19 实机 1.0.0.31：首次点击被弹窗动画吞掉 → 重新定位确认框再点。"""
+        task = FakeLauncher()
+        with mock.patch.object(task, "_game_pids", return_value={111}), \
+                mock.patch.object(task, "_slow_click_box") as slow, \
+                mock.patch.object(task, "_find_update_restart_dialog", return_value=self.confirm) as find, \
+                mock.patch.object(task, "_wait_game_restarted", side_effect=[False, True]) as wait, \
+                mock.patch.object(task, "_attach_game") as attach, \
+                mock.patch.object(task, "_safe_sleep"), \
+                mock.patch("tasks.launcher.time.time", return_value=0.0):
+            task._handle_update_restart_dialog(self.confirm, 1)
+        self.assertEqual(slow.call_args_list, [mock.call(self.confirm), mock.call(self.confirm)])
+        self.assertEqual(wait.call_args_list, [
+            mock.call({111}, UPDATE_CLICK_VERIFY_SEC), mock.call({111}, UPDATE_CLICK_VERIFY_SEC)])
+        find.assert_called_once()
+        attach.assert_called_once()
+        self.assertTrue(any(f"第 2/{MAX_UPDATE_CLICKS} 次" in log for log in task.logs))
 
     def test_update_restart_dialog_timeout_fails_without_reattach(self):
         task = FakeLauncher()
+        state = {"now": 0.0}
+
+        def fake_time():
+            value = state["now"]
+            state["now"] += 25.0
+            return value
+
         with mock.patch.object(task, "_game_pids", return_value={111}), \
-                mock.patch.object(task, "_slow_click_box"), \
+                mock.patch.object(task, "_slow_click_box") as slow, \
+                mock.patch.object(task, "_find_update_restart_dialog", return_value=self.confirm), \
                 mock.patch.object(task, "_wait_game_restarted", return_value=False), \
                 mock.patch.object(task, "_attach_game") as attach, \
+                mock.patch.object(task, "_safe_sleep"), \
+                mock.patch("tasks.launcher.time.time", side_effect=fake_time), \
                 mock.patch.object(task, "_raise_enter_game_failed",
                                   side_effect=TaskDisabledException("timeout")) as fail:
             with self.assertRaises(TaskDisabledException):
                 task._handle_update_restart_dialog(self.confirm, 1)
         attach.assert_not_called()
         fail.assert_called_once()
+        self.assertEqual(slow.call_count, MAX_UPDATE_CLICKS)
 
     def test_wait_game_restarted_requires_old_exit_then_new_pid(self):
         task = FakeLauncher()

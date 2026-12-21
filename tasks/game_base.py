@@ -1,5 +1,8 @@
 """启动器链路与游戏内任务共用的基类：Pynput 抓帧/输入、输入守卫、前台保证、可中断等待与失败取证。"""
 
+from contextlib import contextmanager
+import ctypes
+import os
 import re
 import time
 
@@ -8,15 +11,16 @@ from ok import BaseTask, TaskDisabledException, og
 from ok.device.interaction import PynputInteraction
 from ok.feature.Box import Box
 
-from tasks import process_guard
+from tasks import game_env, process_guard
 from tasks.framework.evidence import ActionPlan
 from tasks.framework.journal import ActionJournal, PendingOperationError
-from tasks.input_guard import InputGuard, held_user_controls
+from tasks.input_guard import InputGuard
 from tasks.privacy import mask_private_frame, scrub_text
 from tasks.robust_vision import find_template_matches
 
-# 游戏本体：UE Shipping 进程。引导壳 SilverPalaceClient.exe 拉起它后退出，不能当游戏进程
-GAME_EXE = "SilverPalaceClient-Win64-Shipping.exe"
+# 游戏本体：UE Shipping 进程。引导壳 SilverPalaceClient.exe 拉起它后退出，不能当游戏进程。
+# 唯一真相在 tasks/game_env.py（全局设置页「Game Install」的默认值），这里沿用旧名字导出。
+GAME_EXE = game_env.GAME_EXE
 HEARTBEAT_INTERVAL = 30
 # 主世界 HUD 特征（assets/templates 里的切片名，必须同时命中）：
 # 左上 H、右上 Alt、右下 Tab 三个键位提示，来自 ok_templates/main_world.png（UID 已脱敏）
@@ -29,6 +33,84 @@ GAME_CAPTURE_CONFIG = {
         "capture_method": ["WGC", "BitBlt_RenderFull", "BitBlt"],
     }
 }
+
+# 游戏内模态按钮的慢速 Pynput 点击口径（2026-12-16 更新弹窗实机；2026-12-20「战斗失败」页
+# 「复苏」一次性取证同样用 20 步平滑 + 悬停 0.35s + 按住 0.15s，框中心 960,989@1080p）。
+GAME_DIALOG_HOLD_SEC = 0.15
+
+
+def pynput_slow_click(abs_x, abs_y, hold=GAME_DIALOG_HOLD_SEC, steps=20, step_sleep=0.03, settle=0.35):
+    """Pynput 平滑移到屏幕绝对坐标，悬停后按住 hold 秒再松开。
+
+    2026-12-16 实机（1.0.0.28 更新完成弹窗）：pyautogui 单点无反应；Pynput SendInput
+    20 步平滑移动 + 悬停 0.35s + 按住 0.15s 正常点中并触发客户端重启。这是游戏内模态
+    弹窗的实机口径，不要换成瞬移 + 0.01~0.02s 短按（框架 click 默认值点不中）。
+    """
+    from pynput.mouse import Button, Controller
+
+    controller = Controller()
+    start_x, start_y = controller.position
+    for i in range(1, steps + 1):
+        x = round(start_x + (abs_x - start_x) * i / steps)
+        y = round(start_y + (abs_y - start_y) * i / steps)
+        controller.position = (x, y)
+        time.sleep(step_sleep)
+    controller.position = (abs_x, abs_y)
+    time.sleep(settle)
+    controller.press(Button.left)
+    time.sleep(hold)
+    controller.release(Button.left)
+
+
+# 相对鼠标位移（转镜头）：Win32 SendInput(MOUSEEVENTF_MOVE)。PynputInteraction.move 是
+# SetCursorPos 绝对定位，UE 游戏镜头未必响应；相对位移走 SendInput 更接近真实鼠标输入，
+# 同样先过 GameTaskBase 的输入守卫。
+_MOUSEEVENTF_MOVE = 0x0001
+
+
+class _MouseInput(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("mi", _MouseInput)]
+
+
+def send_relative_mouse_move(dx, dy):
+    """用 Win32 SendInput 发送相对鼠标位移（转镜头）；非 Windows 直接拒绝。"""
+    if os.name != "nt":
+        raise TaskDisabledException("相对鼠标移动只支持 Windows")
+    dx, dy = int(dx), int(dy)
+    if dx == 0 and dy == 0:
+        return True
+    mouse = _MouseInput(dx, dy, 0, _MOUSEEVENTF_MOVE, 0, None)
+    event = _Input(0, mouse)
+    sent = ctypes.windll.user32.SendInput(1, ctypes.pointer(event), ctypes.sizeof(_Input))
+    return sent == 1
+
+
+@contextmanager
+def delegated_task_run(task):
+    """同步调用另一个任务实例的 run() 时使用的标记。
+
+    该实例不在 executor 的 onetime 队列里（`_enabled` 为 False 属常态），
+    但输入守卫要看的是「宿主当前任务」是否仍在运行。`AutoStartGameTask`
+    调 `LauncherTask.run()` 属于这一类：不标会让 LauncherTask 点击启动器
+    按钮时被 `GameTaskBase._is_task_stopped` 误判为 stopped 而拒绝输入。
+    """
+    depth = getattr(task, "_delegated_call_depth", 0)
+    task._delegated_call_depth = depth + 1
+    try:
+        yield task
+    finally:
+        task._delegated_call_depth = max(0, depth)
 
 
 class GameTaskBase(BaseTask):
@@ -60,10 +142,18 @@ class GameTaskBase(BaseTask):
         try:
             if self.exit_is_set():
                 return True
-            if getattr(self, "_enabled", True) is False:
-                return True
             executor = getattr(self, "executor", None)
             if getattr(executor, "paused", False):
+                return True
+            current = getattr(executor, "current_task", None)
+            if current is not None and getattr(current, "_enabled", True) is False:
+                return True
+            if getattr(self, "_delegated_call_depth", 0) > 0:
+                # 被 AutoStartGameTask 这类已启用宿主任务同步调起的实例自己不在
+                # executor 的 onetime 队列里（_enabled=False 是常态）：此时以当前
+                # 正在执行的任务是否仍在跑为准，不能把宿主任务误判成「已停止」。
+                return current is None
+            if getattr(self, "_enabled", True) is False:
                 return True
             return False
         except Exception:
@@ -82,14 +172,6 @@ class GameTaskBase(BaseTask):
         except Exception:
             return 0
         return handle if isinstance(handle, int) and handle > 0 else 0
-
-    def _user_controls_probe(self):
-        try:
-            if not self._window_handle():
-                return ()  # 没有真实窗口句柄（单测桩/未绑定窗口）：跳过系统键探测
-            return held_user_controls()
-        except Exception:
-            return ("unknown",)
 
     def _window_identity_ok(self):
         identity = getattr(self, "_window_identity", None)
@@ -124,13 +206,34 @@ class GameTaskBase(BaseTask):
             self._window_identity = None
             self.log_info(f"记录窗口身份失败（后续输入会被守卫拒绝）: {exc}")
 
+    def _refresh_stale_window_identity(self):
+        """只在旧窗口句柄已经失效（IsWindow=False）时重新记录身份。
+
+        触发任务（AutoCombatTask）不像一次性任务那样每次走 `_attach_game()`：游戏重启后
+        旧句柄销毁、新窗口出现，这里允许换绑；旧窗口还活着但 PID/尺寸/前台变了的场景
+        一律维持原身份并让守卫拒绝输入，不放宽校验。
+        """
+        hwnd = self._window_handle()
+        if not hwnd:
+            return
+        identity = getattr(self, "_window_identity", None)
+        if identity is None:
+            self._capture_window_identity()
+            return
+        try:
+            import win32gui
+            if win32gui.IsWindow(identity[0]):
+                return
+        except Exception:
+            return
+        self._capture_window_identity()
+
     def _input_guard(self):
         guard = getattr(self, "_input_guard_obj", None)
         if guard is None:
             guard = InputGuard(
                 stopped=self._is_task_stopped,
                 foreground=self._is_window_foreground,
-                user_controls=self._user_controls_probe,
                 window_identity=self._window_identity_ok,
             )
             self._input_guard_obj = guard
@@ -152,6 +255,26 @@ class GameTaskBase(BaseTask):
             down_time=down_time, after_sleep=after_sleep, key=key,
             hcenter=hcenter, vcenter=vcenter)
 
+    def slow_click_box(self, box, hold=GAME_DIALOG_HOLD_SEC, click_function=None):
+        """游戏内模态按钮的慢速 Pynput 点击：平滑移动 + 悬停 + 按住 hold 秒。
+
+        框中心经当前截图目标的 get_abs_cords 换算成屏幕绝对坐标；非 Pynput（未切交互/测试桩）
+        退回框架 click，不绕过交互层直接发输入。_ensure_foreground/_authorize_input 与启动器
+        _slow_click_box 同一口径。
+        """
+        self._ensure_foreground()
+        self._authorize_input()
+        center_x = int(box.x + box.width / 2)
+        center_y = int(box.y + box.height / 2)
+        interaction = getattr(self.executor, "interaction", None)
+        capture = getattr(interaction, "capture", None)
+        get_abs = getattr(capture, "get_abs_cords", None)
+        if isinstance(interaction, PynputInteraction) and callable(get_abs):
+            abs_x, abs_y = get_abs(center_x, center_y)
+            (click_function or pynput_slow_click)(int(abs_x), int(abs_y), hold=hold)
+            return True
+        return self.click(center_x, center_y, down_time=hold, after_sleep=1)
+
     def send_key(self, key, down_time=0.02, interval=-1, after_sleep=0):
         self._authorize_input()
         return super().send_key(key, down_time=down_time, interval=interval, after_sleep=after_sleep)
@@ -163,6 +286,55 @@ class GameTaskBase(BaseTask):
     def send_key_up(self, key, after_sleep=0):
         # 松开按键不拦截：失焦/停止时也必须把已按下的键放开
         return super().send_key_up(key, after_sleep=after_sleep)
+
+    def mouse_down(self, x=-1, y=-1, name=None, key="left"):
+        # 重击（BaseChar.heavy_attack）走 mouse_down/up，按下前同样必须过守卫
+        self._authorize_input()
+        return super().mouse_down(x, y, name=name, key=key)
+
+    def move_mouse_relative(self, dx, dy=0):
+        """相对移动鼠标（转镜头）：与 click/send_key 一样先过输入守卫，再发相对位移。"""
+        self._authorize_input()
+        return send_relative_mouse_move(int(dx), int(dy))
+
+    def mouse_up(self, name=None, key="left"):
+        # 松开鼠标不拦截：与 send_key_up 同一口径，保证失焦/停止时鼠标能放开
+        return super().mouse_up(name=name, key=key)
+
+    # ---------------- 页面 OCR / 文案匹配公共工具 ----------------
+
+    def _ui_timeout(self):
+        return self._cfg_int("UI Timeout", 15)
+
+    @staticmethod
+    def _text_pattern(text):
+        # OCR 可能在字间带上空格：按字符拆开、字符间允许空白，整段精确匹配
+        chars = [re.escape(char) for char in text if not char.isspace()]
+        body = r"\s*".join(chars)
+        return re.compile(r"^\s*" + body + r"\s*$")
+
+    @staticmethod
+    def _contains_pattern(text):
+        # 包含匹配同样容忍字间空格（如「战 斗 失 败」）
+        chars = [re.escape(char) for char in text if not char.isspace()]
+        return re.compile(r"\s*".join(chars))
+
+    def _find_boxes(self, text):
+        return self.ocr(match=self._text_pattern(text), log=False)
+
+    def _find_boxes_containing(self, text):
+        return self.ocr(match=self._contains_pattern(text), log=False)
+
+    def _wait_text_box(self, text, timeout=None):
+        deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
+        while True:
+            self._foreground_frame()
+            boxes = self._find_boxes(text)
+            if boxes:
+                return boxes[0]
+            if time.time() >= deadline:
+                return None
+            self._safe_sleep(1)
 
     # ---------------- 待核验动作账本（ActionJournal） ----------------
 
@@ -288,7 +460,7 @@ class GameTaskBase(BaseTask):
 
     def _ensure_single_game_window(self):
         try:
-            exe_name = str(self.config.get("Game Exe") or GAME_EXE)
+            exe_name = game_env.game_exe(self)
             windows = process_guard.visible_windows_for_exe(exe_name)
         except Exception as exc:
             self.log_info(f"多窗口检查跳过: {exc}")
@@ -363,8 +535,13 @@ class GameTaskBase(BaseTask):
                      use_gray_scale=False, x=-1, y=-1, to_x=-1, to_y=-1, width=-1, height=-1, box=None,
                      canny_lower=0, canny_higher=0, frame_processor=None, template=None,
                      match_method=cv2.TM_CCOEFF_NORMED, screenshot=False, mask_function=None, frame=None,
-                     limit=0, target_height=0):
-        """先走 ok-script 原匹配；只有未命中且参数为默认形态时，才做亮度/缩放稳健兜底。"""
+                     limit=0, target_height=0, robust_fallback=True):
+        """先走 ok-script 原匹配；只有未命中且参数为默认形态时，才做亮度/缩放稳健兜底。
+
+        robust_fallback=False 时只返回原匹配结果：整帧搜索（如处决提示）在无目标的
+        普通帧上会触发满屏多尺度稳健通道（实测约 1s/帧），调用方需要快速拒绝时可关闭；
+        不改变任何阈值/坐标，也不会放宽判定。
+        """
         boxes = super().find_feature(
             feature_name=feature_name, horizontal_variance=horizontal_variance,
             vertical_variance=vertical_variance, threshold=threshold,
@@ -373,7 +550,7 @@ class GameTaskBase(BaseTask):
             frame_processor=frame_processor, template=template, match_method=match_method,
             screenshot=screenshot, mask_function=mask_function, frame=frame, limit=limit,
             target_height=target_height)
-        if boxes or not isinstance(feature_name, str):
+        if boxes or not isinstance(feature_name, str) or not robust_fallback:
             return boxes
         if (template is not None or use_gray_scale or canny_lower != 0 or canny_higher != 0
                 or frame_processor is not None or mask_function is not None

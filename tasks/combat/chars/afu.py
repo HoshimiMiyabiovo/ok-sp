@@ -13,8 +13,9 @@ class Afu(BaseChar):
     输出轴依据 docs/silver_palace_combat_rotations.md 3.5：
     普攻攒备用弹药 → 短按 E 进「零号外壳」连射 → 长按普攻连射攒专属弹药 →
     满专属后长按普攻 Artless Strike；Q 可在连射间插入，处决提示按 F。
-    备用/专属弹药条、技能 CD、处决提示读屏尚未实机校准：E/Q/F 均以
-    action_available 门控（默认 False 不发键）；普攻与长按左键直接出手。
+    备用/专属弹药条、技能 CD 读屏尚未实机校准：E/Q 按 Assumed Actions（默认 skill,ultimate）
+    盲发并带发键冷却；F 处决仅在识别到 F 键帽 + 红白圆环提示时按（2026-12-19 取消盲发）；
+    普攻与长按左键直接出手。
     """
 
     ULTIMATE_TIMEOUT = 0.6

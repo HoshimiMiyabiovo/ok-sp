@@ -18,14 +18,17 @@ import json
 from pathlib import Path
 
 from tasks.combat.hotkeys import make_combat_hotkey_option
+from tasks.game_env import GAME_EXE as GAME_PROCESS_NAME, make_game_install_option
+from tasks.game_env import migrate_legacy_task_config
+from tasks.preview_privacy import install as install_preview_privacy
 from tasks.wgc_compat import install as install_wgc_compat
 
 ROOT = Path(__file__).resolve().parent
 
 version = "0.1.0"
 
-# 游戏进程名按 UE Shipping 惯例取；引导壳 SilverPalaceClient.exe 不算游戏进程
-GAME_PROCESS_NAME = "SilverPalaceClient-Win64-Shipping.exe"
+# 游戏进程名按 UE Shipping 惯例取；引导壳 SilverPalaceClient.exe 不算游戏进程。
+# 唯一真相在 tasks/game_env.py（全局设置页「Game Install」的默认值），这里只沿用旧名字。
 
 
 def reset_saved_device_interaction(config_folder: Path):
@@ -51,6 +54,10 @@ def reset_saved_device_interaction(config_folder: Path):
 
 reset_saved_device_interaction(ROOT / "configs")
 
+# 旧版把「启动器路径 / 游戏进程名」放在任务配置（configs/LauncherTask.json）里；现在归全局
+# 「Game Install」。迁移只在全局配置还没写过值时执行，避免用户填过的路径随键位删除丢失。
+migrate_legacy_task_config(ROOT / "configs")
+
 # ok-script 3.0.13 把 WGC 可用性误绑到无边框功能版本（20348）：在 Windows 10
 # 19041–20347 上补一个激活探针，避免 WGC 被静默禁用；区间外/非 Windows 是 no-op。
 install_wgc_compat()
@@ -73,9 +80,12 @@ config = {
     },
     "windows": {
         "exe": [GAME_PROCESS_NAME],
-        # 启动器窗口标题「白银之城」用于消歧与截图目标；游戏主窗口标题未取证，
-        # 这里只在等待启动器时用，不参与游戏内判定
-        "title": "白银之城",
+        # 截图目标窗口的标题：必须是游戏主窗口的真实标题，不是启动器的「白银之城」。
+        # ok-script 的 find_hwnd 用这个标题做精确匹配（title != text 直接排除），
+        # 写「白银之城」会把标题为「SilverPalace  」的游戏主窗口过滤掉 → hwnd=0 → 截图全空。
+        # 2026-12-18 实机取证：主窗口标题为 'SilverPalace  '（尾部两个空格，精确匹配必须带上）。
+        # 启动器任务的窗口识别用自己的 LAUNCHER_UI_TITLE 正则，不依赖这里，改这里不影响启动链。
+        "title": "SilverPalace  ",
         # 启动/设备准备阶段必须用 PostMessage：后台也能抓帧，无窗口冷启动时不卡首帧。
         # 进入游戏后的点击由 tasks/launcher.py 的 ensure_capture 切到 Pynput。
         "interaction": ["PostMessage"],
@@ -95,31 +105,56 @@ config = {
         "template_folder": str(ROOT / "assets" / "templates"),
         "default_threshold": 0.8,
     },
-    # 自动战斗热键（默认值按 2026-12-16 公测界面/键位资料：E/Q/F 处决/Shift/右键化解/中键锁定/1-4 切人；
-    # Extra Key r 未取证占位。GUI 设置页可改）
+    # 全局配置（设置页标签）：安装/进程这类「按机器一份」的参数放这里，不放任务配置。
+    # - Combat Hotkey：自动战斗热键（默认值按 2026-12-16 公测界面/键位资料：E/Q/F 处决/
+    #   Shift/右键化解/中键锁定/1-4 切人；Extra Key r 未取证占位。GUI 设置页可改）
+    # - Game Install：安装根 / 启动器路径 / 游戏进程名 / TapTap 兜底 / 僵尸进程处理
+    #   （2026-12-19：从「启动游戏」任务配置上移，任务侧只留「怎么点、等多久、怎么算成功」）
     "global_configs": [
         make_combat_hotkey_option(),
+        make_game_install_option(),
     ],
+    # ok-script 3.0.13 任务页的配色/页签图标：每个任务自己的 icon/分组在
+    # tasks/task_ui.py 设置（缺 icon 时框架会把任务名首字当占位图标）；
+    # 这里按分组/类型统一着色，明暗主题各一套。
+    "task_category_icons": {
+        "all": "tasks",
+        "onetime": "bolt",
+        "trigger": "timer",
+    },
+    "task_category_colors": {
+        "all": {"light": "#52525B", "dark": "#A6A6B3"},
+        "onetime": {"light": "#52525B", "dark": "#A6A6B3"},
+        "trigger": {"light": "#6D28D9", "dark": "#C4B5FD"},
+        "group:日常": {"light": "#4F46E5", "dark": "#A5B4FC"},
+        "group:月度": {"light": "#B45309", "dark": "#FCD34D"},
+        "group:只读巡检": {"light": "#0E7490", "dark": "#67E8F9"},
+        "group:骨架": {"light": "#78716C", "dark": "#A8A29E"},
+    },
     "onetime_tasks": [
-        # 启动链路任务：启动器 → 开始按钮 → 等客户端进程（主世界判据需另配模板）
+        # 日常主入口（2026-12-19 整理）：任务页只显示这一条日常；
+        # 待办/邮箱/清体力+战斗/侦探行令 全是它配置页里的开关
+        # （Run Todo Daily / Claim Mail / Run Stamina / Run Detective Pass）。
+        ["tasks.one_dragon", "OneDragonTask"],
+        # 手动预热游戏：官方启动器拉起 → 点开始 → 等客户端 → 标题页 → 主世界确认
         ["tasks.launcher", "LauncherTask"],
-        # 任何任务启动前先确保游戏已打开（enable_after_start）
+        # ---- 以下均为任务页隐藏（visible=False），保留注册供自动执行 / 调试 / 离线单测 ----
+        # 自动拉起游戏：enable_after_start 预钩子，任何任务启动前自动检查，不需要手点
         ["tasks.launcher", "AutoStartGameTask"],
-        # 第一个日常：主世界 → ESC → 待办事项 → 城中漫游 → 领取可见奖励 → 退回主世界
-        # →（默认开启）邮箱领取：ESC → 右上邮件图标 →「领取全部」→ 退回主世界
+        # 子流程的独立任务壳：任务页不显示；日常执行统一走一条龙的配置开关
         ["tasks.daily", "TodoDailyTask"],
-        # 邮箱领取单独一项：主世界 → ESC → 邮件图标 →「领取全部」→ 退回主世界
         ["tasks.mail", "MailDailyTask"],
-        # 清体力：主世界 → ESC → 待办事项 → 历练 → 日常筹备 → 实战锻炼「前往」→ 快速移动
-        # → 走到沙漏边按 F「开启历练」→ 详情页「进入历练」→ 进入副本（战斗/结算未接入）
         ["tasks.stamina", "StaminaTask"],
+        ["tasks.detective_pass", "DetectivePassDailyTask"],
+        ["tasks.estate", "EstateDailyTask"],
+        # 商城月度采购壳：任务页不显示；一条龙启动时按 `Run Mall Monthly` 开关检测执行
+        ["tasks.mall", "MallMonthlyTask"],
 
-        # ---- 借鉴其他 ok-sp 项目补的骨架（2026-12-17）----
-        # 只读核验：整窗 OCR / 按模块巡检，不点击、零风险，可直接手跑
+        # 开发者只读工具：整窗 OCR / 按模块巡检（不点击、零风险），任务页不显示
         ["tasks.inspection", "ScreenReadTask"],
         ["tasks.inspection", "DailyInspectionTask"],
         # 页面骨架：默认禁用、坐标走配置、留空拒绝点击；判定逻辑离线可测。
-        # 要启用须先实机截图夹具 + 把坐标写进 configs/<Task>.json + 确认 ACE 口径。
+        # 默认 visible=False（不在任务页占位）；实机取证完成后把对应任务 visible 置回 True。
         ["tasks.flow_modules", "EstateIncomeTask"],
         ["tasks.flow_modules", "SignInFlowTask"],
         ["tasks.flow_modules", "RoamFootprintTask"],
@@ -127,10 +162,26 @@ config = {
         ["tasks.flow_modules_extra", "CoffeeWorkshopTask"],
         ["tasks.flow_modules_extra", "ScarletGambitTask"],
         ["tasks.flow_modules_extra", "HilbertHotelTask"],
+        # 2026-12-21 新功能任务壳（默认隐藏；日常入口统一走一条龙的 Run Xxx 开关，
+        # 实机验证/手动运行时可直接在任务配置里启用对应 "Run ..." 开关）：
+        ["tasks.stage_plan", "StagePlanDailyTask"],
+        ["tasks.dispatch", "DispatchDailyTask"],
+        ["tasks.active_boost", "ActiveBoostDailyTask"],
+        ["tasks.signin", "SignInTask"],
+        ["tasks.roam", "RoamGiftTask"],
+        ["tasks.entry_flow", "EntryFlowTask"],
+        ["tasks.coffee_flow", "CoffeeWorkshopFlowTask"],
+        ["tasks.vine_flow", "ScarletGambitFlowTask"],
+        ["tasks.hotel", "HilbertHotelFlowTask"],
+        # 骑术没有入口导航：保留为任务页手动任务（需手动到赛前页，默认开关关闭）
+        ["tasks.race", "RoyalRaceFlowTask"],
     ],
-    # 自动战斗框架（TriggerTask）：默认关闭，读屏扩展点实机校准后才可启用
+    # 自动触发任务（TriggerTask）：任务页「触发任务」区的开关，默认关闭
     "trigger_tasks": [
         ["tasks.combat.auto_combat", "AutoCombatTask"],
+        # 2026-12-21：常驻触发辅助（默认 _enabled=False；未实机验证，任务页触发区显示）
+        ["tasks.quest_flow", "QuestFlowTask"],
+        ["tasks.clues_flow", "CluesFlowTask"],
     ],
     "mcp": {
         "enabled": False,
@@ -138,3 +189,9 @@ config = {
         "artifact_directory": str(ROOT / "logs" / "mcp"),
     },
 }
+
+# 预览/保存截图副本的隐私遮挡：ok-script 的 Screenshot.to_pil_image 会对帧副本调用
+# screenshot_processor；识别帧（next_frame/OCR）不过这个钩子。install 会串联已有处理器并
+# 在左下 UID 区做马赛克 + 标注「UID 已隐藏」；overlay 在配置导入阶段通常尚未创建，
+# 拿不到时只安装 screenshot_processor（幂等）。
+install_preview_privacy(config)

@@ -29,6 +29,84 @@
       "file_name": "combat_hud_energy_full.png",
       "width": 1917,
       "height": 1079
+    },
+    {
+      "id": 6,
+      "file_name": "estate_ready.png",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "id": 7,
+      "file_name": "esc_menu.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 8,
+      "file_name": "combat_party_exhausted.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 9,
+      "file_name": "combat_execute_prompt.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 10,
+      "file_name": "training_claim_world.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 11,
+      "file_name": "party_hud_firtho.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 12,
+      "file_name": "mall_esc_menu.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 13,
+      "file_name": "mall_home.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 14,
+      "file_name": "mall_thought_shards.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 15,
+      "file_name": "mall_thought_gravel.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 16,
+      "file_name": "mall_audit_dialog.png",
+      "width": 1919,
+      "height": 1079
+    },
+    {
+      "id": 17,
+      "file_name": "mall_puzzle_dialog.png",
+      "width": 1918,
+      "height": 1078
+    },
+    {
+      "id": 18,
+      "file_name": "mall_reward_audit.png",
+      "width": 1917,
+      "height": 1079
     }
   ],
   "annotations": [
@@ -63,12 +141,12 @@
       "image_id": 1,
       "category_id": 3,
       "bbox": [
-        1820.0,
-        1025.0,
-        47.0,
-        27.0
+        1835.0,
+        1032.0,
+        28.0,
+        16.0
       ],
-      "area": 1269.0,
+      "area": 448.0,
       "iscrowd": 0
     },
     {
@@ -213,6 +291,175 @@
       ],
       "area": 4844.0,
       "iscrowd": 0
+    },
+    {
+      "id": 15,
+      "image_id": 6,
+      "category_id": 15,
+      "bbox": [
+        40.0,
+        32.0,
+        184.0,
+        64.0
+      ],
+      "area": 11776.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 16,
+      "image_id": 6,
+      "category_id": 16,
+      "bbox": [
+        906.0,
+        126.0,
+        116.0,
+        46.0
+      ],
+      "area": 5336.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 17,
+      "image_id": 6,
+      "category_id": 17,
+      "bbox": [
+        40.0,
+        240.0,
+        114.0,
+        46.0
+      ],
+      "area": 5244.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 18,
+      "image_id": 7,
+      "category_id": 18,
+      "bbox": [
+        1315.0,
+        526.0,
+        66.0,
+        90.0
+      ],
+      "area": 5940.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 19,
+      "image_id": 8,
+      "category_id": 19,
+      "bbox": [
+        181.0,
+        819.0,
+        17.0,
+        24.0
+      ],
+      "area": 408.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 20,
+      "image_id": 4,
+      "category_id": 20,
+      "bbox": [
+        97.0,
+        923.0,
+        26.0,
+        30.0
+      ],
+      "area": 780.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 21,
+      "image_id": 4,
+      "category_id": 21,
+      "bbox": [
+        202.0,
+        997.0,
+        26.0,
+        30.0
+      ],
+      "area": 780.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 22,
+      "image_id": 4,
+      "category_id": 22,
+      "bbox": [
+        274.0,
+        895.0,
+        26.0,
+        30.0
+      ],
+      "area": 780.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 23,
+      "image_id": 9,
+      "category_id": 23,
+      "bbox": [
+        929.0,
+        604.0,
+        29.0,
+        29.0
+      ],
+      "area": 841.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 24,
+      "image_id": 10,
+      "category_id": 24,
+      "bbox": [
+        934.0,
+        290.0,
+        39.0,
+        27.0
+      ],
+      "area": 1053.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 25,
+      "image_id": 11,
+      "category_id": 25,
+      "bbox": [
+        278.0,
+        858.0,
+        34.0,
+        38.0
+      ],
+      "area": 1292.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 26,
+      "image_id": 11,
+      "category_id": 26,
+      "bbox": [
+        198.0,
+        962.0,
+        42.0,
+        40.0
+      ],
+      "area": 1680.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 27,
+      "image_id": 17,
+      "category_id": 27,
+      "bbox": [
+        1268.0,
+        621.0,
+        40.0,
+        40.0
+      ],
+      "area": 1600.0,
+      "iscrowd": 0
     }
   ],
   "categories": [
@@ -284,6 +531,71 @@
     {
       "id": 14,
       "name": "combat_player_energy_full",
+      "supercategory": ""
+    },
+    {
+      "id": 15,
+      "name": "estate_title",
+      "supercategory": ""
+    },
+    {
+      "id": 16,
+      "name": "estate_plan",
+      "supercategory": ""
+    },
+    {
+      "id": 17,
+      "name": "estate_milestone",
+      "supercategory": ""
+    },
+    {
+      "id": 18,
+      "name": "estate_menu_entry",
+      "supercategory": ""
+    },
+    {
+      "id": 19,
+      "name": "party_slot_badge_1",
+      "supercategory": ""
+    },
+    {
+      "id": 20,
+      "name": "party_slot_badge_2",
+      "supercategory": ""
+    },
+    {
+      "id": 21,
+      "name": "party_slot_badge_3",
+      "supercategory": ""
+    },
+    {
+      "id": 22,
+      "name": "party_slot_badge_4",
+      "supercategory": ""
+    },
+    {
+      "id": 23,
+      "name": "combat_execute_prompt",
+      "supercategory": ""
+    },
+    {
+      "id": 24,
+      "name": "training_claim_marker",
+      "supercategory": ""
+    },
+    {
+      "id": 25,
+      "name": "char_firtho",
+      "supercategory": ""
+    },
+    {
+      "id": 26,
+      "name": "char_cynthia_ii",
+      "supercategory": ""
+    },
+    {
+      "id": 27,
+      "name": "mall_quantity_plus",
       "supercategory": ""
     }
   ]

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import cv2
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 if ROOT not in sys.path:
@@ -29,6 +30,8 @@ from tasks.combat.auto_combat import AutoCombatTask  # noqa: E402
 from tasks.combat.base_task import (  # noqa: E402
     DEFAULT_COMBAT_CONFIG,
     DEFAULT_COMBAT_FEATURE_NAMES,
+    EXHAUSTED_TOAST_TEXT,
+    PARTY_SLOT_BOXES,
     PLAYER_AMMO_FULL_FEATURE,
     PLAYER_ENERGY_FULL_FEATURE,
     BaseCombatTask,
@@ -42,6 +45,12 @@ from tasks.combat.character import (  # noqa: E402
     SwitchPriority,
 )
 from tasks.combat.hotkeys import DEFAULT_HOTKEYS  # noqa: E402
+from tasks.combat.party_state import slot_is_exhausted  # noqa: E402
+from tasks.combat.execute_prompt import (  # noqa: E402
+    EXECUTE_PROMPT_FEATURE,
+    execute_prompt_ring_present,
+)
+from tasks.combat.ammo_state import count_bullets  # noqa: E402
 
 FIXTURE_DIR = ROOT / "ok_templates"
 
@@ -91,6 +100,10 @@ class FakeTaskMixin:
         self.logs = []
         self.keys = []
         self.key_holds = []
+        self.key_downs = []
+        self.key_ups = []
+        self.key_hold_log = []
+        self._key_down_at = {}
         self.clicks = []
         self.events = []
         self.next_frames = 0
@@ -140,6 +153,17 @@ class FakeTaskMixin:
         self.keys.append(key)
         down_time = kwargs.get("down_time", args[0] if args else None)
         self.key_holds.append((key, down_time))
+
+    def send_key_down(self, key, *args, **kwargs):
+        self.keys.append(key)
+        self.key_downs.append(key)
+        self._key_down_at[key] = time.time()
+
+    def send_key_up(self, key, *args, **kwargs):
+        self.key_ups.append(key)
+        started = self._key_down_at.pop(key, None)
+        if started is not None:
+            self.key_hold_log.append((key, time.time() - started))
 
     def mouse_down(self, *args, **kwargs):
         self.events.append("mouse_down")
@@ -212,6 +236,20 @@ class FakeCombatHotkeyTask(FakeCombatTask):
         return BaseCombatTask.send_action_key(self, action, char)
 
 
+class FakeBlindCombatTask(FakeCombatTask):
+    """走 BaseCombatTask 真实 action_available/发键（E/Q Assumed Actions 盲发 + 冷却；
+    F 处决提示读屏门控），不用 FakeTask 的 action_state 桩，用来验证真实门控与发键。"""
+
+    def action_available(self, action, char=None):
+        return BaseCombatTask.action_available(self, action, char)
+
+    def send_action_key(self, action, char=None):
+        return BaseCombatTask.send_action_key(self, action, char)
+
+    def hold_action_key(self, action, duration, char=None):
+        return BaseCombatTask.hold_action_key(self, action, duration, char)
+
+
 class FakeAutoCombatTask(FakeTaskMixin, AutoCombatTask):
     def __init__(self, config=None, team_index=0, team_count=4):
         self._setup_fake(config=config, team_index=team_index, team_count=team_count)
@@ -260,16 +298,28 @@ class DefaultsTest(unittest.TestCase):
         self.assertFalse(task.default_config["_enabled"])
         # 配置直接带 _enabled=true 启动（不走 disable()）时 run() 也必须能读到该标志
         self.assertFalse(task._reset_combat_on_run)
-        for key in ("Combat Features", "Combat Feature Threshold", "Ammo Full Feature",
-                    "Energy Full Feature", "Max Combat Seconds", "Use Ultimate",
-                    "Switch to Healer before and after Combat"):
+        for key in ("Combat Features", "Combat Feature Threshold", "Combat Exit Frames",
+                    "Ammo Full Feature", "Energy Full Feature", "Execute Prompt Feature",
+                    "Max Combat Seconds",
+                    "Use Ultimate", "Switch to Healer before and after Combat",
+                    "Switch Retry Cooldown",
+                    "Assumed Actions", "Assumed Action Cooldown", "React to Flash",
+                    "Flash Diagnostic Seconds"):
             self.assertIn(key, task.default_config)
             self.assertIn(key, task.config_description)
+        for key in task.default_config:
+            if not key.startswith("_"):
+                self.assertIn(key, task.config_description, f"{key} 缺少 config_description")
+        self.assertEqual(task.default_config["Combat Exit Frames"], 3)
+        self.assertEqual(task.default_config["Assumed Actions"], "skill,ultimate")
+        self.assertEqual(task.default_config["Assumed Action Cooldown"], 0.5)
+        self.assertTrue(task.default_config["React to Flash"])
         self.assertEqual(
             task.default_config["Combat Features"], ",".join(DEFAULT_COMBAT_FEATURE_NAMES)
         )
         self.assertEqual(task.default_config["Ammo Full Feature"], PLAYER_AMMO_FULL_FEATURE)
         self.assertEqual(task.default_config["Energy Full Feature"], PLAYER_ENERGY_FULL_FEATURE)
+        self.assertEqual(task.default_config["Execute Prompt Feature"], EXECUTE_PROMPT_FEATURE)
         self.assertTrue(task.default_config["Combat Features"])
         self.assertEqual(task.default_config["Max Combat Seconds"], 600)
 
@@ -419,8 +469,69 @@ class SwitchVotingTest(unittest.TestCase):
         self.task._record_switch_chain(self.sub, self.main, has_intro=False)
         self.assertEqual(self.task.support_chain_without_intro, 0)
 
+    def test_four_person_team_cycles_all_subs_before_main(self):
+        # 4 人队 = 1 主 C + 3 副 C：三次辅助要都轮到，再回主 C，不能固定跳过 3 号位考狄莱
+        task = FakeCombatTask()
+        chars = [
+            CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS),
+            CharB(task, 1, char_name="char_b", char_type=CharType.SUB_DPS),
+            CharB(task, 2, char_name="char_c", char_type=CharType.SUB_DPS),
+            CharB(task, 3, char_name="char_d", char_type=CharType.SUB_DPS),
+        ]
+        task.chars = chars
+        chars[0].is_current_char = True
+        targets = []
+        current = chars[0]
+        now = time.time()
+        for _ in range(5):
+            target = task._choose_switch_target(current, has_intro=False)
+            targets.append(target.char_name)
+            task._record_switch_chain(current, target, has_intro=False)
+            now += 1.0
+            target.last_switch_in_time = now
+            task._char_switch_in_history[target.char_name] = now
+            current = target
+        self.assertEqual(targets, ["char_b", "char_c", "char_d", "char_a", "char_b"])
+
+    def test_rotation_history_and_chain_survive_state_reset(self):
+        task = FakeCombatTask()
+        chars = [
+            CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS),
+            CharB(task, 1, char_name="char_b", char_type=CharType.SUB_DPS),
+            CharB(task, 2, char_name="char_c", char_type=CharType.SUB_DPS),
+            CharB(task, 3, char_name="char_d", char_type=CharType.SUB_DPS),
+        ]
+        task.chars = chars
+        task._char_switch_in_history["char_b"] = time.time()
+        task.support_chain_without_intro = 2
+        task.reset_combat_state("test reset")
+        self.assertEqual(task.support_chain_without_intro, 2)
+        self.assertIn("char_b", task._char_switch_in_history)
+
 
 class SwitchExecutionTest(unittest.TestCase):
+    def test_switch_timeout_backs_off_keeps_current_char(self):
+        # 2026-12-18 修复：切换超时不再抛 NotInCombatException 结束整轮战斗，而是进入冷却、
+        # 保持当前角色继续输出（旧实机 10s 超时 + 结束本轮导致反复重来/零输出）
+        task = FakeCombatTask()
+        main, sub, healer = build_team(task, current_index=0)
+        task.press_switch_effect = False
+        task.switch_time_out = 0.12
+        task.switch_char_time_out = 0.12
+        started = time.time()
+        self.assertFalse(task.switch_to_char(main, healer))
+        self.assertLess(time.time() - started, 1.0)
+        self.assertTrue(task.has_log("warning", "切换角色超时"))
+        self.assertIs(task.get_current_char(), main)
+        self.assertEqual(task.team_index, main.index)
+        # 冷却期内再次请求切人直接回退当前角色输出，不再发切换键空转
+        switches_before = [e for e in task.events if isinstance(e, tuple)]
+        self.assertFalse(task.switch_next_char(main))
+        switches_after = [e for e in task.events if isinstance(e, tuple)]
+        self.assertEqual(switches_after, switches_before)
+        self.assertTrue(task.has_log("debug", "切人失败冷却中"))
+        self.assertGreaterEqual(len(task.clicks), 1)
+
     def test_switch_next_char_with_full_gauge_intro(self):
         task = FakeCombatTask()
         main, sub, healer, extra = build_team(
@@ -463,18 +574,6 @@ class SwitchExecutionTest(unittest.TestCase):
         self.assertFalse(task.switch_next_char(main))
         self.assertTrue(task.clicks)
         self.assertTrue(task.has_log("warning", "找不到可切换角色"))
-
-    def test_switch_timeout_raises_not_in_combat(self):
-        task = FakeCombatTask()
-        main, sub, healer = build_team(task, current_index=0)
-        task.press_switch_effect = False
-        task.switch_time_out = 0.12
-        task.switch_char_time_out = 0.12
-        started = time.time()
-        with self.assertRaises(NotInCombatException):
-            task.switch_to_char(main, healer)
-        self.assertLess(time.time() - started, 1.0)
-        self.assertTrue(task.has_log("warning", "切换角色超时"))
 
     def test_not_in_combat_during_switch_raises_before_pressing(self):
         task = FakeCombatTask()
@@ -587,11 +686,20 @@ class BaseCharacterActionTest(unittest.TestCase):
         self.assertFalse(char.hold_skill(0.2))
         self.assertEqual(task.keys, [])
         self.assertEqual(task.key_holds, [])
+        self.assertEqual(task.key_downs, [])
 
-        # 技能可用：发送 E 并记录按住时长；execute 走真实热键映射发送 F
+        # 技能可用：按下 E → combat_sleep(0.25) 轮询闪光 → 松开；记录实际按住时长
         task.action_state["skill"] = True
         self.assertTrue(char.hold_skill(0.25))
-        self.assertEqual(task.key_holds[-1], ("e", 0.25))
+        self.assertEqual(task.key_downs[-1], "e")
+        self.assertEqual(task.key_ups[-1], "e")
+        self.assertEqual(task.key_hold_log[-1][0], "e")
+        self.assertAlmostEqual(task.key_hold_log[-1][1], 0.25, delta=0.08)
+        # 处决 F 不再是裸发原语：execute() 内部同样必须 action_available('execute')
+        task.action_state["execute"] = False
+        self.assertFalse(char.execute())
+        self.assertNotIn("f", task.keys)
+        task.action_state["execute"] = True
         self.assertTrue(char.execute())
         self.assertEqual(task.keys[-1], "f")
 
@@ -599,6 +707,7 @@ class BaseCharacterActionTest(unittest.TestCase):
         task2 = FakeCombatHotkeyTask()
         task2.key_config = {"Ultimate Key": "q"}
         task2.action_state["skill"] = True
+        task2.action_state["execute"] = True
         char2 = PlainChar(task2, 0, char_name="p2")
         task2.chars = [char2, None, None, None]
         self.assertFalse(char2.execute())
@@ -615,7 +724,9 @@ class BaseCharacterActionTest(unittest.TestCase):
         char3 = PlainChar(task3, 0, char_name="p3")
         task3.chars = [char3, None, None, None]
         self.assertTrue(char3.hold_skill(0.3))
-        self.assertEqual(task3.key_holds[-1], ("g", 0.3))
+        self.assertEqual(task3.key_downs[-1], "g")
+        self.assertEqual(task3.key_ups[-1], "g")
+        self.assertAlmostEqual(task3.key_hold_log[-1][1], 0.3, delta=0.08)
 
 
 class HotkeyTest(unittest.TestCase):
@@ -705,6 +816,21 @@ class RegistryAndLoadTest(unittest.TestCase):
         self.assertTrue(task.load_chars())
         self.assertIs(task.chars[0], first_char)
         self.assertIs(task.get_current_char(), task.chars[1])
+
+    def test_switch_history_restored_after_reset_reload(self):
+        task = FakeCombatTask(team_index=0)
+        task.custom_team_root = self.tmp
+        task.templates = {"box0": "char_a", "box1": "char_b", "box2": "char_c", "box3": "char_d"}
+        self.assertTrue(task.load_chars())
+        self.assertTrue(task.switch_to_char(task.chars[0], task.chars[1]))
+        recorded = task.chars[1].last_switch_in_time
+        self.assertGreater(recorded, 0)
+        task.reset_combat_state("test reset")
+        task.team_index = 0
+        self.assertTrue(task.load_chars())
+        self.assertAlmostEqual(task.chars[1].last_switch_in_time, recorded, delta=0.001)
+        # 重置后主 C 再次交棒应轮到尚未切入的 char_c，而不是又选刚切过的 char_b
+        self.assertIs(task._choose_switch_target(task.chars[0], has_intro=False), task.chars[2])
 
     def test_unknown_char_fallback(self):
         task = FakeCombatTask()
@@ -894,6 +1020,19 @@ class CombatLoopTest(unittest.TestCase):
         self.assertLessEqual(len(count), 20)
         self.assertTrue(task.has_log("warning", "上限"))
 
+    def test_external_stop_skips_post_combat_healer_switch(self):
+        task = self._make_task(config={"Switch to Healer before and after Combat": True})
+
+        def on_perform(char):
+            task.combat = False
+
+        task.on_perform = on_perform
+        with mock.patch.object(task, "combat_round_should_stop", side_effect=[False, True]), \
+                mock.patch.object(task, "switch_healer") as switch_healer:
+            self.assertTrue(task.run_combat_round())
+        # 循环开头切奶妈 1 次；外部停止条件（失败结算页）命中后收尾不再切奶妈/发战斗输入
+        switch_healer.assert_called_once()
+
     def test_run_handles_task_disabled_and_disable_reset(self):
         task = self._make_task(config={"Switch to Healer before and after Combat": False})
 
@@ -981,11 +1120,381 @@ class CombatLoopTest(unittest.TestCase):
             find_one.assert_called_once_with("custom_energy_full", threshold=0.75)
 
 
+    def test_player_ammo_count_reads_lit_bullet_icons(self):
+        # 2026-12-19 使用者口径：弹药数量就是 HUD 上亮着的子弹图标数；
+        # 用四张实机/视频帧 6/6、2/6、4/6 和脱战/主世界负样本回归（含 1280x720 缩放）。
+        cases = (
+            ("combat_hud_full_ammo.png", 6),
+            ("daily_training_combat.png", 6),
+            ("combat_hud.png", 2),
+            ("combat_hud_energy_full.png", 2),
+            ("combat_hud_energy_partial.png", 4),
+            ("combat_out_of_combat.jpg", 0),
+            ("main_world.png", 0),
+        )
+        for name, expected in cases:
+            frame = cv2.imread(str(FIXTURE_DIR / name))
+            self.assertIsNotNone(frame, name)
+            with self.subTest(fixture=name, size="native"):
+                self.assertEqual(count_bullets(frame), expected)
+            with self.subTest(fixture=name, size="1280x720"):
+                self.assertEqual(count_bullets(cv2.resize(frame, (1280, 720))), expected)
+        self.assertIsNone(count_bullets(None))
+        self.assertIsNone(count_bullets(np.zeros((0, 0, 3), dtype=np.uint8)))
+
+    def test_get_player_ammo_count_uses_current_frame_or_none(self):
+        task = FakeCombatTask()
+        self.assertIsNone(task.get_player_ammo_count())
+        for name, expected in (
+            ("combat_hud.png", 2),
+            ("combat_hud_energy_partial.png", 4),
+        ):
+            frame = cv2.imread(str(FIXTURE_DIR / name))
+            with mock.patch.object(
+                FakeCombatTask, "frame", new_callable=mock.PropertyMock, return_value=frame
+            ):
+                self.assertEqual(task.get_player_ammo_count(), expected)
+
+
+class CombatRobustnessTest(unittest.TestCase):
+    """2026-12-18 实机问题回归：入战滞回、头像槽位记忆、切人失败回退。"""
+
+    def setUp(self):
+        char_registry.clear_characters()
+        custom_team.clear_team_char_cache()
+        char_registry.register_character(CharA, "char_a", CharType.MAIN_DPS)
+        char_registry.register_character(CharB, "char_b", CharType.SUB_DPS)
+        char_registry.register_character(CharC, "char_c", CharType.HEALER)
+        char_registry.register_character(CharD, "char_d", CharType.MAIN_DPS)
+
+    def tearDown(self):
+        char_registry.clear_characters()
+        custom_team.clear_team_char_cache()
+
+    def test_in_combat_hysteresis_requires_consecutive_misses(self):
+        task = FakeCombatTask(config={"Combat Features": "enemy_hp", "Combat Exit Frames": 3})
+        task.features_present = {"enemy_hp"}
+        self.assertTrue(BaseCombatTask.in_combat(task))
+        task.features_present = set()
+        self.assertTrue(BaseCombatTask.in_combat(task))   # 第 1 帧掉帧：不退出
+        self.assertTrue(BaseCombatTask.in_combat(task))   # 第 2 帧掉帧：仍不退出
+        self.assertFalse(BaseCombatTask.in_combat(task))  # 连续第 3 帧才判定退出
+        task.features_present = {"enemy_hp"}
+        self.assertTrue(BaseCombatTask.in_combat(task))   # 重新命中立即入战
+
+    def test_in_combat_hysteresis_frame_confirm(self):
+        task = FakeCombatTask(config={"Combat Features": "enemy_hp", "Combat Exit Frames": 3})
+        task._current_frame = lambda: object()
+        frame_pulls = []
+        task.next_frame = lambda: frame_pulls.append(1) or object()
+
+        state = {"hit": True}
+        task.find_one = lambda name, **kwargs: object() if state["hit"] else None
+        self.assertTrue(BaseCombatTask.in_combat(task))
+
+        # 单帧未命中：取新帧复核时命中 → 保持战斗中，不打断整轮
+        state["hit"] = False
+        calls = {"n": 0}
+
+        def flicker_find_one(name, **kwargs):
+            calls["n"] += 1
+            return object() if calls["n"] >= 2 else None
+
+        task.find_one = flicker_find_one
+        self.assertTrue(BaseCombatTask.in_combat(task))
+        self.assertEqual(len(frame_pulls), 1)
+
+        # 连续 3 帧全未命中才退出（当前帧 1 + 复核 2 帧）
+        task.find_one = lambda name, **kwargs: None
+        frame_pulls.clear()
+        self.assertFalse(BaseCombatTask.in_combat(task))
+        self.assertEqual(len(frame_pulls), 2)
+
+    def test_in_combat_exit_frames_can_be_disabled(self):
+        task = FakeCombatTask(config={"Combat Features": "enemy_hp", "Combat Exit Frames": 1})
+        task.features_present = {"enemy_hp"}
+        self.assertTrue(BaseCombatTask.in_combat(task))
+        task.features_present = set()
+        self.assertFalse(BaseCombatTask.in_combat(task))
+
+    def test_remembered_slot_char_used_when_avatar_match_fails(self):
+        task = FakeCombatTask()
+        task.templates = {
+            "box0": "char_a", "box1": "char_b", "box2": "char_c", "box3": "char_d",
+        }
+        self.assertTrue(task.load_chars())
+        self.assertEqual(task._slot_char_memory[:4], ["char_a", "char_b", "char_c", "char_d"])
+        # 战斗中劳伦变暗识别失败：旧对象清空后仍按槽位记忆恢复角色类，不回落 BaseChar
+        task.chars = [None, None, None, None]
+        task.templates.pop("box1")
+        self.assertTrue(task.load_chars())
+        self.assertIsInstance(task.chars[1], CharB)
+        self.assertEqual(task.chars[1].char_name, "char_b")
+        self.assertTrue(task.has_log("info", "沿用记忆角色 char_b"))
+
+    def test_team_state_counts_remembered_slot_for_current_detection(self):
+        task = FakeCombatTask()
+        # box1（劳伦）战斗中变暗模板不命中，但槽位记忆仍在：不因漏识别就把当前位误判成 1 号位
+        task.templates = {"box0": "char_a", "box2": "char_c", "box3": "char_d"}
+        task._slot_char_memory = ["char_a", "char_b", "char_c", "char_d"]
+        task._slot_badge_visible = lambda box: box != "box1"
+        in_team, current_index, count = BaseCombatTask.get_team_state(task)
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 1)
+        self.assertEqual(count, 4)
+
+    def test_known_roster_skips_avatar_matching_entirely(self):
+        task = FakeCombatTask(team_index=0)
+        # 4 个槽位都记住角色后：队伍状态只读角标，load_chars 直接从记忆建角色，不再匹配头像
+        task._slot_char_memory = ["char_a", "char_b", "char_c", "char_d"]
+        task.templates = {}
+        task.find_best_match_in_box = mock.Mock(
+            side_effect=AssertionError("已知槽位不应再做头像模板匹配")
+        )
+        in_team, current_index, count = BaseCombatTask.get_team_state(task)
+        self.assertTrue(in_team)
+        self.assertEqual(count, 4)
+        self.assertEqual(current_index, 0)
+        self.assertTrue(task.load_chars())
+        self.assertEqual(
+            [getattr(char, "char_name", None) for char in task.chars],
+            ["char_a", "char_b", "char_c", "char_d"],
+        )
+        self.assertFalse(task.find_best_match_in_box.called)
+
+    def test_char_registry_fallback_name_builds_remembered_char(self):
+        task = FakeCombatTask()
+        task.templates = {}
+        char = char_registry.get_char_by_pos(task, "box1", 1, None, fallback_name="char_b")
+        self.assertIsInstance(char, CharB)
+        self.assertEqual(char.char_name, "char_b")
+        self.assertEqual(char.index, 1)
+
+
+class BlindActionTest(unittest.TestCase):
+    """2026-12-19：E/Q 按 Assumed Actions 盲发 + 发键冷却；F 处决必须识别到提示才按
+    （取消 execute 盲发，旧配置里残留 execute 也忽略）；parry/extra 不在名单内不发。"""
+
+    def test_default_assumed_actions_enable_eq_with_cooldown(self):
+        task = FakeBlindCombatTask()
+        for action in ("skill", "ultimate"):
+            self.assertTrue(task.action_available(action), action)
+        # execute 已取消盲发：没有处决提示帧时不可用；parry/extra/dodge 也不在盲发名单
+        for action in ("execute", "parry", "extra", "dodge"):
+            self.assertFalse(task.action_available(action), action)
+
+        self.assertTrue(BaseCombatTask.send_action_key(task, "skill"))
+        self.assertEqual(task.keys[-1], "e")
+        self.assertFalse(task.action_available("skill"))  # 刚发键，冷却中
+        self.assertTrue(task.action_available("ultimate"))  # 各动作冷却独立
+        task._blind_action_sent_at["skill"] -= 1.0
+        self.assertTrue(task.action_available("skill"))
+
+        self.assertTrue(BaseCombatTask.send_action_key(task, "ultimate"))
+        self.assertEqual(task.keys[-1], "q")
+
+        self.assertTrue(BaseCombatTask.hold_action_key(task, "skill", 0.2))
+        self.assertEqual(task.key_downs[-1], "e")
+        self.assertEqual(task.key_ups[-1], "e")
+        self.assertAlmostEqual(task.key_hold_log[-1][1], 0.2, delta=0.08)
+        self.assertFalse(task.action_available("skill"))
+
+    def test_execute_requires_prompt_and_shares_action_cooldown(self):
+        task = FakeBlindCombatTask()
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        # 默认没有处决提示帧 -> try_execute 不发 F
+        self.assertFalse(char.try_execute())
+        self.assertEqual(task.keys, [])
+        # 识别到处决提示 -> 按 F；随后进入 Assumed Action Cooldown，提示仍在也不连按
+        task.is_execute_prompt_visible = lambda frame=None: True
+        self.assertTrue(task.action_available("execute"))
+        self.assertTrue(char.try_execute())
+        self.assertEqual(task.keys[-1], "f")
+        self.assertFalse(task.action_available("execute"))
+        self.assertFalse(char.try_execute())
+        self.assertEqual(task.keys.count("f"), 1)
+        task._blind_action_sent_at["execute"] -= 1.0
+        # 提示消失后冷却结束也不再按 F
+        task.is_execute_prompt_visible = lambda frame=None: False
+        self.assertFalse(char.try_execute())
+        self.assertEqual(task.keys.count("f"), 1)
+
+    def test_assumed_actions_configurable_and_legacy_execute_ignored(self):
+        task = FakeBlindCombatTask(config={"Assumed Actions": ""})
+        for action in ("skill", "ultimate", "execute"):
+            self.assertFalse(task.action_available(action))
+        self.assertEqual(task.pressed_actions, [])
+        self.assertEqual(task.keys, [])
+
+        # 旧配置里残留的 execute 也必须忽略：不能退回盲发，仍要识别到提示才可用
+        task2 = FakeBlindCombatTask(config={"Assumed Actions": "Skill, execute", "Assumed Action Cooldown": "0"})
+        self.assertTrue(task2.action_available("skill"))
+        self.assertFalse(task2.action_available("execute"))
+        self.assertFalse(task2._assumed_actions() & {"execute"})
+        self.assertFalse(task2.action_available("ultimate"))
+        task2.is_execute_prompt_visible = lambda frame=None: True
+        self.assertTrue(task2.action_available("execute"))
+        BaseCombatTask.send_action_key(task2, "skill")
+        self.assertFalse(task2.action_available("skill"))  # 冷却下限 0.05s，防止 0 连按
+
+    def test_character_rotation_presses_eq_blind_and_f_only_with_prompt(self):
+        from tasks.combat.chars.afu import Afu
+        from tasks.combat.chars.cordelia import Cordelia
+        from tasks.combat.chars.detective import Detective
+        from tasks.combat.chars.lorin import Lorin
+
+        def run_rotation(cls, prompt_visible):
+            task = FakeBlindCombatTask(team_index=0)
+            if prompt_visible:
+                task.is_execute_prompt_visible = lambda frame=None: True
+            task.chars = [
+                cls(task, index, char_name=f"char_{index}")
+                for index in range(4)
+            ]
+            for char in task.chars:
+                char.is_current_char = char.index == 0
+            char = task.chars[0]
+            for attr in (
+                "ULTIMATE_TIMEOUT", "SKILL_TIMEOUT", "CHARGED_SKILL_DURATION",
+                "HEAVY_ATTACK_DURATION", "ATTACK_BURST", "ATTACK_INTERVAL",
+                "NORMAL_ATTACK_INTERVAL",
+            ):
+                if hasattr(char, attr):
+                    setattr(char, attr, 0.02)
+            char.perform_window = 1.4
+            started = time.time()
+            char.perform()
+            self.assertLess(time.time() - started, 3.0)
+            return task, char
+
+        for cls in (Detective, Lorin, Afu, Cordelia):
+            with self.subTest(char=cls.__name__, prompt="visible"):
+                task, char = run_rotation(cls, prompt_visible=True)
+                sent_keys = set(task.keys) | {key for key, _ in task.key_holds}
+                self.assertIn("q", sent_keys, f"{cls.__name__} 应盲发大招 Q")
+                self.assertIn("e", sent_keys, f"{cls.__name__} 应盲发技能 E")
+                self.assertIn("f", sent_keys, f"{cls.__name__} 识别到提示应处决 F")
+                self.assertEqual(task.keys.count("f"), 1, "提示持续可见也不能连按 F")
+                # parry/dodge 只由闪光判定触发，轮转不应发右键
+                self.assertNotIn(("click", "right"), task.clicks)
+                self.assertFalse(char.is_current_char)
+            with self.subTest(char=cls.__name__, prompt="hidden"):
+                task, char = run_rotation(cls, prompt_visible=False)
+                sent_keys = set(task.keys) | {key for key, _ in task.key_holds}
+                self.assertIn("q", sent_keys, f"{cls.__name__} 仍应盲发大招 Q")
+                self.assertIn("e", sent_keys, f"{cls.__name__} 仍应盲发技能 E")
+                self.assertNotIn("f", sent_keys, f"{cls.__name__} 未识别到提示不应按 F")
+                self.assertFalse(char.is_current_char)
+
+
+
+class FakeFlashAudioMonitor:
+    """模拟 FlashAudioMonitor：测试注入事件队列，不碰真实音频设备。"""
+
+    def __init__(self, events=None):
+        self.events = list(events or [])
+        self.started = False
+        self.stopped = False
+        self.available = True
+        self.reason = ""
+        self.error = None
+
+    def start(self):
+        self.started = True
+        return True
+
+    def stop(self):
+        self.stopped = True
+
+    def poll_nowait(self):
+        events, self.events = self.events, []
+        return events
+
+
 class FlashActionTest(unittest.TestCase):
+    def setUp(self):
+        char_registry.clear_characters()
+        custom_team.clear_team_char_cache()
+        char_registry.register_character(CharA, "char_a", CharType.MAIN_DPS)
+        char_registry.register_character(CharB, "char_b", CharType.SUB_DPS)
+        char_registry.register_character(CharC, "char_c", CharType.HEALER)
+        char_registry.register_character(CharD, "char_d", CharType.MAIN_DPS)
+
+    def tearDown(self):
+        char_registry.clear_characters()
+        custom_team.clear_team_char_cache()
+
     def _frame(self, name):
         image = cv2.imread(str(FIXTURE_DIR / name))
         self.assertIsNotNone(image, f"缺少取证夹具 {name}")
         return image
+
+    def test_detect_combat_flash_accepts_frame_property(self):
+        task = FakeCombatHotkeyTask()
+        frame = self._frame("combat_flash_yellow_41s.jpg")
+        with mock.patch.object(BaseTask, "frame", new=property(lambda self: frame)):
+            detection = task.detect_combat_flash()
+        self.assertIsNotNone(detection)
+        self.assertEqual(detection.kind, "yellow")
+
+    def test_poll_flash_fetches_latest_frame_and_respects_toggle(self):
+        task = FakeCombatHotkeyTask()
+        frame = self._frame("combat_flash_yellow_41s.jpg")
+        calls = []
+
+        def next_frame():
+            calls.append(1)
+            return frame
+
+        task.next_frame = next_frame
+        self.assertEqual(task.poll_flash(), "yellow")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(task.clicks[-1], ("click", "right"))
+
+        red_task = FakeCombatHotkeyTask()
+        red_task.next_frame = lambda: self._frame("combat_flash_red_41s.jpg")
+        self.assertEqual(red_task.poll_flash(), "red")
+        self.assertEqual(red_task.keys[-1], "lshift")
+
+        off_task = FakeCombatHotkeyTask(config={"React to Flash": False})
+        off_task.next_frame = next_frame
+        self.assertIsNone(off_task.poll_flash())
+        self.assertEqual(off_task.clicks, [])
+
+    def test_combat_sleep_polls_flash_during_character_wait(self):
+        task = FakeCombatHotkeyTask()
+        frame = self._frame("combat_flash_yellow_41s.jpg")
+        state = {"calls": 0}
+
+        def next_frame():
+            state["calls"] += 1
+            return frame if state["calls"] == 1 else None
+
+        task.next_frame = next_frame
+        char = BaseChar(task, 0, char_name="char_x")
+        started = time.time()
+        char.sleep(0.15)
+        self.assertGreaterEqual(time.time() - started, 0.13)
+        self.assertGreaterEqual(state["calls"], 2)  # 等待期间反复取帧轮询
+        self.assertEqual(task.clicks[-1], ("click", "right"))
+
+    def test_auto_combat_loop_polls_flash_and_reaches_action(self):
+        for fixture, expected_action in (
+            ("combat_flash_yellow_41s.jpg", "parry"),
+            ("combat_flash_red_41s.jpg", "dodge"),
+        ):
+            with self.subTest(fixture=fixture):
+                task = FakeAutoCombatTask(config={"Switch to Healer before and after Combat": False})
+                task.templates = {"box0": "char_a", "box1": "char_b", "box2": "char_c", "box3": "char_d"}
+                frame = self._frame(fixture)
+                task.next_frame = lambda frame=frame: frame
+
+                def on_perform(char):
+                    task.combat = False
+
+                task.on_perform = on_perform
+                self.assertTrue(task.run_auto_combat())
+                self.assertEqual(task.pressed_actions.count(expected_action), 1)  # 突增过滤不重复按
 
     def test_react_to_flash_parry_right_click_and_dodge_shift(self):
         task = FakeCombatHotkeyTask()
@@ -997,6 +1506,153 @@ class FlashActionTest(unittest.TestCase):
         self.assertEqual(task2.react_to_flash(self._frame("combat_flash_red_41s.jpg")), "red")
         self.assertEqual(task2.keys[-1], "lshift")
         self.assertEqual(task2.clicks, [])
+
+    def test_hold_action_key_polls_flash_during_hold_and_releases(self):
+        # 2026-12-18 修复：长按 E 0.9~1.2s 以前整段阻塞在 send_key(down_time=)，期间看不到闪光；
+        # 现在按下 → combat_sleep 轮询 → 松开，等待期间命中黄光即右键化解。
+        task = FakeCombatHotkeyTask()
+        frame = self._frame("combat_flash_yellow_41s.jpg")
+
+        def next_frame():
+            task.next_frames += 1
+            return frame
+
+        task.next_frame = next_frame
+        self.assertTrue(task.hold_action_key("skill", 0.12))
+        self.assertIn("e", task.key_downs)
+        self.assertEqual(task.key_ups[-1], "e")
+        self.assertGreaterEqual(task.next_frames, 1)
+        self.assertIn(("click", "right"), task.clicks)
+
+    def test_hold_action_key_releases_key_when_polling_interrupted(self):
+        task = FakeCombatHotkeyTask()
+        frame = self._frame("combat_flash_yellow_41s.jpg")
+        task.next_frame = lambda: frame
+        task.click = mock.Mock(side_effect=TaskDisabledException("焦点丢失"))
+        with self.assertRaises(TaskDisabledException):
+            task.hold_action_key("skill", 0.2)
+        self.assertEqual(task.key_downs, ["e"])
+        self.assertEqual(task.key_ups, ["e"])
+
+    def test_press_action_confirmation_loop_polls_flash(self):
+        task = FakeCombatHotkeyTask()
+        frame = self._frame("combat_flash_yellow_41s.jpg")
+
+        def next_frame():
+            task.next_frames += 1
+            return frame
+
+        task.next_frame = next_frame
+        task.action_state = {"skill": True}
+        task.action_effects = {"skill": False}  # 故意失败：按键被吞，确认循环持续到超时
+        char = PlainChar(task, 0, char_name="p")
+        self.assertFalse(char.click_skill(time_out=0.12))
+        self.assertGreaterEqual(task.next_frames, 1)
+        self.assertIn(("click", "right"), task.clicks)
+
+    def test_audio_events_trigger_parry_and_dodge(self):
+        task = FakeCombatHotkeyTask()
+        monitor = FakeFlashAudioMonitor(["yellow"])
+        task._flash_audio_monitor = monitor
+        self.assertEqual(task.poll_flash(), "yellow")
+        self.assertEqual(task.clicks[-1], ("click", "right"))
+        monitor.events.append("red")
+        self.assertEqual(task.poll_flash(), "red")
+        self.assertEqual(task.keys[-1], "lshift")
+        monitor.events.extend(["cue", "unknown"])
+        self.assertIsNone(task.poll_flash("skip-visual"))
+
+    def test_visual_and_audio_hits_share_reaction_cooldown(self):
+        task = FakeCombatHotkeyTask()
+        frame = self._frame("combat_flash_yellow_41s.jpg")
+        monitor = FakeFlashAudioMonitor(["yellow"])
+        task._flash_audio_monitor = monitor
+        task.next_frame = lambda: frame
+        self.assertEqual(task.poll_flash(), "yellow")
+        self.assertEqual(task.clicks, [("click", "right")])
+        # 同一段闪光声音也命中：冷却内不重复按键
+        task.next_frame = lambda: None
+        self.assertIsNone(task.poll_flash())
+        self.assertEqual(task.clicks, [("click", "right")])
+        # 冷却结束后新的一次黄光提示音可再次触发
+        task._flash_last_action_at["yellow"] -= 1.0
+        monitor.events.append("yellow")
+        self.assertEqual(task.poll_flash(), "yellow")
+        self.assertEqual(task.clicks, [("click", "right"), ("click", "right")])
+
+    def test_audio_only_reaction_when_visual_flash_disabled(self):
+        task = FakeCombatHotkeyTask(config={"React to Flash": False})
+        monitor = FakeFlashAudioMonitor(["red"])
+        task._flash_audio_monitor = monitor
+        self.assertEqual(task.poll_flash(), "red")
+        self.assertEqual(task.keys[-1], "lshift")
+        self.assertEqual(task.next_frames, 0)  # 不取视觉帧
+        self.assertEqual(task._flash_audio_hits, 1)
+
+    def test_start_flash_audio_degrades_without_hwnd_or_templates(self):
+        task = FakeCombatHotkeyTask()
+        task._start_flash_audio()  # FakeTask 没有真实窗口句柄：跳过采集启动
+        self.assertIsNone(task._flash_audio_monitor)
+        task._window_handle = lambda: 1234
+        task._flash_audio_templates = lambda: {}
+        task._start_flash_audio()
+        self.assertIsNone(task._flash_audio_monitor)
+        self.assertTrue(task.has_log("warning", "未找到闪光提示音"))
+
+    def test_flash_audio_templates_warns_when_only_one_color_is_missing(self):
+        existing = os.path.abspath(__file__)
+        missing = os.path.join(
+            os.path.dirname(existing), "definitely-missing-flash-template.wav"
+        )
+        task = FakeCombatHotkeyTask(
+            config={
+                "Flash Audio Yellow Template": existing,
+                "Flash Audio Red Template": missing,
+            }
+        )
+        templates = task._flash_audio_templates()
+        self.assertEqual(set(templates), {"yellow"})
+        self.assertTrue(task.has_log("warning", "部分闪光提示音参考样本缺失"))
+        self.assertTrue(task.has_log("warning", "red="))
+
+    def test_start_and_stop_flash_audio_monitor(self):
+        task = FakeCombatHotkeyTask()
+        monitor = FakeFlashAudioMonitor(["yellow"])
+        task._window_handle = lambda: 1234
+        task._flash_audio_templates = lambda: {"yellow": "y.wav", "red": "r.wav"}
+        with mock.patch("tasks.combat.flash_audio.FlashAudioMonitor", return_value=monitor) as cls:
+            task._start_flash_audio()
+            kwargs = cls.call_args.kwargs
+            self.assertEqual(kwargs["templates"], {"yellow": "y.wav", "red": "r.wav"})
+            self.assertEqual(kwargs["hwnd"], 1234)
+            self.assertFalse(kwargs["spectral_fallback"])
+            self.assertIs(task._flash_audio_monitor, monitor)
+            self.assertTrue(monitor.started)
+            task._stop_flash_audio()
+            self.assertTrue(monitor.stopped)
+            self.assertIsNone(task._flash_audio_monitor)
+
+    def test_start_flash_audio_unavailable_degrades_to_visual(self):
+        task = FakeCombatHotkeyTask()
+        monitor = FakeFlashAudioMonitor()
+        monitor.available = False
+        monitor.reason = "WASAPI process loopback unsupported"
+        task._window_handle = lambda: 1234
+        task._flash_audio_templates = lambda: {"yellow": "y.wav", "red": "r.wav"}
+        with mock.patch("tasks.combat.flash_audio.FlashAudioMonitor", return_value=monitor):
+            task._start_flash_audio()
+        self.assertIsNone(task._flash_audio_monitor)
+        self.assertTrue(task.has_log("warning", "不可用"))
+        self.assertTrue(monitor.stopped)
+        self.assertFalse(monitor.started)
+
+    def test_audio_monitor_stops_on_reset_state(self):
+        task = FakeCombatHotkeyTask()
+        monitor = FakeFlashAudioMonitor()
+        task._flash_audio_monitor = monitor
+        task.reset_combat_state("test")
+        self.assertTrue(monitor.stopped)
+        self.assertIsNone(task._flash_audio_monitor)
 
     def test_react_to_flash_ignores_normal_and_handles_spike_history(self):
         task = FakeCombatHotkeyTask()
@@ -1012,6 +1668,201 @@ class FlashActionTest(unittest.TestCase):
         task.reset_combat_state("test reset")
         self.assertEqual(task.react_to_flash(frame), "yellow")
         self.assertEqual(task.clicks, [("click", "right"), ("click", "right")])
+
+
+class ExhaustedTargetTest(unittest.TestCase):
+    """2026-12-19 实机：识别力竭红弧、跳过力竭目标、切人失败不再反复选同一目标。"""
+
+    def setUp(self):
+        char_registry.clear_characters()
+        custom_team.clear_team_char_cache()
+        char_registry._builtin_loaded = False
+        char_registry.register_character(CharA, "char_a", CharType.MAIN_DPS)
+        char_registry.register_character(CharB, "char_b", CharType.SUB_DPS)
+        char_registry.register_character(CharC, "char_c", CharType.HEALER)
+        char_registry.register_character(CharD, "char_d", CharType.MAIN_DPS)
+
+    def tearDown(self):
+        char_registry.clear_characters()
+        custom_team.clear_team_char_cache()
+        char_registry._builtin_loaded = False
+
+    @staticmethod
+    def _slot_boxes():
+        return [SimpleNamespace(x=x, y=y, width=w, height=h) for x, y, w, h in PARTY_SLOT_BOXES]
+
+    def test_exhausted_arc_detector_on_fixtures(self):
+        boxes = self._slot_boxes()
+        frame = cv2.imread(str(FIXTURE_DIR / "combat_party_exhausted.png"))
+        self.assertIsNotNone(frame)
+        self.assertEqual(
+            [slot_is_exhausted(frame, box) for box in boxes],
+            [True, False, False, True],
+            "2026-12-19 实机截图：1 号侦探 / 4 号考狄莱力竭，2 号劳伦当前位、3 号阿芙正常",
+        )
+        for name in (
+            "party_hud.png", "combat_hud_full_ammo.png", "combat_hud_energy_full.png",
+            "daily_training_combat.png", "main_world.png", "combat_hud.png",
+            "combat_out_of_combat.jpg", "combat_flash_fire_negative_bv1fk_1055.jpg",
+            "combat_flash_fire_negative_n8_10515.jpg",
+        ):
+            image = cv2.imread(str(FIXTURE_DIR / name))
+            self.assertIsNotNone(image, name)
+            with self.subTest(fixture=name):
+                self.assertEqual(
+                    [slot_is_exhausted(image, box) for box in boxes],
+                    [False, False, False, False],
+                )
+        self.assertFalse(slot_is_exhausted(None, boxes[0]))
+        self.assertFalse(slot_is_exhausted(frame, None))
+
+    def test_team_state_current_ignores_exhausted_badge_gap(self):
+        task = FakeCombatTask()
+        task._slot_char_memory = ["char_a", "char_b", "char_c", "char_d"]
+        # 实机：只有 3 号位角标可读；1 号位被力竭红弧压住角标、4 号位力竭看不到角标，
+        # 当前位实际是 2 号位（旧逻辑会误判成 1 号位）
+        task._slot_badge_visible = lambda box: box == "box2"
+        task._slot_exhausted = lambda index, frame=None: index in (0, 3)
+        in_team, current_index, count = BaseCombatTask.get_team_state(task)
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 1)
+        self.assertEqual(count, 4)
+
+    def test_switch_selection_skips_exhausted_chars(self):
+        task = FakeCombatTask()
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=1
+        )
+        task._slot_exhausted = lambda index, frame=None: index in (0, 3)
+        self.assertIs(task._choose_switch_target(sub, has_intro=False), healer)
+
+    def test_switch_selection_skips_blocked_targets(self):
+        task = FakeCombatTask()
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=0
+        )
+        task._switch_target_block_until = {1: time.time() + 60}
+        self.assertIs(task._choose_switch_target(main, has_intro=False), healer)
+
+    def test_all_others_exhausted_stays_current_without_pressing_switch(self):
+        task = FakeCombatTask()
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=0
+        )
+        task._slot_exhausted = lambda index, frame=None: index != 0
+        self.assertFalse(task.switch_next_char(main))
+        self.assertEqual([e for e in task.events if isinstance(e, tuple)], [])
+        self.assertTrue(task.clicks)
+        self.assertTrue(task.has_log("warning", "找不到可切换角色"))
+
+    def test_switch_timeout_blocks_target_and_next_attempt_picks_other(self):
+        task = FakeCombatTask()
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=0
+        )
+        task.press_switch_effect = False
+        task.switch_time_out = 0.05
+        task.switch_char_time_out = 0.05
+        self.assertFalse(task.switch_next_char(main))
+        self.assertTrue(task.has_log("warning", "切换角色超时"))
+        self.assertIn(1, task._switch_target_block_until)
+        self.assertGreater(task._switch_target_block_until[1], time.time())
+        # 全局冷却结束后再切人：不能还选刚失败的 1 号位，应换 2 号位
+        task._next_switch_allowed_at = 0.0
+        task.press_switch_effect = True
+        self.assertTrue(task.switch_next_char(main))
+        switches = [e for e in task.events if isinstance(e, tuple) and e[0] == "switch"]
+        self.assertEqual(switches[-1], ("switch", 2))
+
+    def test_exhausted_toast_blocks_target_for_combat_round(self):
+        task = FakeCombatTask()
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=0
+        )
+        task.press_switch_effect = False
+        task.switch_time_out = 0.05
+        task.switch_char_time_out = 0.05
+        task._switch_exhausted_toast = lambda frame=None: True
+        self.assertFalse(task.switch_next_char(main))
+        self.assertTrue(task.has_log("warning", EXHAUSTED_TOAST_TEXT))
+        self.assertIn(1, task._switch_target_block_until)
+        self.assertGreaterEqual(task._switch_target_block_until[1] - time.time(), 100.0)
+        self.assertIs(task._choose_switch_target(main, has_intro=False), healer)
+
+    def test_reset_and_combat_end_clear_switch_blocks(self):
+        task = FakeCombatTask()
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=0
+        )
+        task._switch_target_block_until = {1: time.time() + 60}
+        task.combat_end()
+        self.assertEqual(task._switch_target_block_until, {})
+        task._switch_target_block_until = {1: time.time() + 60}
+        task.reset_combat_state("test")
+        self.assertEqual(task._switch_target_block_until, {})
+
+
+class ExecutePromptTest(unittest.TestCase):
+    """2026-12-19 实机：处决提示读屏（F 键帽模板 + 红白圆环校验，只读）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.frame = cv2.imread(str(FIXTURE_DIR / "combat_execute_prompt.png"))
+        assert cls.frame is not None, "缺少 combat_execute_prompt.png 夹具"
+
+    def test_ring_present_only_around_execute_prompt(self):
+        # 实机帧：F 键帽 (929, 604, 29, 29) 外围有红环 + 白弧
+        self.assertTrue(execute_prompt_ring_present(self.frame, (929, 604, 29, 29)))
+        # 负例：侦探行令页 E 键帽（无红白环）、纯黑画面、非法输入
+        tabs = cv2.imread(str(FIXTURE_DIR / "pass_tabs_chron.png"))
+        self.assertIsNotNone(tabs)
+        self.assertFalse(execute_prompt_ring_present(tabs, (400, 30, 29, 29)))
+        black = np.zeros_like(self.frame)
+        self.assertFalse(execute_prompt_ring_present(black, (929, 604, 29, 29)))
+        self.assertFalse(execute_prompt_ring_present(None, (929, 604, 29, 29)))
+        self.assertFalse(execute_prompt_ring_present(self.frame, None))
+        self.assertFalse(execute_prompt_ring_present(self.frame, (929, 604, 0, 29)))
+        # 两帧公测视频正样本同样通过圆环校验（原本是闪光负样本）
+        for name, box in (
+            ("combat_flash_fire_negative_n8_10606.jpg", (771, 693, 29, 29)),
+            ("combat_flash_fire_negative_n8_10515.jpg", (868, 603, 29, 29)),
+        ):
+            image = cv2.imread(str(FIXTURE_DIR / name))
+            self.assertIsNotNone(image, name)
+            with self.subTest(fixture=name):
+                self.assertTrue(execute_prompt_ring_present(image, box))
+
+    def test_readscreen_hook_config_ring_filter_and_failure(self):
+        task = FakeCombatTask()
+        frame = self.frame
+        box = SimpleNamespace(x=929, y=604, width=29, height=29, confidence=0.99, name=EXECUTE_PROMPT_FEATURE)
+        task.config["Execute Prompt Feature"] = "custom_execute"
+        task.config["Combat Feature Threshold"] = "0.75"
+        with mock.patch.object(task, "find_feature", return_value=[box]) as find_feature:
+            self.assertIs(task.find_execute_prompt(frame=frame), box)
+            find_feature.assert_called_once_with(
+                "custom_execute", x=0, y=0, to_x=1, to_y=1, threshold=0.75,
+                frame=frame, limit=8, robust_fallback=False,
+            )
+        # 模板命中但周围没有红白圆环：不认处决提示
+        black = np.zeros_like(frame)
+        with mock.patch.object(task, "find_feature", return_value=[box]):
+            self.assertIsNone(task.find_execute_prompt(frame=black))
+            self.assertFalse(task.is_execute_prompt_visible(frame=black))
+        # 模板缺失/读取异常：保守 False，只告警一次，不打断战斗
+        task.config["Execute Prompt Feature"] = "missing_execute"
+        with mock.patch.object(task, "find_feature", side_effect=ValueError("missing")):
+            self.assertFalse(task.is_execute_prompt_visible(frame=frame))
+            self.assertFalse(task.is_execute_prompt_visible(frame=frame))
+        self.assertTrue(task.has_log("warning", "读取处决提示失败"))
+        self.assertEqual(
+            sum(1 for _lvl, text in task.logs if "读取处决提示失败" in text), 1
+        )
+        # 配置留空：不识别也不搜索
+        task.config["Execute Prompt Feature"] = ""
+        with mock.patch.object(task, "find_feature") as find_feature:
+            self.assertFalse(task.is_execute_prompt_visible(frame=frame))
+            find_feature.assert_not_called()
 
 
 if __name__ == "__main__":

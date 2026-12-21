@@ -19,15 +19,27 @@
 「领取全部」后的「已获得」浮层来自 2026-12-17 实机（ok_templates/daily_mail_reward.png）：
 识别到「已获得」记 `reward` 并点提示处关掉浮层。仍识别不到结果时按原口径：默认只记日志继续；
 把 `Require Claim Confirmation` 打开就改成必须识别到确认框/结果提示，否则失败取证。
+
+多状态增强（2026-12-20，参考 ok-spa docs/daily 的「邮件一键领取」口径；**本仓库未实机取证
+灰置态**，标记 offline/planned，默认关闭 `Verify Mail Button State` 保持原有默认行为兼容）：
+- 亮起（可领取）/ 灰置（已领完）/ 未知三态由按钮底色采样区明度占比判定
+  （亮起阈值来自 2026-12-17 夹具 daily_mail.png 实测：按钮底色区 V>=140 占比约 0.77~0.94）；
+- 只有连续两帧同为亮起且位置稳定才写入 ActionJournal 并点击；
+- 连续两帧灰置视为已领完：不点击、不写账本，按幂等口径跳过；
+- 未知/闪烁/位置漂移/矛盾一律不点击，截图 + 全量 OCR 后如实失败；
+- 原有「已获得」浮层关闭与「点击后仍停在邮件页」的幂等口径保持不变。
 """
 
 import re
 import time
 
+import cv2
+
 from ok import TaskDisabledException
 from ok.util.process import is_admin
 
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
+from tasks.task_ui import apply_task_ui
 
 # ESC 菜单必须同时命中（ok_templates/esc_menu.png / esc_menu_mail.png 实测 OCR 框）
 ESC_MENU_MARKER_TEXTS = ("城中大事", "待办事项")
@@ -49,6 +61,20 @@ CLAIM_REWARD_CLOSE_HINT = "点击空白区域关闭"
 REWARD_CLOSE_BLANK_X = 0.50
 REWARD_CLOSE_BLANK_Y = 0.78
 REWARD_CLOSE_BLANK_SIZE = 0.04
+# ---- 「领取全部」多状态识别（未实机验证灰置态：offline/planned）----
+MAIL_BUTTON_STATE_LIT = "lit"
+MAIL_BUTTON_STATE_GRAY = "gray"
+MAIL_BUTTON_STATE_UNKNOWN = "unknown"
+# OCR 只框住文字（daily_mail.png 实测约 98x34），按钮底色框比文字框左右各宽约 0.75w、
+# 上下各高约 0.42h（按钮本身约 x=257..500, y=955..1010）。
+MAIL_BUTTON_SAMPLE_EXPAND_X = 0.75
+MAIL_BUTTON_SAMPLE_EXPAND_Y = 0.42
+MAIL_BUTTON_BRIGHT_VALUE = 140
+MAIL_BUTTON_LIT_MIN_RATIO = 0.55
+MAIL_BUTTON_GRAY_MAX_RATIO = 0.25
+MAIL_BUTTON_STABLE_TOLERANCE = 12.0
+MAIL_STATE_VERIFY_TIMEOUT = 2.0
+MAIL_STATE_POLL_SEC = 0.25
 # 邮件图标比例中心：两份 1919x1079 实机截图上信封图标中心 (1420.5, 321.5)
 MAIL_ICON_X = 0.7402
 MAIL_ICON_Y = 0.2980
@@ -60,6 +86,117 @@ CLAIM_WAIT_SEC = 6
 MAX_MAIL_ATTEMPTS = 2
 MAX_ESC_RETRIES = 3
 MAX_EXIT_ESCAPES = 4
+
+
+def mail_button_sample_box(frame, box, expand_x=MAIL_BUTTON_SAMPLE_EXPAND_X,
+                           expand_y=MAIL_BUTTON_SAMPLE_EXPAND_Y):
+    """由 OCR 文字框外扩出按钮底色采样区 (x1, y1, x2, y2)，帧/框无效返回 None。"""
+
+    if frame is None or getattr(frame, "ndim", 0) < 3 or box is None:
+        return None
+    height, width = frame.shape[:2]
+    if height <= 0 or width <= 0:
+        return None
+    try:
+        bx, by = float(box.x), float(box.y)
+        bw, bh = float(box.width), float(box.height)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if not (bw > 0 and bh > 0):
+        return None
+    cx, cy = bx + bw / 2.0, by + bh / 2.0
+    half_w = bw * (0.5 + max(0.0, float(expand_x)))
+    half_h = bh * (0.5 + max(0.0, float(expand_y)))
+    x1 = max(0, int(round(cx - half_w)))
+    y1 = max(0, int(round(cy - half_h)))
+    x2 = min(width, int(round(cx + half_w)))
+    y2 = min(height, int(round(cy + half_h)))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def mail_button_bright_ratio(frame, box, bright_value=MAIL_BUTTON_BRIGHT_VALUE,
+                             expand_x=MAIL_BUTTON_SAMPLE_EXPAND_X,
+                             expand_y=MAIL_BUTTON_SAMPLE_EXPAND_Y):
+    """按钮底色采样区里 HSV 明度 V >= bright_value 的像素占比；帧/框无效返回 None。"""
+
+    region = mail_button_sample_box(frame, box, expand_x=expand_x, expand_y=expand_y)
+    if region is None:
+        return None
+    x1, y1, x2, y2 = region
+    patch = frame[y1:y2, x1:x2]
+    if patch.size == 0 or getattr(patch, "ndim", 0) < 3:
+        return None
+    try:
+        hsv = cv2.cvtColor(patch[:, :, :3], cv2.COLOR_BGR2HSV)
+    except cv2.error:
+        return None
+    value = hsv[:, :, 2]
+    if value.size == 0:
+        return None
+    return float((value >= float(bright_value)).mean())
+
+
+def classify_mail_button_frame(frame, box, bright_value=MAIL_BUTTON_BRIGHT_VALUE,
+                               lit_min_ratio=MAIL_BUTTON_LIT_MIN_RATIO,
+                               gray_max_ratio=MAIL_BUTTON_GRAY_MAX_RATIO):
+    """单帧分类「领取全部」按钮：lit（亮起）/ gray（灰置已领完）/ unknown。"""
+
+    ratio = mail_button_bright_ratio(frame, box, bright_value=bright_value)
+    if ratio is None:
+        return MAIL_BUTTON_STATE_UNKNOWN
+    if ratio >= float(lit_min_ratio):
+        return MAIL_BUTTON_STATE_LIT
+    if ratio <= float(gray_max_ratio):
+        return MAIL_BUTTON_STATE_GRAY
+    return MAIL_BUTTON_STATE_UNKNOWN
+
+
+def stable_mail_button_state(first, second, tolerance=MAIL_BUTTON_STABLE_TOLERANCE):
+    """两帧稳定判定：first/second 为 (state, cx, cy)，返回 (state, detail)。
+
+    必须两帧都是 lit 或都是 gray、位置差不超过 tolerance 像素才采信；
+    缺帧、状态不同、位置漂移或任一帧 unknown 一律 unknown（不猜）。
+    """
+
+    if first is None or second is None:
+        return MAIL_BUTTON_STATE_UNKNOWN, "缺少两帧按钮观测"
+    state1, x1, y1 = first
+    state2, x2, y2 = second
+    if state1 not in (MAIL_BUTTON_STATE_LIT, MAIL_BUTTON_STATE_GRAY):
+        return MAIL_BUTTON_STATE_UNKNOWN, "第一帧按钮状态未知"
+    if state1 != state2:
+        return MAIL_BUTTON_STATE_UNKNOWN, "两帧按钮状态不一致"
+    if None in (x1, y1, x2, y2):
+        return MAIL_BUTTON_STATE_UNKNOWN, "按钮位置缺失"
+    if (abs(float(x1) - float(x2)) > float(tolerance)
+            or abs(float(y1) - float(y2)) > float(tolerance)):
+        return MAIL_BUTTON_STATE_UNKNOWN, "两帧按钮位置漂移"
+    return state1, ""
+
+
+MAIL_STATE_DEFAULTS = {
+    "Verify Mail Button State": False,
+    "Mail Button Bright Value": MAIL_BUTTON_BRIGHT_VALUE,
+    "Mail Button Lit Min Ratio": MAIL_BUTTON_LIT_MIN_RATIO,
+    "Mail Button Gray Max Ratio": MAIL_BUTTON_GRAY_MAX_RATIO,
+    "Mail Button Stable Tolerance": MAIL_BUTTON_STABLE_TOLERANCE,
+    "Mail State Verify Timeout": MAIL_STATE_VERIFY_TIMEOUT,
+    "Mail State Poll Seconds": MAIL_STATE_POLL_SEC,
+}
+
+MAIL_STATE_CONFIG_DESCRIPTION = {
+    "Verify Mail Button State": (
+        "是否启用「领取全部」多状态识别（默认关闭以保持旧口径；开启后只有亮起且两帧稳定的"
+        "按钮才点击，灰置视为已领完不点击，未知/闪烁则失败取证；灰置态未实机验证 offline/planned）"),
+    "Mail Button Bright Value": "按钮底色亮起判定的 HSV V 阈值（默认 140，来自 daily_mail.png 夹具）",
+    "Mail Button Lit Min Ratio": "按钮底色采样区 V>=阈值 占比 >= 此值判亮起（默认 0.55）",
+    "Mail Button Gray Max Ratio": "采样区亮像素占比 <= 此值判灰置已领完（默认 0.25）",
+    "Mail Button Stable Tolerance": "两帧按钮中心允许的最大像素偏移（默认 12px）",
+    "Mail State Verify Timeout": "等待两帧稳定按钮状态的秒数（默认 2s）",
+    "Mail State Poll Seconds": "两帧按钮状态轮询间隔秒数（默认 0.25s）",
+}
 
 
 class MailClaimMixin:
@@ -160,6 +297,63 @@ class MailClaimMixin:
 
     # ---------------- 领取全部 ----------------
 
+    def _mail_safe_frame(self):
+        """取当前帧；测试桩没有 executor.frame 时返回 None（仅严格状态路径使用）。"""
+
+        try:
+            return self.frame
+        except AttributeError:
+            return None
+
+    def _observe_mail_button_state(self):
+        """连续取帧识别「领取全部」亮起/灰置/未知，要求两帧同状态且位置稳定。
+
+        返回 (state, box, detail)；超时未稳定返回 unknown + 最后一次观测到的 box。
+        本方法只读，不写 ActionJournal、不点击。
+        """
+
+        timeout = max(0.0, self._cfg_float("Mail State Verify Timeout", MAIL_STATE_VERIFY_TIMEOUT))
+        poll = max(0.0, self._cfg_float("Mail State Poll Seconds", MAIL_STATE_POLL_SEC))
+        tolerance = self._cfg_float("Mail Button Stable Tolerance", MAIL_BUTTON_STABLE_TOLERANCE)
+        bright_value = self._cfg_float("Mail Button Bright Value", MAIL_BUTTON_BRIGHT_VALUE)
+        lit_min = self._cfg_float("Mail Button Lit Min Ratio", MAIL_BUTTON_LIT_MIN_RATIO)
+        gray_max = self._cfg_float("Mail Button Gray Max Ratio", MAIL_BUTTON_GRAY_MAX_RATIO)
+        deadline = time.time() + timeout
+        observations = []
+        last_box = None
+        detail = "仅一帧观测"
+        while True:
+            self._foreground_frame()
+            frame = self._mail_safe_frame()
+            boxes = self._mail_boxes(CLAIM_ALL_TEXT)
+            box = max(boxes, key=lambda b: b.y) if boxes else None
+            if box is None:
+                observations.append((MAIL_BUTTON_STATE_UNKNOWN, None, None))
+            else:
+                last_box = box
+                state = classify_mail_button_frame(
+                    frame, box, bright_value=bright_value,
+                    lit_min_ratio=lit_min, gray_max_ratio=gray_max)
+                cx = float(box.x) + float(box.width) / 2.0
+                cy = float(box.y) + float(box.height) / 2.0
+                observations.append((state, cx, cy))
+            if len(observations) >= 2:
+                state, detail = stable_mail_button_state(
+                    observations[-2], observations[-1], tolerance=tolerance)
+                if state in (MAIL_BUTTON_STATE_LIT, MAIL_BUTTON_STATE_GRAY):
+                    return state, last_box, detail
+            if time.time() >= deadline:
+                if len(observations) >= 2:
+                    state, detail = stable_mail_button_state(
+                        observations[-2], observations[-1], tolerance=tolerance)
+                    if state in (MAIL_BUTTON_STATE_LIT, MAIL_BUTTON_STATE_GRAY):
+                        return state, last_box, detail
+                self.log_info(
+                    "「%s」按钮状态未能在 %.1fs 内两帧稳定（%s）" % (
+                        CLAIM_ALL_TEXT, timeout, detail))
+                return MAIL_BUTTON_STATE_UNKNOWN, last_box, detail
+            self._safe_sleep(poll)
+
     def _claim_all_mails(self):
         self._foreground_frame()
         self._assert_claim_journal_clear()
@@ -167,7 +361,20 @@ class MailClaimMixin:
             self._fail_with_evidence(
                 f"准备领取时不在邮件页（「{'」「'.join(MAIL_PAGE_MARKER_TEXTS)}」「{MAIL_TITLE_TEXT}」"
                 "未全部命中）", "mail_claim_not_mail_page")
-        boxes = self._mail_boxes(CLAIM_ALL_TEXT)
+        if self._cfg_bool("Verify Mail Button State", False):
+            state, box, detail = self._observe_mail_button_state()
+            if state == MAIL_BUTTON_STATE_GRAY:
+                self.log_info(
+                    "邮件「%s」按钮灰置（已领完）：不点击、不写账本，按幂等口径跳过" % CLAIM_ALL_TEXT)
+                return
+            if state != MAIL_BUTTON_STATE_LIT or box is None:
+                self._fail_with_evidence(
+                    "邮件页「%s」按钮状态无法确认（需亮起且两帧稳定；%s），未点击" % (
+                        CLAIM_ALL_TEXT, detail or "unknown"),
+                    "mail_button_state_unknown")
+            boxes = [box]
+        else:
+            boxes = self._mail_boxes(CLAIM_ALL_TEXT)
         button = max(boxes, key=lambda b: b.y)
         self.log_info(f"点击「{CLAIM_ALL_TEXT}」: {button.name} {button}")
         self._ensure_foreground()
@@ -307,10 +514,12 @@ class MailClaimMixin:
 class MailDailyTask(MailClaimMixin, GameTaskBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.name = "邮箱领取日常"
-        self.description = (
-            "主世界按 ESC → 点右上邮件图标 → 邮件页「领取全部」→ 退回主世界；"
-            "不删邮件、不单封领取、不滚动列表"
+        apply_task_ui(
+            self,
+            name="邮箱领取日常",
+            description="邮箱「领取全部」后退回主世界",
+            icon="mail",
+            group="日常",
         )
         self.default_config.update({
             "Main World Features": DEFAULT_MAIN_WORLD_FEATURES,
@@ -321,6 +530,11 @@ class MailDailyTask(MailClaimMixin, GameTaskBase):
             "Mail Icon X": MAIL_ICON_X,
             "Mail Icon Y": MAIL_ICON_Y,
         })
+        # 多状态（亮起/灰置/未知）默认关闭：保持既有调用接口与默认行为兼容
+        self.default_config.update(MAIL_STATE_DEFAULTS)
+        self.config_description.update(MAIL_STATE_CONFIG_DESCRIPTION)
+        # 任务页唯一日常入口是「一条龙」；本类保留为子流程调试壳（一条龙用 Claim Mail 开关）
+        self.visible = False
 
     def run(self):
         if not is_admin():

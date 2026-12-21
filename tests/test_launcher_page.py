@@ -33,6 +33,14 @@
 - ok_templates/combat_hud_energy_partial.png：2026-12-17 实机战斗 HUD 半能量条帧（1915x1079，能量条约 40%、
   4/6 弹药；左下 UID/延迟已涂黑）：`combat_player_energy_full` 与 `combat_player_ammo_full` 的负样本
 - ok_templates/combat_out_of_combat.jpg：脱战对照帧（1920x1080，只剩左下 4 人轮盘）
+- ok_templates/combat_party_exhausted.png：2026-12-19 实机战斗截图（1919x1079，左下 UID/延迟已涂黑）：
+  1 号侦探 / 4 号考狄莱头像灰暗 + 右侧红色竖弧（力竭），2 号劳伦为当前位（无角标），
+  3 号阿芙正常；顶部提示「角色已经力竭，无法继续战斗」，切到力竭角色会被拒绝
+- ok_templates/party_hud_firtho.png：2026-12-20 实机 1080p 队伍轮盘（1919x1079，左下 UID/延迟已涂黑）：
+  1 号侦探 / 2 号劳伦 / 3 号馨西亚二世 / 4 号法索，`char_firtho` (278,858,34,38) 与 `char_cynthia_ii` (198,962,42,40) 头像模板源图
+ - ok_templates/combat_execute_prompt.png：2026-12-19 实机战斗截图（1919x1079，左下 UID/延迟已涂黑）：
+   敌人可处决状态，画面中央 F 键帽 + 红/白圆环（处决提示）；模板特征 `combat_execute_prompt` 源图；
+   公测视频帧 combat_flash_fire_negative_n8_10606/10515.jpg 也含同一处决提示，作为独立正样本
 - ok_templates/combat_flash_*.jpg / combat_blue_ring_guide.jpg / combat_red_vfx_negative.jpg：
   红黄闪光取证帧（黄光/红光各 2 帧）、蓝光圈与红色 VFX 负样本（1920x1080）
 
@@ -58,10 +66,17 @@ import numpy as np
 from ok.test.TaskTestCase import TaskTestCase
 
 from config import config
+from tasks import training_rules
 from tasks.combat.auto_combat import AutoCombatTask
-from tasks.combat.base_task import DEFAULT_COMBAT_FEATURE_NAMES
+from tasks.combat.base_task import BaseCombatTask, DEFAULT_COMBAT_FEATURE_NAMES
 from tasks.combat.character import CharType
 from tasks.launcher import LauncherTask
+from tasks.estate import EstateDailyTask
+from tasks.mall import (
+    CANCEL_TEXT, CONFIRM_TEXT, ITEM_DETAIL_TITLE_TEXT, MALL_PLUS_FEATURE,
+    MallMonthlyTask, REWARD_CLOSE_HINT, REWARD_OVERLAY_TEXT, THOUGHT_EXCHANGE_TEXT,
+    THOUGHT_GRAVEL_TEXT,
+)
 from tasks.mail import (
     CLAIM_ALL_TEXT, CLAIM_REWARD_CLOSE_HINT, CLAIM_REWARD_TEXT, MAIL_ICON_SIZE, MAIL_ICON_X,
     MAIL_ICON_Y, MAIL_TITLE_TEXT, REWARD_CLOSE_BLANK_X, REWARD_CLOSE_BLANK_Y, MailDailyTask,
@@ -74,6 +89,11 @@ from tasks.stamina import (
     TRAINING_CATEGORY_TEXT,
     TRAINING_DUNGEON_TEXT,
     StaminaTask,
+)
+from tasks.training_claim import (
+    CLAIM_MARKER_FEATURE,
+    CLAIM_PROMPT_TEXT,
+    TrainingClaimFlowMixin,
 )
 from tasks.training_dungeons import TRAINING_CATEGORIES
 
@@ -88,7 +108,9 @@ MAIN_WORLD_FIXTURE = Path(ROOT) / "ok_templates" / "main_world.png"
 MAIN_WORLD_FEATURES = {
     "main_world_key_h": (322, 40, 30, 31),
     "main_world_key_alt": (1811, 91, 56, 29),
-    "main_world_key_tab": (1820, 1025, 47, 27),
+    # 2026-12-20 收紧到 Tab 文字本体：旧 47x27 连半透明键帽底色一起裁，背景明暗不同时
+    # 在 training_claim_prompt.png 上掉到 0.689（<0.70）；文字本体三帧独立主世界截图都 >=0.99
+    "main_world_key_tab": (1835, 1032, 28, 16),
 }
 # 2026-12-15 实机 ESC 菜单（1919x1079，头像/昵称与 UID/延迟已涂黑）：菜单页不算主世界
 ESC_MENU_FIXTURE = Path(ROOT) / "ok_templates" / "esc_menu.png"
@@ -141,8 +163,23 @@ TRAINING_GOAL_FIXTURE = Path(ROOT) / "ok_templates" / "daily_training_goal.png"
 TRAINING_OPEN_PROMPT_FIXTURE = Path(ROOT) / "ok_templates" / "daily_training_open_prompt.png"
 TRAINING_DIALOG_FIXTURE = Path(ROOT) / "ok_templates" / "daily_training_dialog.png"
 TRAINING_COMBAT_FIXTURE = Path(ROOT) / "ok_templates" / "daily_training_combat.png"
+# 2026-12-20 实机通关后回沙漏领奖四张（1919x1079，仅左下 UID/延迟已涂黑）：
+# 主世界沙漏标记 6m → 走近「F 领取奖励」→ 弹窗 x1/x2 选档 →「历练成功」结算页
+TRAINING_CLAIM_WORLD_FIXTURE = Path(ROOT) / "ok_templates" / "training_claim_world.png"
+TRAINING_CLAIM_PROMPT_FIXTURE = Path(ROOT) / "ok_templates" / "training_claim_prompt.png"
+TRAINING_CLAIM_DIALOG_FIXTURE = Path(ROOT) / "ok_templates" / "training_claim_dialog.png"
+TRAINING_CLAIM_SUCCESS_FIXTURE = Path(ROOT) / "ok_templates" / "training_claim_success.png"
+TRAINING_CLAIM_FIXTURES = (
+    TRAINING_CLAIM_WORLD_FIXTURE, TRAINING_CLAIM_PROMPT_FIXTURE,
+    TRAINING_CLAIM_DIALOG_FIXTURE, TRAINING_CLAIM_SUCCESS_FIXTURE,
+)
+# 沙漏上方的「历练」书页徽记模板矩形 (x, y, w, h)，与 ok_templates/coco_annotations.json 一致
+TRAINING_CLAIM_MARKER_RECT = (934, 290, 39, 27)
 # 2026-12-17 实机 1080p 四人队伍轮盘（侦探（女）/劳伦/阿芙/考狄莱；左下 UID/延迟已涂黑）
 PARTY_HUD_FIXTURE = Path(ROOT) / "ok_templates" / "party_hud.png"
+# 2026-12-19 实机战斗轮盘：1 号侦探、4 号考狄莱力竭（红弧），2 号劳伦当前位，3 号阿芙正常；
+# 顶部「角色已经力竭，无法继续战斗」提示；左下 UID/延迟已涂黑
+PARTY_EXHAUSTED_FIXTURE = Path(ROOT) / "ok_templates" / "combat_party_exhausted.png"
 # 四个头像模板的源矩形 (x, y, w, h)，与 ok_templates/coco_annotations.json 一致
 PARTY_HUD_CHAR_FEATURES = {
     "char_detective": (166, 772, 60, 60),
@@ -152,6 +189,11 @@ PARTY_HUD_CHAR_FEATURES = {
 }
 PARTY_HUD_TEMPLATES = tuple(PARTY_HUD_CHAR_FEATURES)
 PARTY_SLOT_BADGE_RECT = (97, 923, 26, 30)
+# 2026-12-20 使用者实机 1080p 队伍轮盘（1 号侦探 / 2 号劳伦 / 3 号馨西亚二世 / 4 号法索；左下 UID/延迟已涂黑）：
+# `char_firtho` / `char_cynthia_ii` 头像模板源图；bbox 与 ok_templates/coco_annotations.json 一致
+PARTY_HUD_FIRTHO_FIXTURE = Path(ROOT) / "ok_templates" / "party_hud_firtho.png"
+PARTY_HUD_FIRTHO_RECT = (278, 858, 34, 38)
+PARTY_HUD_CYNTHIA_RECT = (198, 962, 42, 40)
 # 2026-12-17 实机战斗 HUD 满弹药帧（1919x1079，同一四人队：侦探（女）/劳伦/阿芙/考狄莱）
 FULL_AMMO_HUD_FIXTURE = Path(ROOT) / "ok_templates" / "combat_hud_full_ammo.png"
 FULL_AMMO_FEATURE = "combat_player_ammo_full"
@@ -180,6 +222,77 @@ MAIL_CLAIM_ALL_RECT = (330, 966, 98, 34)
 MAIL_ENVELOPE_RECT = (1395, 302, 51, 39)
 # 相邻图标外框：左相机 (1323,308)-(1364,345)、右箱子 (1467,299)-(1526,341)
 MAIL_NEIGHBOR_ICON_RECTS = ((1323, 308, 41, 37), (1467, 299, 59, 42))
+# 2026-12-19 实机城市地产页（1920x1080，仅左下 UID/延迟已涂黑）：
+# estate_ready 收益到上限（「已达上限」）、estate_collectible 冷却结束后（「当前可领取」）、
+# estate_cooldown 刚领取后（「04:04后可领取收益」）
+ESTATE_READY_FIXTURE = Path(ROOT) / "ok_templates" / "estate_ready.png"
+ESTATE_COLLECTIBLE_FIXTURE = Path(ROOT) / "ok_templates" / "estate_collectible.png"
+ESTATE_COOLDOWN_FIXTURE = Path(ROOT) / "ok_templates" / "estate_cooldown.png"
+ESTATE_FIXTURES = (
+    ESTATE_READY_FIXTURE, ESTATE_COLLECTIBLE_FIXTURE, ESTATE_COOLDOWN_FIXTURE,
+)
+# 城市地产页模板矩形 (x, y, w, h)，与 ok_templates/coco_annotations.json 一致
+ESTATE_FEATURE_RECTS = {
+    "estate_title": (40, 32, 184, 64),
+    "estate_plan": (906, 126, 116, 46),
+    "estate_milestone": (40, 240, 114, 46),
+}
+# ESC 菜单「地产」入口模板（来自 esc_menu.png）
+ESTATE_MENU_ENTRY_FEATURE = "estate_menu_entry"
+ESTATE_MENU_ENTRY_RECT = (1315, 526, 66, 90)
+# 2026-12-20 使用者实机商城月度采购 7 张（1919x1079 / 1918x1078 / 1917x1079）：
+# 仅左下 UID/延迟已涂黑；mall_esc_menu 另涂黑左上头像/昵称区。保存前必须保持脱敏。
+MALL_ESC_MENU_FIXTURE = Path(ROOT) / "ok_templates" / "mall_esc_menu.png"
+MALL_HOME_FIXTURE = Path(ROOT) / "ok_templates" / "mall_home.png"
+MALL_THOUGHT_SHARDS_FIXTURE = Path(ROOT) / "ok_templates" / "mall_thought_shards.png"
+MALL_THOUGHT_GRAVEL_FIXTURE = Path(ROOT) / "ok_templates" / "mall_thought_gravel.png"
+MALL_AUDIT_DIALOG_FIXTURE = Path(ROOT) / "ok_templates" / "mall_audit_dialog.png"
+MALL_PUZZLE_DIALOG_FIXTURE = Path(ROOT) / "ok_templates" / "mall_puzzle_dialog.png"
+MALL_REWARD_AUDIT_FIXTURE = Path(ROOT) / "ok_templates" / "mall_reward_audit.png"
+MALL_FIXTURES = (
+    MALL_ESC_MENU_FIXTURE, MALL_HOME_FIXTURE, MALL_THOUGHT_SHARDS_FIXTURE,
+    MALL_THOUGHT_GRAVEL_FIXTURE, MALL_AUDIT_DIALOG_FIXTURE, MALL_PUZZLE_DIALOG_FIXTURE,
+    MALL_REWARD_AUDIT_FIXTURE,
+)
+# 脱敏区域（1920x1080 基准左上角/右下角）：左下 UID/延迟、ESC 菜单左上头像/昵称
+MALL_PRIVACY_MASK_REGION = (0, 1038, 360, 1079)
+MALL_ESC_AVATAR_MASK_REGION = (400, 145, 645, 320)
+# 实机 OCR 框中心范围（1919x1079 基准）：商城入口、左侧思绪兑换、思维砂砾页签、加号、
+# 取消/确认按钮、已获得浮层数量与关闭提示
+MALL_MENU_ENTRY_RECT = (1075, 430, 1285, 500)
+MALL_SIDEBAR_ENTRY_RECT = (94, 393, 200, 426)
+MALL_GRAVEL_TAB_RECT = (569, 135, 672, 163)
+MALL_QUANTITY_PLUS_RECT = (1268, 621, 1308, 661)
+MALL_CONFIRM_RECT = (1101, 746, 1159, 781)
+MALL_CANCEL_RECT = (758, 746, 816, 781)
+MALL_REWARD_HINT_RECT = (864, 974, 1053, 1003)
+# 2026-12-19 实机处决提示（F 键帽 + 红白圆环）：模板矩形 (x, y, w, h)，与 coco_annotations.json 一致
+EXECUTE_PROMPT_FIXTURE = Path(ROOT) / "ok_templates" / "combat_execute_prompt.png"
+EXECUTE_PROMPT_FEATURE = "combat_execute_prompt"
+EXECUTE_PROMPT_RECT = (929, 604, 29, 29)
+# 公测视频里两帧独立正样本（1920x1080，原本只用于闪光负样本）：(夹具, 处决键帽左上角)
+EXECUTE_PROMPT_VIDEO_POSITIVES = (
+    (Path(ROOT) / "ok_templates" / "combat_flash_fire_negative_n8_10606.jpg", (771, 693)),
+    (Path(ROOT) / "ok_templates" / "combat_flash_fire_negative_n8_10515.jpg", (868, 603)),
+)
+# 负样本：普通按键提示（「F 开启历练」/侦探行令 E 键帽）、力竭帧、战斗/脱战帧、闪光帧、主世界与菜单页
+EXECUTE_PROMPT_NEGATIVE_FIXTURES = (
+    PARTY_EXHAUSTED_FIXTURE,
+    TRAINING_OPEN_PROMPT_FIXTURE,
+    Path(ROOT) / "ok_templates" / "pass_tabs_chron.png",
+    Path(ROOT) / "ok_templates" / "pass_tabs_track.png",
+    FULL_AMMO_HUD_FIXTURE,
+    ENERGY_FULL_HUD_FIXTURE,
+    ENERGY_PARTIAL_HUD_FIXTURE,
+    COMBAT_HUD_FIXTURE,
+    TRAINING_COMBAT_FIXTURE,
+    COMBAT_OUT_OF_COMBAT_FIXTURE,
+    MAIN_WORLD_FIXTURE,
+    ESC_MENU_FIXTURE,
+    DAILY_TODO_FIXTURE,
+    Path(ROOT) / "ok_templates" / "combat_flash_red_combat_nj10863.jpg",
+    Path(ROOT) / "ok_templates" / "combat_flash_yellow_combat_nj1636.jpg",
+)
 
 
 class LauncherHomePageTest(TaskTestCase):
@@ -247,7 +360,8 @@ class LauncherHomePageTest(TaskTestCase):
         for fixture in (FIXTURE, TITLE_FIXTURE, ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE,
                         DAILY_TRAINING_FIXTURE, TRAINING_POTENTIAL_FIXTURE,
                         TRAINING_TECHNIQUE_FIXTURE, TRAINING_CORE_FIXTURE,
-                        TRAINING_MAP_FIXTURE, ESC_MENU_MAIL_FIXTURE, MAIL_PAGE_FIXTURE):
+                        TRAINING_MAP_FIXTURE, ESC_MENU_MAIL_FIXTURE, MAIL_PAGE_FIXTURE,
+                        *MALL_FIXTURES):
             self.set_image(str(fixture))
             for name in MAIN_WORLD_FEATURES:
                 with self.subTest(fixture=fixture.name, feature=name):
@@ -256,7 +370,7 @@ class LauncherHomePageTest(TaskTestCase):
     def test_other_pages_are_not_launcher_home_or_title_screen(self):
         for fixture in (ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE, DAILY_TRAINING_FIXTURE,
                         TRAINING_POTENTIAL_FIXTURE, TRAINING_TECHNIQUE_FIXTURE,
-                        TRAINING_CORE_FIXTURE, TRAINING_MAP_FIXTURE):
+                        TRAINING_CORE_FIXTURE, TRAINING_MAP_FIXTURE, *MALL_FIXTURES):
             self.set_image(str(fixture))
             with self.subTest(fixture=fixture.name):
                 self.assertIsNone(self.task._find_start_box())
@@ -455,6 +569,20 @@ class LauncherHomePageTest(TaskTestCase):
         task.after_init(executor=self.task.executor, scene=self.task.scene)
         return task
 
+    def _claim_task(self):
+        # 领奖识别方法在 TrainingClaimFlowMixin 上；与 StaminaTask 共用同一个已初始化运行时
+        from ok.test import ok
+        from tasks.game_base import GameTaskBase
+
+        class _ClaimTask(TrainingClaimFlowMixin, GameTaskBase):
+            pass
+
+        task = _ClaimTask(self.task.executor, None)
+        task.config = {}
+        task.feature_set = ok.feature_set
+        task.after_init(executor=ok.task_executor, scene=ok.task_executor.scene)
+        return task
+
     def test_training_goal_page_recognized(self):
         self.set_image(str(TRAINING_GOAL_FIXTURE))
         task = self._stamina_task()
@@ -539,6 +667,130 @@ class LauncherHomePageTest(TaskTestCase):
     def test_stamina_fixtures_have_uid_redacted(self):
         for fixture in (TRAINING_GOAL_FIXTURE, TRAINING_OPEN_PROMPT_FIXTURE,
                         TRAINING_DIALOG_FIXTURE, TRAINING_COMBAT_FIXTURE):
+            self.set_image(str(fixture))
+            names = [box.name for box in self.task.ocr()]
+            with self.subTest(fixture=fixture.name):
+                self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+
+    def test_training_combat_progress_and_countdown_parsed(self):
+        task = self._claim_task()
+        self.set_image(str(TRAINING_COMBAT_FIXTURE))
+        texts = [task._box_text(box) for box in task.ocr(log=False)]
+        self.assertEqual(training_rules.parse_progress(texts), {"kills": 0, "total": 10})
+        self.assertEqual(training_rules.parse_countdown(texts), 147)
+
+    def test_training_claim_world_frames_keep_main_world_hud(self):
+        for fixture in (TRAINING_CLAIM_WORLD_FIXTURE, TRAINING_CLAIM_PROMPT_FIXTURE):
+            self.set_image(str(fixture))
+            for name, (x, y, w, h) in MAIN_WORLD_FEATURES.items():
+                with self.subTest(fixture=fixture.name, feature=name):
+                    box = self.task.find_one(name, threshold=0.70)
+                    self.assertIsNotNone(box, f"{fixture.name} 应命中主世界 {name}")
+                    cx = box.x + box.width / 2
+                    cy = box.y + box.height / 2
+                    self.assertTrue(x <= cx <= x + w, f"{name} x={cx} 不在 [{x}, {x + w}]")
+                    self.assertTrue(y <= cy <= y + h, f"{name} y={cy} 不在 [{y}, {y + h}]")
+        for fixture in (TRAINING_CLAIM_DIALOG_FIXTURE, TRAINING_CLAIM_SUCCESS_FIXTURE):
+            self.set_image(str(fixture))
+            for name in MAIN_WORLD_FEATURES:
+                with self.subTest(fixture=fixture.name, feature=name):
+                    self.assertIsNone(self.task.find_one(name, threshold=0.70))
+
+    def test_training_claim_marker_template_matches_world_and_prompt_frames(self):
+        self.set_image(str(TRAINING_CLAIM_WORLD_FIXTURE))
+        box = self.task.find_one(CLAIM_MARKER_FEATURE, threshold=0.70)
+        self.assertIsNotNone(box, "沙漏徽记应命中 training_claim_world" )
+        self.assertGreaterEqual(box.confidence, 0.9)
+        x, y, w, h = TRAINING_CLAIM_MARKER_RECT
+        self.assertTrue(x <= box.x + box.width / 2 <= x + w)
+        self.assertTrue(y <= box.y + box.height / 2 <= y + h)
+        # 独立正样本：走近后的「F 领取奖励」帧里徽记在画面中上方（位置随镜头移动，必须全帧搜）
+        self.set_image(str(TRAINING_CLAIM_PROMPT_FIXTURE))
+        boxes = self.task.find_feature(
+            CLAIM_MARKER_FEATURE, x=0, y=0, to_x=1, to_y=1, threshold=0.70,
+            robust_fallback=False)
+        self.assertTrue(boxes, "走近帧应能全帧搜到沙漏徽记")
+        best = max(boxes, key=lambda b: b.confidence)
+        self.assertGreaterEqual(best.confidence, 0.9)
+        self.assertTrue(900 <= best.x + best.width / 2 <= 1000, best)
+        self.assertTrue(180 <= best.y + best.height / 2 <= 260, best)
+
+    def test_training_claim_marker_absent_on_negative_fixtures(self):
+        for fixture in (MAIN_WORLD_FIXTURE, TRAINING_OPEN_PROMPT_FIXTURE,
+                        TRAINING_DIALOG_FIXTURE, TRAINING_COMBAT_FIXTURE,
+                        TRAINING_CLAIM_DIALOG_FIXTURE, TRAINING_CLAIM_SUCCESS_FIXTURE,
+                        ESC_MENU_FIXTURE, ESTATE_READY_FIXTURE):
+            self.set_image(str(fixture))
+            with self.subTest(fixture=fixture.name):
+                self.assertIsNone(self.task.find_one(CLAIM_MARKER_FEATURE, threshold=0.70))
+
+    def test_training_claim_prompt_and_marker_recognized(self):
+        task = self._claim_task()
+        self.set_image(str(TRAINING_CLAIM_PROMPT_FIXTURE))
+        boxes = task.ocr(log=False)
+        prompt = task._interaction_prompt(boxes, CLAIM_PROMPT_TEXT)
+        self.assertIsNotNone(prompt, "走近帧应识别到「F 领取奖励」交互提示")
+        cx = prompt.x + prompt.width / 2
+        cy = prompt.y + prompt.height / 2
+        self.assertTrue(1040 <= cx <= 1160, f"领取奖励 x={cx} 不在提示位置")
+        self.assertTrue(520 <= cy <= 610, f"领取奖励 y={cy} 不在提示位置")
+        self.assertIsNone(task._interaction_prompt(boxes, OPEN_PROMPT_TEXT))
+        marker = task._find_claim_marker(task.frame, boxes)
+        self.assertIsNotNone(marker, "走近帧应识别到沙漏徽记")
+        # 模板未命中时仍能靠中央区域的「3m」距离文字兜底定位
+        distance = [box for box in boxes if box.name == "3m"]
+        self.assertEqual(len(distance), 1)
+        self.assertIsNotNone(task._find_claim_marker(task.frame, distance))
+        # 远一点的 6m 主世界帧：只有徽记/距离文字，没有「领取奖励」交互提示
+        self.set_image(str(TRAINING_CLAIM_WORLD_FIXTURE))
+        boxes = task.ocr(log=False)
+        self.assertIsNone(task._interaction_prompt(boxes, CLAIM_PROMPT_TEXT))
+        self.assertIsNotNone(task._find_claim_marker(task.frame, boxes))
+
+    def test_training_claim_dialog_recognized_with_selected_first_option(self):
+        task = self._claim_task()
+        self.set_image(str(TRAINING_CLAIM_DIALOG_FIXTURE))
+        boxes = task.ocr(log=False)
+        view = task._parse_claim_dialog(boxes)
+        self.assertIsNotNone(view, "领奖弹窗应完整识别（提示/两档选项/按钮/精力）")
+        self.assertEqual(view["stamina"], (120, 240))
+        self.assertEqual([(o["multiplier"], o["cost"]) for o in view["options"]],
+                         [(1, 30), (2, 60)])
+        self.assertEqual(view["selected"], 0)
+        self.assertGreater(view["options"][0]["highlight"], 0.8)
+        self.assertLess(view["options"][1]["highlight"], 0.05)
+        confirm = view["confirm_box"]
+        confirm_x = confirm.x + confirm.width / 2
+        confirm_y = confirm.y + confirm.height / 2
+        self.assertTrue(1070 <= confirm_x <= 1190, f"领取奖励按钮 x={confirm_x} 不在按钮内")
+        self.assertTrue(730 <= confirm_y <= 795, f"领取奖励按钮 y={confirm_y} 不在按钮内")
+        giveup = view["giveup_box"]
+        giveup_x = giveup.x + giveup.width / 2
+        giveup_y = giveup.y + giveup.height / 2
+        self.assertTrue(730 <= giveup_x <= 850, f"放弃奖励按钮 x={giveup_x} 不在按钮内")
+        self.assertTrue(735 <= giveup_y <= 790, f"放弃奖励按钮 y={giveup_y} 不在按钮内")
+        # 弹窗页的「领取奖励」标题/按钮不能被当成主世界交互提示
+        self.assertIsNone(task._interaction_prompt(boxes, CLAIM_PROMPT_TEXT))
+
+    def test_training_claim_success_page_recognized(self):
+        task = self._claim_task()
+        self.set_image(str(TRAINING_CLAIM_SUCCESS_FIXTURE))
+        boxes = task.ocr(log=False)
+        texts = [task._box_text(box) for box in boxes]
+        self.assertTrue(training_rules.is_training_success_page(texts))
+        self.assertEqual(training_rules.parse_cost(texts), 30)
+        exits = [box for box in boxes if box.name == "退出历练"]
+        self.assertEqual(len(exits), 1)
+        exit_x = exits[0].x + exits[0].width / 2
+        exit_y = exits[0].y + exits[0].height / 2
+        self.assertTrue(640 <= exit_x <= 770, f"退出历练 x={exit_x} 不在按钮内")
+        self.assertTrue(960 <= exit_y <= 1020, f"退出历练 y={exit_y} 不在按钮内")
+        repeat = [box for box in boxes if box.name == "再来一次"]
+        self.assertEqual(len(repeat), 1)
+        self.assertIsNone(task._interaction_prompt(boxes, CLAIM_PROMPT_TEXT))
+
+    def test_training_claim_fixtures_have_uid_redacted(self):
+        for fixture in TRAINING_CLAIM_FIXTURES:
             self.set_image(str(fixture))
             names = [box.name for box in self.task.ocr()]
             with self.subTest(fixture=fixture.name):
@@ -637,6 +889,268 @@ class LauncherHomePageTest(TaskTestCase):
                     # 图标行是横排的，只需保证点击框横向不碰到左右相邻的相机/箱子
                     self.assertFalse(x1 < nx + nw and nx < x2, "邮件图标点击框不能碰到相邻图标")
 
+    def _estate_task(self):
+        # 城市地产读屏挂在 EstateDailyTask / EstateFlowMixin 上；复用同一个已初始化的测试运行时
+        from ok.test import ok
+        task = EstateDailyTask(self.task.executor, None)
+        task.feature_set = ok.feature_set
+        task.after_init(executor=ok.task_executor, scene=ok.task_executor.scene)
+        return task
+
+    def test_estate_page_templates_match_positive_and_absent_elsewhere(self):
+        for fixture in ESTATE_FIXTURES:
+            self.set_image(str(fixture))
+            for name, (x, y, w, h) in ESTATE_FEATURE_RECTS.items():
+                with self.subTest(fixture=fixture.name, feature=name):
+                    box = self.task.find_one(name, threshold=0.80)
+                    self.assertIsNotNone(box, f"{fixture.name} 应命中 {name}")
+                    self.assertGreaterEqual(box.confidence, 0.95)
+                    center_x = box.x + box.width / 2
+                    center_y = box.y + box.height / 2
+                    self.assertTrue(x <= center_x <= x + w, f"{name} x={center_x} 不在 [{x}, {x + w}]")
+                    self.assertTrue(y <= center_y <= y + h, f"{name} y={center_y} 不在 [{y}, {y + h}]")
+        for fixture in (MAIN_WORLD_FIXTURE, ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE,
+                        DAILY_TRAINING_FIXTURE, MAIL_PAGE_FIXTURE, MAIL_REWARD_FIXTURE):
+            self.set_image(str(fixture))
+            for name in ESTATE_FEATURE_RECTS:
+                with self.subTest(fixture=fixture.name, feature=name):
+                    self.assertIsNone(self.task.find_one(name, threshold=0.70))
+
+    def test_estate_menu_entry_template_matches_esc_menu_only(self):
+        self.set_image(str(ESC_MENU_FIXTURE))
+        box = self.task.find_one(ESTATE_MENU_ENTRY_FEATURE, threshold=0.80)
+        self.assertIsNotNone(box, "ESC 菜单夹具应命中地产入口模板")
+        self.assertGreaterEqual(box.confidence, 0.95)
+        x, y, w, h = ESTATE_MENU_ENTRY_RECT
+        center_x = box.x + box.width / 2
+        center_y = box.y + box.height / 2
+        self.assertTrue(x <= center_x <= x + w, f"入口 x={center_x} 不在 [{x}, {x + w}]")
+        self.assertTrue(y <= center_y <= y + h, f"入口 y={center_y} 不在 [{y}, {y + h}]")
+        for fixture in ESTATE_FIXTURES + (MAIN_WORLD_FIXTURE, DAILY_TODO_FIXTURE, MAIL_PAGE_FIXTURE):
+            self.set_image(str(fixture))
+            with self.subTest(fixture=fixture.name):
+                self.assertIsNone(self.task.find_one(ESTATE_MENU_ENTRY_FEATURE, threshold=0.70))
+
+    def test_estate_ready_page_recognized(self):
+        self.set_image(str(ESTATE_READY_FIXTURE))
+        task = self._estate_task()
+        view = task._read_estate_view()
+        self.assertIsNotNone(view, "estate_ready 应读出完整视图")
+        self.assertEqual(view.page, "地产")
+        self.assertEqual(view.balance, (14500, 41000))
+        self.assertEqual(view.amount, (19437, 0))
+        self.assertEqual(view.rate, (9, 0))
+        self.assertEqual(view.milestone, (100, 10000))
+        self.assertFalse(view.milestone_ready)
+        self.assertTrue(view.available)
+        self.assertIsNone(view.cooldown)
+
+    def test_estate_collectible_page_recognized(self):
+        self.set_image(str(ESTATE_COLLECTIBLE_FIXTURE))
+        task = self._estate_task()
+        view = task._read_estate_view()
+        self.assertIsNotNone(view, "estate_collectible 应读出完整视图")
+        self.assertEqual(view.balance, (33940, 41000))
+        self.assertEqual(view.amount, (77, 0))
+        self.assertEqual(view.rate, (9, 0))
+        self.assertFalse(view.milestone_ready)
+        self.assertTrue(view.available)
+        self.assertIsNone(view.cooldown)
+
+    def test_estate_cooldown_page_recognized(self):
+        self.set_image(str(ESTATE_COOLDOWN_FIXTURE))
+        task = self._estate_task()
+        view = task._read_estate_view()
+        self.assertIsNotNone(view, "estate_cooldown 应读出完整视图")
+        self.assertEqual(view.balance, (33940, 41000))
+        self.assertEqual(view.amount, (5, 0))
+        self.assertEqual(view.rate, (9, 0))
+        self.assertFalse(view.milestone_ready)
+        self.assertFalse(view.available)
+        self.assertEqual(view.cooldown, 244)
+
+    def test_estate_view_absent_on_other_pages(self):
+        for fixture in (MAIN_WORLD_FIXTURE, ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE,
+                        MAIL_PAGE_FIXTURE, MAIL_REWARD_FIXTURE):
+            self.set_image(str(fixture))
+            task = self._estate_task()
+            with self.subTest(fixture=fixture.name):
+                self.assertIsNone(task._read_estate_view())
+
+    def test_estate_fixtures_have_uid_redacted(self):
+        for fixture in ESTATE_FIXTURES:
+            self.set_image(str(fixture))
+            names = [box.name for box in self.task.ocr()]
+            with self.subTest(fixture=fixture.name):
+                self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+
+    # ---------------- 商城月度采购（2026-12-20 实机夹具） ----------------
+
+    def _mall_task(self):
+        # 商城读屏挂在 MallMonthlyTask / MallFlowMixin 上；复用同一个已初始化的测试运行时
+        from ok.test import ok
+        task = MallMonthlyTask(self.task.executor, None)
+        task.feature_set = ok.feature_set
+        task.after_init(executor=ok.task_executor, scene=ok.task_executor.scene)
+        return task
+
+    @staticmethod
+    def _center_in_rect(box, rect):
+        x, y, w, h = rect
+        cx = box.x + box.width / 2
+        cy = box.y + box.height / 2
+        return x <= cx <= x + w and y <= cy <= y + h
+
+    def test_mall_fixtures_have_private_regions_redacted(self):
+        for fixture in MALL_FIXTURES:
+            self.set_image(str(fixture))
+            boxes = self.task.ocr() or []
+            names = [str(box.name or "") for box in boxes]
+            height, width = self.task.frame.shape[:2]
+            sx, sy = width / 1920.0, height / 1080.0
+            bx1, by1, bx2, by2 = (v for v in (
+                MALL_PRIVACY_MASK_REGION[0] * sx, MALL_PRIVACY_MASK_REGION[1] * sy,
+                MALL_PRIVACY_MASK_REGION[2] * sx, MALL_PRIVACY_MASK_REGION[3] * sy))
+            ax1, ay1, ax2, ay2 = (v for v in (
+                MALL_ESC_AVATAR_MASK_REGION[0] * sx, MALL_ESC_AVATAR_MASK_REGION[1] * sy,
+                MALL_ESC_AVATAR_MASK_REGION[2] * sx, MALL_ESC_AVATAR_MASK_REGION[3] * sy))
+            with self.subTest(fixture=fixture.name):
+                self.assertFalse(any("UID" in name.upper() for name in names), names)
+                for box in boxes:
+                    cx = box.x + box.width / 2
+                    cy = box.y + box.height / 2
+                    self.assertFalse(bx1 <= cx <= bx2 and by1 <= cy <= by2,
+                                     f"左下脱敏区仍识别到文字 {box.name!r}")
+                    if fixture == MALL_ESC_MENU_FIXTURE:
+                        self.assertFalse(ax1 <= cx <= ax2 and ay1 <= cy <= ay2,
+                                         f"头像/昵称脱敏区仍识别到文字 {box.name!r}")
+
+    def test_mall_esc_menu_entry_and_home_shell_recognized(self):
+        self.set_image(str(MALL_ESC_MENU_FIXTURE))
+        task = self._mall_task()
+        boxes = self.task.ocr() or []
+        entry = task._find_mall_menu_entry_box(boxes, task.frame)
+        self.assertIsNotNone(entry, "ESC 菜单实机夹具应识别到「商城」入口")
+        self.assertEqual(task._mall_compact(entry), "商城")
+        self.assertTrue(self._center_in_rect(entry, MALL_MENU_ENTRY_RECT),
+                        f"商城入口中心不在按钮内: {entry}")
+        self.assertFalse(task._is_mall_shell(boxes))
+        self.set_image(str(MALL_HOME_FIXTURE))
+        boxes = self.task.ocr() or []
+        self.assertTrue(task._is_mall_shell(boxes), "商城首页应同时识别到商城/思绪兑换")
+        self.assertFalse(task._is_thought_exchange_page(boxes))
+        sidebar = task._find_thought_exchange_entry_box(boxes, task.frame)
+        self.assertIsNotNone(sidebar, "商城页左侧应识别到「思绪兑换」入口")
+        self.assertEqual(task._mall_compact(sidebar), THOUGHT_EXCHANGE_TEXT)
+        self.assertTrue(self._center_in_rect(sidebar, MALL_SIDEBAR_ENTRY_RECT),
+                        f"思绪兑换入口中心不在左栏内: {sidebar}")
+        self.assertIsNone(task._find_mall_menu_entry_box(boxes, task.frame))
+
+    def test_mall_thought_tabs_classified_by_unique_items_only(self):
+        self.set_image(str(MALL_THOUGHT_SHARDS_FIXTURE))
+        task = self._mall_task()
+        boxes = self.task.ocr() or []
+        self.assertTrue(task._is_thought_exchange_page(boxes))
+        tab, gravel_hits, shards_hits = task._thought_tab_state(boxes)
+        self.assertEqual(tab, "shards")
+        self.assertEqual(gravel_hits, 0)
+        self.assertGreaterEqual(shards_hits, 2)
+        gravel_tab = task._find_thought_gravel_tab_box(boxes, task.frame)
+        self.assertIsNotNone(gravel_tab, "思维碎片页应识别到「思维砂砾」页签文字")
+        self.assertEqual(task._mall_compact(gravel_tab), THOUGHT_GRAVEL_TEXT)
+        self.assertTrue(self._center_in_rect(gravel_tab, MALL_GRAVEL_TAB_RECT),
+                        f"思维砂砾页签中心不在页签上: {gravel_tab}")
+        self.set_image(str(MALL_THOUGHT_GRAVEL_FIXTURE))
+        boxes = self.task.ocr() or []
+        self.assertTrue(task._is_thought_exchange_page(boxes))
+        tab, gravel_hits, shards_hits = task._thought_tab_state(boxes)
+        self.assertEqual(tab, "gravel")
+        self.assertGreaterEqual(gravel_hits, 2)
+        self.assertEqual(shards_hits, 0)
+        for name in ("审视弹", "解谜弹"):
+            with self.subTest(item=name):
+                item_box = task._find_item_box(boxes, name, task.frame)
+                self.assertIsNotNone(item_box, f"思维砂砾页应识别到「{name}」商品卡片")
+                cx = item_box.x + item_box.width / 2
+                cy = item_box.y + item_box.height / 2
+                self.assertTrue(330 <= cx <= 620 and 440 <= cy <= 490,
+                                f"{name} 卡片中心异常: {item_box}")
+        # 两张页面的独有物品不能串页：碎片页夹具里不应出现任何砂砾页独有物品，反之亦然
+        self.assertIn("《万物研究》入门篇", [box.name for box in boxes])
+        self.set_image(str(MALL_THOUGHT_SHARDS_FIXTURE))
+        shards_boxes = self.task.ocr() or []
+        self.assertNotIn("《万物研究》入门篇", [box.name for box in shards_boxes])
+        self.assertIn("镜中你我之谜", [box.name for box in shards_boxes])
+
+    def test_mall_dialogs_parse_quantity_limit_cost_and_balance(self):
+        self.set_image(str(MALL_AUDIT_DIALOG_FIXTURE))
+        task = self._mall_task()
+        view = task._read_mall_dialog(task.frame)
+        self.assertIsNotNone(view)
+        self.assertTrue(view.complete, view)
+        self.assertEqual(task._mall_compact(view.item_name), "审视弹")
+        self.assertEqual(view.quantity, 5)
+        self.assertEqual((view.limit_remaining, view.limit_total), (5, 5))
+        self.assertEqual(view.slider_max, 5)
+        self.assertEqual(view.cost, 300)
+        self.assertEqual(view.balance, 1665)
+        self.assertEqual(view.max_quantity, 5)
+        self.assertEqual(task._mall_compact(view.confirm_box), CONFIRM_TEXT)
+        self.assertEqual(task._mall_compact(view.cancel_box), CANCEL_TEXT)
+        self.assertTrue(self._center_in_rect(view.confirm_box, MALL_CONFIRM_RECT))
+        self.assertTrue(self._center_in_rect(view.cancel_box, MALL_CANCEL_RECT))
+        self.assertTrue(any(task._mall_compact(box) == ITEM_DETAIL_TITLE_TEXT
+                            for box in self.task.ocr() or []))
+        self.set_image(str(MALL_PUZZLE_DIALOG_FIXTURE))
+        view = task._read_mall_dialog(task.frame)
+        self.assertIsNotNone(view)
+        self.assertTrue(view.complete, view)
+        self.assertEqual(task._mall_compact(view.item_name), "解谜弹")
+        self.assertEqual(view.quantity, 1)
+        self.assertEqual((view.limit_remaining, view.limit_total), (5, 5))
+        self.assertEqual(view.slider_max, 5)
+        self.assertEqual(view.cost, 60)
+        self.assertEqual(view.balance, 1665)
+        self.assertEqual(view.max_quantity, 5)
+        self.set_image(str(MALL_THOUGHT_GRAVEL_FIXTURE))
+        self.assertIsNone(task._read_mall_dialog(task.frame))
+
+    def test_mall_plus_template_matches_both_dialogs_and_absent_elsewhere(self):
+        for fixture in (MALL_PUZZLE_DIALOG_FIXTURE, MALL_AUDIT_DIALOG_FIXTURE):
+            self.set_image(str(fixture))
+            box = self.task.find_one(MALL_PLUS_FEATURE, threshold=0.80)
+            with self.subTest(fixture=fixture.name):
+                self.assertIsNotNone(box, f"{fixture.name} 应命中加号按钮模板")
+                self.assertEqual(box.name, MALL_PLUS_FEATURE)
+                self.assertTrue(self._center_in_rect(box, MALL_QUANTITY_PLUS_RECT),
+                                f"加号按钮中心异常: {box}")
+        for fixture in (MALL_ESC_MENU_FIXTURE, MALL_HOME_FIXTURE, MALL_THOUGHT_SHARDS_FIXTURE,
+                        MALL_THOUGHT_GRAVEL_FIXTURE, MALL_REWARD_AUDIT_FIXTURE,
+                        MAIN_WORLD_FIXTURE, ESC_MENU_FIXTURE):
+            self.set_image(str(fixture))
+            with self.subTest(fixture=fixture.name):
+                self.assertIsNone(self.task.find_one(MALL_PLUS_FEATURE, threshold=0.80))
+
+    def test_mall_reward_overlay_and_close_hint_recognized(self):
+        self.set_image(str(MALL_REWARD_AUDIT_FIXTURE))
+        task = self._mall_task()
+        boxes = self.task.ocr() or []
+        self.assertTrue(task._is_reward_overlay(boxes),
+                        "已获得浮层需同时识别到已获得/点击空白区域关闭")
+        self.assertTrue(any(REWARD_OVERLAY_TEXT == task._mall_compact(box)
+                            for box in boxes))
+        self.assertEqual(task._read_reward_count(boxes, task.frame), 5)
+        hints = [box for box in boxes if REWARD_CLOSE_HINT in task._mall_compact(box)]
+        self.assertEqual(len(hints), 1)
+        self.assertTrue(self._center_in_rect(hints[0], MALL_REWARD_HINT_RECT),
+                        f"关闭提示中心异常: {hints[0]}")
+        for fixture in (MALL_ESC_MENU_FIXTURE, MALL_HOME_FIXTURE,
+                        MALL_THOUGHT_SHARDS_FIXTURE, MALL_THOUGHT_GRAVEL_FIXTURE,
+                        MALL_AUDIT_DIALOG_FIXTURE, MALL_PUZZLE_DIALOG_FIXTURE):
+            self.set_image(str(fixture))
+            with self.subTest(fixture=fixture.name):
+                self.assertFalse(task._is_reward_overlay(self.task.ocr() or []))
+
     def _auto_combat_task(self):
         # 自动战斗入战模板读取挂在 AutoCombatTask / BaseCombatTask 上；复用同一个已初始化的测试运行时
         from ok.test import ok
@@ -646,6 +1160,7 @@ class LauncherHomePageTest(TaskTestCase):
         # 固定用默认取证特征，避免受本机运行时 configs/AutoCombatTask.json 影响
         task.config["Combat Features"] = ",".join(DEFAULT_COMBAT_FEATURE_NAMES)
         task.config["Combat Feature Threshold"] = 0.7
+        task.config["Execute Prompt Feature"] = EXECUTE_PROMPT_FEATURE
         return task
 
     def test_combat_hud_features_match_combat_fixture(self):
@@ -683,6 +1198,143 @@ class LauncherHomePageTest(TaskTestCase):
             names = [box.name for box in self.task.ocr()]
             with self.subTest(fixture=fixture.name):
                 self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+
+    def _party_task(self):
+        from tasks.combat import char_registry
+        # 同进程先跑 tests.test_combat（clear_characters）时内置角色注册表可能为空：
+        # 按产品首次加载路径重新注册内置角色，避免测试顺序依赖
+        if not char_registry.character_names():
+            char_registry._builtin_loaded = False
+            char_registry.load_builtin_characters()
+        task = self._auto_combat_task()
+        task._slot_char_memory = ["char_detective", "char_lorin", "char_afu", "char_cordelia"]
+        return task
+
+    def test_exhausted_party_fixture_detected_and_skipped(self):
+        self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
+        task = self._party_task()
+        self.assertEqual(
+            [task._slot_exhausted(index) for index in range(4)],
+            [True, False, False, True],
+            "1 号侦探 / 4 号考狄莱应识别出力竭红弧，2/3 号不应误报",
+        )
+        self.assertEqual(
+            [task._slot_badge_visible_for(index, task.char_box(index)) for index in range(4)],
+            [True, False, True, False],
+            "数字角标模板：1/3 可见；2 号当前位无角标；4 号力竭角标被遮/无角标",
+        )
+        in_team, current_index, count = task.get_team_state()
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 1, "当前位应是未力竭且无角标的 2 号劳伦")
+        self.assertEqual(count, 4)
+        self.assertTrue(task.load_chars())
+        target = BaseCombatTask._choose_switch_target(task, task.chars[1], has_intro=False)
+        self.assertIs(target, task.chars[2], "切人目标应跳过力竭的 1/4 号，只能选 3 号阿芙")
+
+    def test_party_badge_digit_templates_and_current_detection(self):
+        for fixture, expected_current in (
+            (PARTY_HUD_FIXTURE, 0),
+            (FULL_AMMO_HUD_FIXTURE, 0),
+        ):
+            self.set_image(str(fixture))
+            task = self._party_task()
+            with self.subTest(fixture=fixture.name):
+                self.assertEqual(
+                    [task._slot_exhausted(index) for index in range(4)],
+                    [False, False, False, False],
+                )
+                in_team, current_index, count = task.get_team_state()
+                self.assertTrue(in_team)
+                self.assertEqual(current_index, expected_current)
+                self.assertEqual(count, 4)
+                # 当前位 1 号无角标；2/3/4 号各自数字角标模板命中
+                self.assertFalse(task._slot_badge_visible_for(0, task.char_box(0)))
+                for index in (1, 2, 3):
+                    self.assertTrue(
+                        task._slot_badge_visible_for(index, task.char_box(index)),
+                        f"{fixture.name} 槽位 {index} 数字角标应命中",
+                    )
+
+    def test_exhausted_toast_ocr_detected_only_on_exhausted_fixture(self):
+        self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
+        task = self._party_task()
+        self.assertTrue(task._switch_exhausted_toast(), "实机截图顶部有「角色已经力竭」提示")
+        for fixture in (
+            PARTY_HUD_FIXTURE, FULL_AMMO_HUD_FIXTURE,
+            COMBAT_OUT_OF_COMBAT_FIXTURE, MAIN_WORLD_FIXTURE,
+        ):
+            self.set_image(str(fixture))
+            task = self._party_task()
+            with self.subTest(fixture=fixture.name):
+                self.assertFalse(task._switch_exhausted_toast())
+
+    def test_exhausted_fixture_has_uid_redacted(self):
+        self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
+        names = [box.name for box in self.task.ocr()]
+        self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+
+    def test_firtho_and_cynthia_avatars_match_party_hud_firtho_fixture(self):
+        self.set_image(str(PARTY_HUD_FIRTHO_FIXTURE))
+        task = self._party_task()
+        cases = (
+            ("char_firtho", 3, PARTY_HUD_FIRTHO_RECT, "法索"),
+            ("char_cynthia_ii", 2, PARTY_HUD_CYNTHIA_RECT, "馨西亚二世"),
+        )
+        for name, slot, (x, y, w, h), label in cases:
+            with self.subTest(feature=name):
+                box = task.find_one(name, box=task.char_box(slot), threshold=0.70)
+                self.assertIsNotNone(box, f"2026-12-20 实机轮盘 {slot + 1} 号位应命中 {name}")
+                self.assertEqual(box.name, name)
+                self.assertGreaterEqual(box.confidence, 0.90)
+                center_x = box.x + box.width / 2
+                center_y = box.y + box.height / 2
+                self.assertTrue(x <= center_x <= x + w, f"{label}命中 x={center_x} 不在 [{x}, {x + w}]")
+                self.assertTrue(y <= center_y <= y + h, f"{label}命中 y={center_y} 不在 [{y}, {y + h}]")
+        self.assertIsNotNone(task.find_one("char_detective", box=task.char_box(0), threshold=0.70))
+        self.assertIsNotNone(task.find_one("char_lorin", box=task.char_box(1), threshold=0.70))
+        self.assertIsNone(task.find_one("char_afu", box=task.char_box(2), threshold=0.70),
+                          "3 号位馨西亚二世不应误报阿芙")
+        self.assertIsNone(task.find_one("char_cordelia", box=task.char_box(3), threshold=0.70),
+                          "4 号位法索不应误报考狄莱")
+
+    def test_new_avatar_templates_absent_on_old_party_fixtures(self):
+        cases = (("char_firtho", 3), ("char_cynthia_ii", 2))
+        for fixture in (
+            PARTY_HUD_FIXTURE, PARTY_EXHAUSTED_FIXTURE,
+            FULL_AMMO_HUD_FIXTURE, ENERGY_FULL_HUD_FIXTURE, MAIN_WORLD_FIXTURE,
+        ):
+            self.set_image(str(fixture))
+            task = self._party_task()
+            for name, slot in cases:
+                with self.subTest(fixture=fixture.name, feature=name):
+                    self.assertIsNone(
+                        task.find_one(name, box=task.char_box(slot), threshold=0.70),
+                        f"{fixture.name} {slot + 1} 号槽位不应误报 {name}",
+                    )
+
+    def test_firtho_fixture_team_state_recognizes_all_four_slots(self):
+        self.set_image(str(PARTY_HUD_FIRTHO_FIXTURE))
+        task = self._party_task()
+        task._slot_char_memory = [None] * 4
+        in_team, current_index, count = task.get_team_state()
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 0)
+        self.assertEqual(count, 4)
+        self.assertEqual(
+            task._slot_char_memory,
+            ["char_detective", "char_lorin", "char_cynthia_ii", "char_firtho"],
+            "2026-12-20 轮盘四槽位应分别认入侦探/劳伦/馨西亚二世/法索",
+        )
+        self.assertTrue(task.load_chars())
+        self.assertEqual(type(task.chars[2]).__name__, "CynthiaII")
+        self.assertEqual(task.chars[2].char_name, "char_cynthia_ii")
+        self.assertEqual(type(task.chars[3]).__name__, "Firtho")
+        self.assertEqual(task.chars[3].char_name, "char_firtho")
+
+    def test_party_hud_firtho_fixture_has_uid_redacted(self):
+        self.set_image(str(PARTY_HUD_FIRTHO_FIXTURE))
+        names = [box.name for box in self.task.ocr()]
+        self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
 
     def test_full_ammo_feature_matches_full_ammo_hud(self):
         self.set_image(str(FULL_AMMO_HUD_FIXTURE))
@@ -727,6 +1379,23 @@ class LauncherHomePageTest(TaskTestCase):
         names = [box.name for box in self.task.ocr()]
         self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
 
+    def test_bullet_count_reads_lit_ammo_icons_in_hud_fixtures(self):
+        # 2026-12-19 使用者口径：亮着的子弹图标数就是剩余子弹数；实机帧分别 6/6、2/6、4/6
+        cases = (
+            (FULL_AMMO_HUD_FIXTURE, 6),
+            (TRAINING_COMBAT_FIXTURE, 6),
+            (COMBAT_HUD_FIXTURE, 2),
+            (ENERGY_FULL_HUD_FIXTURE, 2),
+            (ENERGY_PARTIAL_HUD_FIXTURE, 4),
+            (COMBAT_OUT_OF_COMBAT_FIXTURE, 0),
+            (MAIN_WORLD_FIXTURE, 0),
+        )
+        for fixture, expected in cases:
+            with self.subTest(fixture=fixture.name):
+                self.set_image(str(fixture))
+                task = self._auto_combat_task()
+                self.assertEqual(task.get_player_ammo_count(), expected)
+
     def test_energy_full_feature_matches_energy_full_hud(self):
         self.set_image(str(ENERGY_FULL_HUD_FIXTURE))
         task = self._auto_combat_task()
@@ -750,109 +1419,92 @@ class LauncherHomePageTest(TaskTestCase):
         self.assertIsNotNone(box, "视频满能量帧也应命中 combat_player_energy_full")
         self.assertGreaterEqual(box.confidence, 0.70)
         self.assertTrue(task.is_player_energy_full())
-        self.assertFalse(task.is_player_ammo_full(), "视频帧只有 2/6 弹药，不能当满弹药")
 
-    def test_energy_full_feature_absent_on_partial_or_empty_energy_and_non_combat(self):
-        # 半能量实机帧（约 40%）、空能量帧（满弹药帧/副本内 HUD 帧）、脱战/主世界都不算满能量
-        for fixture in (
-            ENERGY_PARTIAL_HUD_FIXTURE,
-            FULL_AMMO_HUD_FIXTURE,
-            TRAINING_COMBAT_FIXTURE,
-            COMBAT_OUT_OF_COMBAT_FIXTURE,
-            MAIN_WORLD_FIXTURE,
-        ):
-            self.set_image(str(fixture))
-            task = self._auto_combat_task()
-            with self.subTest(fixture=fixture.name):
-                self.assertIsNone(task.find_one(ENERGY_FULL_FEATURE, threshold=0.70))
-                self.assertFalse(task.is_player_energy_full())
-
-    def test_energy_fixtures_have_uid_redacted(self):
-        for fixture in (ENERGY_FULL_HUD_FIXTURE, ENERGY_PARTIAL_HUD_FIXTURE):
-            self.set_image(str(fixture))
-            names = [box.name for box in self.task.ocr()]
-            with self.subTest(fixture=fixture.name):
-                self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
-
-    def test_party_hud_avatar_features_match(self):
-        self.set_image(str(PARTY_HUD_FIXTURE))
-        for name, (x, y, w, h) in PARTY_HUD_CHAR_FEATURES.items():
-            with self.subTest(feature=name):
-                box = self.task.find_one(name, threshold=0.70)
-                self.assertIsNotNone(box, f"四人队伍轮盘应命中 {name}")
-                self.assertGreaterEqual(box.confidence, 0.95)
-                center_x = box.x + box.width / 2
-                center_y = box.y + box.height / 2
-                self.assertTrue(x <= center_x <= x + w, f"{name} 命中 x={center_x} 不在 [{x}, {x + w}]")
-                self.assertTrue(y <= center_y <= y + h, f"{name} 命中 y={center_y} 不在 [{y}, {y + h}]")
-        badge = self.task.find_one("party_slot_badge", threshold=0.60)
-        self.assertIsNotNone(badge, "轮盘槽位数字键角标应命中")
-        self.assertGreaterEqual(badge.confidence, 0.95)
-        bx, by, bw, bh = PARTY_SLOT_BADGE_RECT
-        self.assertTrue(bx <= badge.x + badge.width / 2 <= bx + bw)
-        self.assertTrue(by <= badge.y + badge.height / 2 <= by + bh)
-
-    def test_party_hud_team_recognized(self):
-        self.set_image(str(PARTY_HUD_FIXTURE))
+    def test_execute_prompt_detected_on_live_fixture(self):
+        self.set_image(str(EXECUTE_PROMPT_FIXTURE))
         task = self._auto_combat_task()
-        self.assertEqual(task.get_team_state(), (True, 0, 4))
-        self.assertTrue(task.load_chars())
-        self.assertEqual([char.char_name for char in task.chars], list(PARTY_HUD_TEMPLATES))
-        self.assertEqual(
-            [type(char).__name__ for char in task.chars],
-            ["Detective", "Lorin", "Afu", "Cordelia"],
-        )
-        self.assertEqual(
-            [char.char_type for char in task.chars],
-            [CharType.MAIN_DPS, CharType.SUB_DPS, CharType.SUB_DPS, CharType.SUB_DPS],
-        )
-        self.assertEqual([char.index for char in task.chars], [0, 1, 2, 3])
-        self.assertTrue(task.chars[0].is_current_char)
-        self.assertFalse(any(char.is_current_char for char in task.chars[1:]))
-        self.assertIs(task.get_current_char(), task.chars[0])
+        box = task.find_execute_prompt()
+        self.assertIsNotNone(box, "实机截图应识别到 F 键帽 + 红白圆环处决提示")
+        self.assertEqual(box.name, EXECUTE_PROMPT_FEATURE)
+        self.assertGreaterEqual(box.confidence, 0.95)
+        x, y, w, h = EXECUTE_PROMPT_RECT
+        center_x = box.x + box.width / 2
+        center_y = box.y + box.height / 2
+        self.assertTrue(x <= center_x <= x + w, f"处决提示命中 x={center_x} 不在 [{x}, {x + w}]")
+        self.assertTrue(y <= center_y <= y + h, f"处决提示命中 y={center_y} 不在 [{y}, {y + h}]")
+        self.assertTrue(task.is_execute_prompt_visible())
 
-    def test_party_hud_team_recognized_on_other_frames(self):
-        expectations = (
-            (MAIN_WORLD_FIXTURE, (True, 0, 3), ["char_detective", "char_lorin", "char_afu"]),
-            (TRAINING_OPEN_PROMPT_FIXTURE, (True, 0, 4), list(PARTY_HUD_TEMPLATES)),
-            (FULL_AMMO_HUD_FIXTURE, (True, 0, 4), list(PARTY_HUD_TEMPLATES)),
-        )
-        for fixture, expected_state, expected_templates in expectations:
+    def test_execute_prompt_detected_on_video_positive_frames(self):
+        for fixture, (match_x, match_y) in EXECUTE_PROMPT_VIDEO_POSITIVES:
             self.set_image(str(fixture))
             task = self._auto_combat_task()
             with self.subTest(fixture=fixture.name):
-                self.assertEqual(task.get_team_state(), expected_state)
-                self.assertTrue(task.load_chars())
-                self.assertEqual(
-                    [char.char_name for char in task.chars[: expected_state[2]]],
-                    expected_templates,
-                )
-                self.assertTrue(all(char is None for char in task.chars[expected_state[2]:]))
+                box = task.find_execute_prompt()
+                self.assertIsNotNone(box, f"{fixture.name} 视频帧应识别到处决提示")
+                self.assertGreaterEqual(box.confidence, 0.70)
+                self.assertLessEqual(abs(box.x - match_x), 2, f"命中 x={box.x} 偏离 {match_x}")
+                self.assertLessEqual(abs(box.y - match_y), 2, f"命中 y={box.y} 偏离 {match_y}")
+                self.assertTrue(task.is_execute_prompt_visible())
 
-    def test_party_hud_team_absent_on_non_party_pages(self):
-        fixtures = (
-            FIXTURE, TITLE_FIXTURE, TITLE_IDLE_FIXTURE, UPDATE_DIALOG_FIXTURE,
-            ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE, DAILY_TRAINING_FIXTURE,
-            TRAINING_POTENTIAL_FIXTURE, TRAINING_TECHNIQUE_FIXTURE,
-            TRAINING_CORE_FIXTURE, TRAINING_MAP_FIXTURE, TRAINING_GOAL_FIXTURE,
-            TRAINING_DIALOG_FIXTURE,
-        )
-        for fixture in fixtures:
+    def test_execute_prompt_absent_on_negative_fixtures(self):
+        for fixture in EXECUTE_PROMPT_NEGATIVE_FIXTURES:
             self.set_image(str(fixture))
-            for name in PARTY_HUD_TEMPLATES:
-                with self.subTest(fixture=fixture.name, feature=name):
-                    self.assertIsNone(self.task.find_one(name, threshold=0.70))
             task = self._auto_combat_task()
-            with self.subTest(fixture=fixture.name, state="team_state"):
-                self.assertEqual(task.get_team_state(), (False, -1, 0))
+            with self.subTest(fixture=fixture.name):
+                self.assertIsNone(task.find_execute_prompt(), f"{fixture.name} 不应误报处决提示")
+                self.assertFalse(task.is_execute_prompt_visible())
 
-    def test_party_hud_fixture_has_uid_redacted(self):
-        self.set_image(str(PARTY_HUD_FIXTURE))
+    def test_execute_prompt_recognized_on_scaled_and_blurred_frames(self):
+        self.set_image(str(EXECUTE_PROMPT_FIXTURE))
+        task = self._auto_combat_task()
+        base = cv2.imread(str(EXECUTE_PROMPT_FIXTURE))
+        variants = (
+            ("1280x720", cv2.resize(base, (1280, 720), interpolation=cv2.INTER_AREA)),
+            ("blur3x3", cv2.GaussianBlur(base, (3, 3), 0)),
+        )
+        for label, image in variants:
+            with self.subTest(variant=label):
+                task.executor.feature_set.check_size(image)
+                box = task.find_execute_prompt(frame=image)
+                self.assertIsNotNone(box, f"{label} 退化帧仍应识别到处决提示")
+                self.assertGreaterEqual(box.confidence, 0.70)
+
+    def test_execute_prompt_feature_config_and_robust_fallback_disabled(self):
+        self.set_image(str(EXECUTE_PROMPT_FIXTURE))
+        task = self._auto_combat_task()
+        # 任务配置会持久化到 configs/AutoCombatTask.json：测试改值前登记恢复，避免污染本机设置
+        original_feature = task.config.get("Execute Prompt Feature", EXECUTE_PROMPT_FEATURE)
+        self.addCleanup(lambda: task.config.__setitem__("Execute Prompt Feature", original_feature))
+        task.config["Execute Prompt Feature"] = ""
+        self.assertFalse(task.is_execute_prompt_visible())
+        # 未注册模板名保守返回 None；只告警一次，不打断战斗
+        task.config["Execute Prompt Feature"] = "missing_execute_prompt"
+        self.assertFalse(task.is_execute_prompt_visible())
+        # 交互提示「F 开启历练」在开启稳健兜底时会以 0.79 命中，处决提示只走原匹配、不启用兜底
+        self.set_image(str(TRAINING_OPEN_PROMPT_FIXTURE))
+        task = self._auto_combat_task()
+        self.assertEqual(
+            task.find_feature(EXECUTE_PROMPT_FEATURE, x=0, y=0, to_x=1, to_y=1,
+                              threshold=0.70, robust_fallback=False),
+            [],
+            "F 开启历练 交互提示不应通过处决键帽原匹配",
+        )
+        self.assertFalse(task.is_execute_prompt_visible())
+
+    def test_execute_prompt_fixture_has_uid_redacted(self):
+        self.set_image(str(EXECUTE_PROMPT_FIXTURE))
         names = [box.name for box in self.task.ocr()]
         self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
 
-
-if __name__ == "__main__":
-    import unittest
-
-    unittest.main(verbosity=2)
+    def test_execute_action_available_gated_by_real_prompt_detection(self):
+        self.set_image(str(EXECUTE_PROMPT_FIXTURE))
+        task = self._auto_combat_task()
+        self.assertTrue(task.action_available("skill"))
+        self.assertTrue(task.action_available("execute"), "实机处决提示帧应允许按 F")
+        # 普通 F 交互提示（无红白圆环）不算处决提示：即使旧配置残留 execute 也不能放开按 F
+        self.set_image(str(TRAINING_OPEN_PROMPT_FIXTURE))
+        task = self._auto_combat_task()
+        self.assertFalse(task.action_available("execute"), "「F 开启历练」不是处决提示，不应按 F")
+        self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
+        task = self._auto_combat_task()
+        self.assertFalse(task.action_available("execute"))

@@ -11,8 +11,9 @@ qt kit/预览弹窗，改成用 ok-script 的 info_set/log 输出，符合本工
   现在和日常任务一样先 `_attach_game()`（切 WGC 截图目标到游戏 exe）再取帧，
   仍受「游戏内抓帧需提权会话」约束，非管理员诚实失败。
 
-用法：在 GUI 里手动跑「当前画面 OCR（只读）」；或按模块名跑巡检收集样本，
-确认识别可靠后再决定要不要给对应页面补实机夹具、上自动模块。
+开发者只读工具（任务页隐藏，visible=False）：需要时用 MCP 调用 / 临时把 visible 置回 True；
+或按模块名跑巡检收集样本，确认识别可靠后再决定要不要给对应页面补实机夹具、上自动模块。
+任务页可见项只保留「一条龙」「启动游戏」。
 """
 
 import re
@@ -23,6 +24,7 @@ from ok.util.process import is_admin
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import GameTaskBase
 from tasks.privacy import scrub_text
+from tasks.task_ui import apply_task_ui
 
 # 巡检模块名 → 判定该模块页面是否出现所需的 OCR 文案（全部命中才算观察到）。
 # 文案来自本工程已取证页面；新页面要先补 ok_templates 夹具再往这里加。
@@ -46,15 +48,19 @@ class ScreenReadTask(GameTaskBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.name = "当前画面 OCR（只读）"
-        self.description = (
-            "识别当前窗口的文字并通过日志输出（可选保存截图）。"
-            "只读：不点击、不推进任何游戏状态；识别结果仅供人工核对/取证。"
+        apply_task_ui(
+            self,
+            name="当前画面 OCR（只读）",
+            description="整窗 OCR 只读识别，不点击",
+            icon="scan",
+            group="只读巡检",
         )
         self.default_config.update({
             "最低置信度（%）": 60,
             "同时预览截图": True,
         })
+        # 开发者只读工具：不占任务页入口
+        self.visible = False
         self.config_type["最低置信度（%）"] = {"min": 1, "max": 100}
 
     def validate_config(self, key, value):
@@ -88,16 +94,20 @@ class DailyInspectionTask(GameTaskBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.name = "日常只读巡检"
-        self.description = (
-            "按选中的模块识别当前画面，报告是否观察到对应页面；"
-            "只读：不点击、不翻页、不推进任何日常状态。"
+        apply_task_ui(
+            self,
+            name="日常只读巡检",
+            description="按模块识别页面，只读不点击",
+            icon="monitor",
+            group="只读巡检",
         )
         self.evidence = EvidenceLevel.OFFLINE_VERIFIED
         self.default_config.update({
             "巡检模块": ",".join(INSPECTION_MODULES),
             "最低置信度（%）": 60,
         })
+        # 开发者只读工具：不占任务页入口
+        self.visible = False
 
     def _selected_modules(self):
         raw = str(self.config.get("巡检模块") or "")

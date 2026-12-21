@@ -34,18 +34,33 @@ import time
 import psutil
 import win32gui
 from ok import BaseTask, TaskDisabledException
-from ok.device.interaction import PynputInteraction
 from ok.util.process import execute, is_admin
-from tasks import process_guard, taptap
-from tasks.game_base import (
-    DEFAULT_MAIN_WORLD_FEATURES, GAME_EXE, HEARTBEAT_INTERVAL, GameTaskBase,
+from tasks import game_env, process_guard, taptap
+from tasks.entry_flow import (
+    ENTRY_CONFIG_DESCRIPTIONS,
+    ENTRY_CONFIG_LOGIN_KEY,
+    ENTRY_CONFIG_MONTHLY_KEY,
+    ENTRY_DEFAULT_CONFIG,
+    RESULT_COMPLETED,
+    RESULT_DISABLED,
+    RESULT_STOPPED,
+    EntryFlowMixin,
 )
+from tasks.game_base import (
+    DEFAULT_MAIN_WORLD_FEATURES, GAME_DIALOG_HOLD_SEC, HEARTBEAT_INTERVAL, GameTaskBase,
+    delegated_task_run, pynput_slow_click,
+)
+from tasks.task_ui import apply_task_ui
 
 # 引导壳 SilverPalaceClient.exe 拉起 UE Shipping 后退出，不能当游戏进程
 GAME_BOOTSTRAP_EXE = "SilverPalaceClient.exe"
-# 安装根引导壳与版本目录真启动器（见模块 docstring 的启动链）
-LAUNCHER_STUB_EXE = "Launcher.exe"
+# 安装根引导壳与版本目录真启动器（见模块 docstring 的启动链）。
+# 安装根/启动器路径/游戏进程名归全局设置页「Game Install」（tasks/game_env.py），
+# 任务里不再放这几栏——同一台机器只该有一份真相。
+LAUNCHER_STUB_EXE = game_env.LAUNCHER_STUB_EXE
 LAUNCHER_UI_EXE = "SilverPalaceLauncherCN.exe"
+# 游戏本体进程名（默认值；实际取值见 game_env.game_exe），保留模块级名字给旧引用与测试
+GAME_EXE = game_env.GAME_EXE
 # 启动器窗口标题（Qt 6.9.3，类 Qt693QWindowOwnDCIcon）
 LAUNCHER_UI_TITLE = re.compile("白银之城")
 # 启动器右下角更新提示：正在更新时不许重复点「开始」
@@ -53,7 +68,7 @@ LAUNCHER_UPDATE_PATTERN = re.compile("更新中|正在更新|下载中|资源校
 
 # 注册表卸载项：DisplayName「白银之城」、Publisher Happyelements，键名固定
 UNINSTALL_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SilverPalaceLauncherCN"
-LAUNCHER_ENV = "GAMEAUTO_SILVER_PALACE_LAUNCHER"
+LAUNCHER_ENV = game_env.LAUNCHER_ENV
 
 # 点「开始」后的生效判定窗口：游戏进程出现，或启动器窗口自己隐藏，都算点进去了
 CLICK_VERIFY_SEC = 20
@@ -65,9 +80,15 @@ TITLE_SCREEN_REGION = (0.25, 0.55, 0.75, 0.85)
 TITLE_SCREEN_TIMEOUT = 300
 TITLE_CLICK_VERIFY_SEC = 20
 MAX_TITLE_CLICKS = 3
-# 等启动器界面（冷启动 + 登录态加载）与等游戏进程（可能先下热更）的上限
+# 启动总预算（配置项 Start Timeout）：从拉起启动器到客户端进程出现的总等待。
+# 原来是「等界面 180s + 等客户端 900s」两栏，本质是同一段等待被切成两段，改成一段总预算
+# 后仍是同一个量级（默认 1200s，热更下载可能十几分钟），但用户只需要填一个数字。
+START_TIMEOUT = 1200
+# 其中「启动器界面出现」这一段的上限（内部常量，不再单独暴露配置）：
+# 超过 180s 还没看到 Qt 启动器窗口，基本是没登录 / 卡 UAC / 更新检查，报错比继续等有用
 LAUNCHER_UI_TIMEOUT = 180
-GAME_START_TIMEOUT = 900
+# 点「开始」前在启动器页面里找按钮的上限（同样算在上面的预算里）
+START_BUTTON_TIMEOUT = 180
 # 启动器更新耗时不可预估，靠心跳日志避免被外部日志停滞熔断误杀
 UPDATE_WAIT_TIMEOUT = 900
 WM_CLOSE = 0x0010
@@ -85,6 +106,13 @@ TITLE_MENU_MIN_HITS = 2
 TITLE_WAKE_REGION = (0.47, 0.58, 0.53, 0.64)
 TITLE_WAKE_HOLD_SEC = 0.15
 MAX_TITLE_WAKES = 3
+# 2026-12-20 实机 1.0.0.36：版本更新后的首次启动停在「正在编译着色器，请耐心等待 xx%」加载页
+# （文字框 (842,910)-(1077,929)，onnxocr 0.99），整轮编译 5 分钟以上；期间既没有标题页文案也没有
+# 主世界 HUD，把 Title Screen Timeout（300s）整段耗尽后误报「等待标题页超时」，同批任务被连带禁用。
+# 编译不是在等标题页：命中期间把计时起点拉到当前；另设编译总上限，进度条卡死时仍会熔断。
+SHADER_COMPILE_TEXT = "编译着色器"
+SHADER_COMPILE_REGION = (0.25, 0.78, 0.75, 0.92)
+SHADER_COMPILE_MAX_SEC = 1800
 
 # 首次启动热更完成后的重启弹窗（2026-12-16 实机 1920x1080）：
 #   「提示」(964,394) / 「更新已完成，请重新启动游戏」(960,536) / 「确认」文字 (964,713)
@@ -92,11 +120,16 @@ MAX_TITLE_WAKES = 3
 UPDATE_RESTART_PATTERN = re.compile("更新已完成|重新启动游戏")
 UPDATE_CONFIRM_PATTERN = re.compile(r"^\s*确\s*认\s*$")
 UPDATE_DIALOG_REGION = (0.25, 0.25, 0.75, 0.8)
-# 实机：这个弹窗对 pyautogui 单点（瞬移/零按住）无反应；Pynput SendInput 平滑移动 20 步、
-# 悬停 0.35s、按住 0.15s 才点中并触发客户端重启
-GAME_DIALOG_HOLD_SEC = 0.15
+# 实机：这个弹窗对 pyautogui 单点（瞬移/零按住）无反应；GAME_DIALOG_HOLD_SEC 与
+# pynput_slow_click 已移到 tasks/game_base.py（游戏内「复苏」点击共用同一口径），这里保留导入名。
 UPDATE_RESTART_TIMEOUT = 180
 MAX_UPDATE_RESTARTS = 3
+# 2026-12-19 实机 1.0.0.31：弹窗文字先被 OCR 识别、按钮还在淡入阶段时点击会被吞
+#（点完等了 180s 旧客户端 PID 一直在），所以先等弹窗稳定再点；一次没生效就在总预算内
+# 重新定位「确认」再点（最多 MAX_UPDATE_CLICKS 次），每轮等待重启 UPDATE_CLICK_VERIFY_SEC。
+UPDATE_DIALOG_SETTLE_SEC = 1.5
+UPDATE_CLICK_VERIFY_SEC = 20
+MAX_UPDATE_CLICKS = 3
 # 识别到登录/验证码/协议等需人工处理的页面后，额外给多少秒手动处理（手动文案默认留空，
 # 需用实机截图取证后填进 Manual Action Texts；不猜文案）
 MANUAL_ACTION_TIMEOUT = 600
@@ -112,37 +145,23 @@ LAUNCHER_CAPTURE_CONFIG = {
 }
 
 
-def pynput_slow_click(abs_x, abs_y, hold=GAME_DIALOG_HOLD_SEC, steps=20, step_sleep=0.03, settle=0.35):
-    """Pynput 平滑移到屏幕绝对坐标，悬停后按住 hold 秒再松开。
-
-    2026-12-16 实机（1.0.0.28 更新完成弹窗）：pyautogui 单点无反应；Pynput SendInput
-    20 步平滑移动 + 悬停 0.35s + 按住 0.15s 正常点中并触发客户端重启。这是游戏内模态
-    弹窗的实机口径，不要换成瞬移 + 0.01~0.02s 短按（框架 click 默认值点不中）。
-    """
-    from pynput.mouse import Button, Controller
-
-    controller = Controller()
-    start_x, start_y = controller.position
-    for i in range(1, steps + 1):
-        x = round(start_x + (abs_x - start_x) * i / steps)
-        y = round(start_y + (abs_y - start_y) * i / steps)
-        controller.position = (x, y)
-        time.sleep(step_sleep)
-    controller.position = (abs_x, abs_y)
-    time.sleep(settle)
-    controller.press(Button.left)
-    time.sleep(hold)
-    controller.release(Button.left)
-
-
 class AutoStartGameTask(BaseTask):
-    """任务启动前确保游戏已打开：enable_after_start 会在任何任务之前先执行它。"""
+    """任务启动前确保游戏已打开：enable_after_start 会在任何任务之前先执行它。
+
+    基础设施预钩子，不在任务页显示（手动启动用 LauncherTask「启动游戏」）。
+    """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.name = "自动拉起游戏"
-        self.description = "任务开始前检查游戏进程：未打开时经官方启动器拉起，已打开则跳过"
+        apply_task_ui(
+            self,
+            name="自动拉起游戏",
+            description="任务前检查，未开游戏则拉起",
+            icon="refresh",
+            group="日常",
+        )
         self.enable_after_start = True
+        self.visible = False
 
     def run(self):
         if not is_admin():
@@ -162,7 +181,11 @@ class AutoStartGameTask(BaseTask):
             return
         self.log_info("未检测到游戏进程，交给启动任务经官方启动器拉起")
         try:
-            launcher.run()
+            # launcher 不在本次 onetime 队列里（_enabled=False 是常态），
+            # 用委派标记让输入守卫按「宿主任务仍在运行」判断，不要把它的
+            # 点击误判成 stopped 拒绝（2026-12-19 提权冷启动实机暴露）。
+            with delegated_task_run(launcher):
+                launcher.run()
         except Exception:
             self._abort_pending_tasks()
             raise
@@ -174,36 +197,58 @@ class AutoStartGameTask(BaseTask):
                 task.disable()
 
 
-class LauncherTask(GameTaskBase):
+class LauncherTask(EntryFlowMixin, GameTaskBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.name = "启动游戏"
-        self.description = (
-            "经官方启动器拉起白银之城、点过标题页并确认主世界 HUD 特征全部命中；"
-            "清空「Main World Features」可跳过主世界确认"
+        # 面板副标题只说任务目标，不再复述配置内容：安装根/启动器路径/进程名归
+        # 设置页「Game Install」，详细步骤留在模块 docstring 与 config_description。
+        apply_task_ui(
+            self,
+            name="启动游戏",
+            description="官方启动器拉起并确认主世界",
+            icon="power",
+            group="日常",
         )
         self.default_config.update({
-            # 本机绝对路径不进仓库：留空时按 环境变量 → 注册表卸载项 顺序自动定位
-            "Launcher Path": "",
-            "Game Exe": GAME_EXE,
             # 启动器/登录页上的开始按钮文案；用 / 分隔多个候选
             "Start Button Texts": "开始游戏/进入游戏/点击开始/启动游戏",
             # 游戏标题页文案（空格不敏感）：点到它才从标题页进入加载
             "Title Screen Texts": TITLE_SCREEN_TEXT,
-            # 主世界 HUD 特征名（逗号分隔，assets/templates 里的切片名，必须同时命中）。
-            # 留空 = 跳过主世界确认（只保证客户端进程已启动、标题页已点击）
+            # 主世界 HUD 特征名（逗号分隔，assets/templates 里的切片名，必须同时命中）
             "Main World Features": DEFAULT_MAIN_WORLD_FEATURES,
             "Main World Threshold": 0.70,
-            "Launcher UI Timeout": LAUNCHER_UI_TIMEOUT,
-            "Game Start Timeout": GAME_START_TIMEOUT,
+            # 从拉起启动器到客户端进程出现的总预算（原来拆成「等界面」「等客户端」两栏）
+            "Start Timeout": START_TIMEOUT,
             "Title Screen Timeout": TITLE_SCREEN_TIMEOUT,
-            # 僵尸进程默认只检测并明确报错；打开后才强制结束（避免误杀正在启动/加载的游戏）
-            "Clean Zombie Processes": False,
-            # 官方启动器路径找不到时尝试桌面「白银之城.url」（TapTap 国服快捷方式）
-            "Allow TapTap Shortcut": True,
             # 登录/验证码/协议等需人工处理的页面 OCR 文案（/ 或 , 分隔）；默认留空不猜
             "Manual Action Texts": "",
             "Manual Action Timeout": MANUAL_ACTION_TIMEOUT,
+        })
+        self.default_config.update(ENTRY_DEFAULT_CONFIG)
+        self.config_description.update({
+            "Start Button Texts": (
+                "启动器上「开始/进入游戏」按钮的文案候选，/ 或 , 分隔；OCR 对字间空格不敏感"
+                "（2026-12-19 实机默认四条，按钮是英文 PLAY 之类就补进来）"),
+            "Title Screen Texts": (
+                "客户端标题页文案，默认 CLICK TO START（实机 OCR 常识别成无空格的 CLICKTOSTART）"),
+            "Main World Features": (
+                "「已进主世界」的判据：assets/templates 切片名，逗号分隔，必须全部命中；"
+                "留空 = 跳过该确认，等于放弃验收（只保证进程起来了、标题页点过）"),
+            "Main World Threshold": (
+                "上一条的模板相似度门槛，0.70 为标定值：调低会误判进主世界，"
+                "调高会因光照/分辨率/UI 缩放变化全部失败；改动前先怀疑画面不是 1080p"),
+            "Start Timeout": (
+                "从拉起启动器到客户端进程出现的总预算（秒），默认 1200；"
+                "其中「启动器界面出现」最多占前 180s，其余留给热更下载与客户端启动"),
+            "Title Screen Timeout": (
+                "客户端进程起来后，等标题页并点掉它的超时（秒），默认 300；"
+                "热更重启会把这段计时重置"),
+            "Manual Action Texts": (
+                "登录/验证码/协议等需人工处理的页面文案，/ 或 , 分隔；默认留空（不猜文案，"
+                "先实机截图取证再填）"),
+            "Manual Action Timeout": (
+                "识别到上面这些页面后，等人工处理的最长秒数，默认 600"),
+            **ENTRY_CONFIG_DESCRIPTIONS,
         })
 
     def run(self):
@@ -223,40 +268,56 @@ class LauncherTask(GameTaskBase):
 
     # ---------------- 启动器 ----------------
 
+    def _start_timeout(self):
+        """Start Timeout：拉起启动器 → 客户端进程出现的总预算（秒）。"""
+        return max(1, self._cfg_int("Start Timeout", START_TIMEOUT))
+
+    @staticmethod
+    def _remaining(deadline, cap=None):
+        """总预算里还剩多少秒（可再按分段上限 cap 收窄），最小 1s 便于调用方判超时。"""
+        remaining = deadline - time.time()
+        if cap is not None:
+            remaining = min(remaining, cap)
+        return max(1.0, remaining)
+
     def _launch_from_launcher(self):
         if self._check_existing_game_process():
             self.log_info("检测到游戏进程已自行启动，直接接管")
             return
+        deadline = time.time() + self._start_timeout()
         try:
             self._start_launcher()
         except TaskDisabledException as exc:
-            configured = str(self.config.get("Launcher Path") or "").strip()
-            if configured or not self._cfg_bool("Allow TapTap Shortcut", True):
+            # 只有「没显式配路径」时才允许退回 TapTap：配了路径却打不开属于配置错误，硬失败
+            configured = game_env.launcher_path(self)
+            if configured or not game_env.allow_taptap_shortcut(self):
                 raise
             self.log_info(f"官方启动器不可用（{exc}），尝试桌面 TapTap 快捷方式")
             self._start_via_tap_tap(exc)
             self.log_info("已请求 TapTap 启动；登录/验证码/更新请手动完成，等待游戏进程")
             if not self._wait_process(
-                    self._game_exe(), self._cfg_int("Game Start Timeout", GAME_START_TIMEOUT),
-                    "游戏进程（TapTap 启动）"):
+                    self._game_exe(), self._remaining(deadline), "游戏进程（TapTap 启动）"):
                 self._raise_enter_game_failed(
                     "TapTap 启动后等待游戏进程超时；请手动完成登录/验证码/更新，或检查 TapTap 快捷方式")
             return
         if not self._wait_process(
-                LAUNCHER_UI_EXE, self._cfg_int("Launcher UI Timeout", LAUNCHER_UI_TIMEOUT),
+                LAUNCHER_UI_EXE, self._remaining(deadline, LAUNCHER_UI_TIMEOUT),
                 "启动器界面", exe_path_prefix=self._launcher_root()):
             self._raise_enter_game_failed(
-                "等待启动器界面超时。可能原因：启动器未登录、卡在更新、或 UAC 被拒绝")
+                f"等待启动器界面超时（分段上限 {LAUNCHER_UI_TIMEOUT}s）。"
+                "可能原因：启动器未登录、卡在更新、或 UAC 被拒绝")
         self._ensure_capture(LAUNCHER_CAPTURE_CONFIG)
         self._ensure_real_input()
         self._capture_window_identity()
-        self._click_start_until_game_starts()
+        self._click_start_until_game_starts(deadline=deadline)
 
-        self.log_info("等待游戏客户端进程（如有热更会先在启动器里下载）")
-        if not self._wait_process(
-                self._game_exe(), self._cfg_int("Game Start Timeout", GAME_START_TIMEOUT), "游戏进程"):
+        self.log_info(
+            f"等待游戏客户端进程（如有热更会先在启动器里下载；"
+            f"总预算 {self._start_timeout()}s 内剩余 {int(self._remaining(deadline))}s）")
+        if not self._wait_process(self._game_exe(), self._remaining(deadline), "游戏进程"):
             self._raise_enter_game_failed(
-                "等待游戏进程超时。请看截图确认：是否卡在更新、登录、公告弹窗或服务端排队")
+                f"等待游戏进程超时（Start Timeout 总预算 {self._start_timeout()}s 已用完）。"
+                "请看截图确认：是否卡在更新、登录、公告弹窗或服务端排队")
 
     def _start_launcher(self):
         if self._find_process(LAUNCHER_UI_EXE, self._launcher_root()):
@@ -268,7 +329,7 @@ class LauncherTask(GameTaskBase):
             raise TaskDisabledException(f"启动器启动失败: {launcher_path}")
 
     def _start_via_tap_tap(self, reason):
-        if not self._cfg_bool("Allow TapTap Shortcut", True):
+        if not game_env.allow_taptap_shortcut(self):
             raise reason
         path = taptap.desktop_shortcut_path()
         self.log_info(f"核对 TapTap 桌面快捷方式: {path}")
@@ -279,15 +340,25 @@ class LauncherTask(GameTaskBase):
         self.log_info(f"已向 TapTap 发送启动请求: {url}")
 
     def _resolve_launcher_path(self):
-        """按 配置 → 环境变量 → 注册表卸载项 定位安装根的 Launcher.exe。"""
+        """按 设置页 Launcher Path → Install Root 派生 → 环境变量 → 注册表 定位安装根 Launcher.exe。
+
+        这几项都在全局「Game Install」里（按机器一份），任务配置不再持有安装路径。
+        """
         tried = []
-        configured = str(self.config.get("Launcher Path") or "").strip().strip('"')
+        configured = game_env.launcher_path(self)
         if configured:
-            tried.append(f"配置 Launcher Path={configured}")
+            tried.append(f"设置页 Game Install · Launcher Path={configured}")
             if os.path.isfile(configured):
                 return configured
             raise TaskDisabledException(
-                f"配置的启动器路径不存在: {configured}。请在任务配置里改成 <安装根>\\Launcher.exe")
+                f"配置的启动器路径不存在: {configured}。请改设置页「Game Install」的 Launcher Path，"
+                f"或清空它改用 Install Root / 环境变量 / 注册表自动定位")
+        root = game_env.install_root(self)
+        if root:
+            derived = os.path.join(root, LAUNCHER_STUB_EXE)
+            tried.append(f"Install Root 派生={derived}")
+            if os.path.isfile(derived):
+                return derived
         env_path = os.environ.get(LAUNCHER_ENV, "").strip().strip('"')
         if env_path:
             tried.append(f"环境变量 {LAUNCHER_ENV}={env_path}")
@@ -298,8 +369,8 @@ class LauncherTask(GameTaskBase):
             return discovered
         tried.append("注册表卸载项未找到安装根")
         raise TaskDisabledException(
-            "找不到白银之城启动器，请在本任务配置里填「Launcher Path」"
-            "（官方安装根的 Launcher.exe）。已尝试: " + "；".join(tried))
+            "找不到白银之城启动器：请在设置页「Game Install」填 Install Root（或 Launcher Path），"
+            "也可以用环境变量 " + LAUNCHER_ENV + " 指定。已尝试: " + "；".join(tried))
 
     @staticmethod
     def _discover_launcher_from_registry():
@@ -335,16 +406,24 @@ class LauncherTask(GameTaskBase):
         return ""
 
     def _launcher_root(self):
+        """启动器 exe 的路径前缀（消歧同名程序）：解析不出时退回全局配置的 Install Root。"""
         try:
             return os.path.normcase(os.path.dirname(os.path.abspath(self._resolve_launcher_path())))
         except TaskDisabledException:
-            return ""
+            root = game_env.install_root(self)
+            return os.path.normcase(os.path.abspath(root)) if root else ""
 
     def _click_start_until_game_starts(self, verify_timeout=CLICK_VERIFY_SEC,
-                                       attempts=MAX_START_CLICKS):
-        """点「开始」并确认生效：没反应就重点，最多 attempts 次。"""
+                                       attempts=MAX_START_CLICKS, deadline=None):
+        """点「开始」并确认生效：没反应就重点，最多 attempts 次。
+
+        deadline 是 Start Timeout 的总预算；每次找按钮只用「剩余预算」和
+        START_BUTTON_TIMEOUT 里较小的那个，不再给每一轮都发一份完整超时。
+        """
         for attempt in range(1, attempts + 1):
-            clicked = self._click_start()
+            budget = (self._remaining(deadline, START_BUTTON_TIMEOUT)
+                      if deadline is not None else START_BUTTON_TIMEOUT)
+            clicked = self._click_start(timeout=budget)
             if self._wait_game_started(verify_timeout):
                 return True
             if self._launcher_updating():
@@ -358,7 +437,7 @@ class LauncherTask(GameTaskBase):
                     f"重新点击（第 {attempt + 1}/{attempts} 次）")
         return False
 
-    def _click_start(self, timeout=180, update_timeout=UPDATE_WAIT_TIMEOUT):
+    def _click_start(self, timeout=START_BUTTON_TIMEOUT, update_timeout=UPDATE_WAIT_TIMEOUT):
         self.log_info("在启动器中查找开始按钮")
         self.hwnd.bring_to_front()
         start = time.time()
@@ -471,6 +550,7 @@ class LauncherTask(GameTaskBase):
 
     def _enter_game(self, already_running=False):
         title_handled = self._handle_title_screen(optional=already_running)
+        self._handle_entry_flow()
         features = self._main_world_features()
         if not features:
             # 没有实机主世界截图就不假装能判定：只保证进程已起、标题页已点，明确告诉使用者下一步
@@ -492,6 +572,30 @@ class LauncherTask(GameTaskBase):
         self._raise_enter_game_failed(
             f"配置了主世界特征（{', '.join(features)}）但未在限时内全部命中")
 
+    # ---------------- 登录 / 小月卡 ----------------
+
+    def _handle_entry_flow(self):
+        """标题页之后、主世界确认之前处理一键登录与小月卡（默认关闭，未实机校准）。
+
+        两个开关（启用一键登录 / 自动领取小月卡）都关闭时 run_entry_flow 立即返回
+        disabled，不改启动链路行为；需要验证码/输入账号/协议时保持识别并等待手动处理，
+        超时由 EntryFlowMixin 截图 + 全量 OCR 失败取证。
+        """
+        if not (self._cfg_bool(ENTRY_CONFIG_LOGIN_KEY, False)
+                or self._cfg_bool(ENTRY_CONFIG_MONTHLY_KEY, False)):
+            # 两个开关都关时不进入 entry_flow（不触发管理员检查/取帧，保持原启动链行为）
+            return
+        result = self.run_entry_flow(attach=False)
+        if result.status == RESULT_DISABLED:
+            return
+        if result.status == RESULT_STOPPED:
+            raise TaskDisabledException(
+                "一键登录/小月卡：%s" % (result.reason or "自动领取小月卡关闭，请手动处理后重试"))
+        if result.status == RESULT_COMPLETED:
+            self.log_info(
+                "一键登录/小月卡完成：登录点击 %d 次、月卡领取点击 %d 次、奖励页关闭 %d 次"
+                % (result.login_clicks, result.monthly_claim_clicks, result.monthly_close_clicks))
+
     # ---------------- 标题页 ----------------
 
     def _handle_title_screen(self, optional=False):
@@ -504,6 +608,7 @@ class LauncherTask(GameTaskBase):
 
         新启动（optional=False）必须等到标题页并确认它消失；游戏已在运行时
         （optional=True）若画面既无标题页文案也无待唤醒菜单，按已在加载页/主世界跳过。
+        两种模式下「正在编译着色器」加载页都暂停标题页计时（见 SHADER_COMPILE_TEXT）。
         """
         patterns = self._title_screen_patterns()
         texts = "、".join(self._title_screen_texts())
@@ -513,6 +618,8 @@ class LauncherTask(GameTaskBase):
         clicks = 0
         wakes = 0
         restarts = 0
+        compiling_since = None
+        next_compile_log = 0.0
         while True:
             box = self._refresh_title_box(patterns)
             if box is None:
@@ -531,6 +638,26 @@ class LauncherTask(GameTaskBase):
                     start = time.time()
                     next_log = start + HEARTBEAT_INTERVAL
                     wakes = 0
+                    compiling_since = None
+                    continue
+                now = time.time()
+                if self._shader_compiling():
+                    # 版本更新后的首次启动在编译着色器：这段等待不算标题页超时，但总时长有上限
+                    if compiling_since is None:
+                        compiling_since = now
+                    compiled = int(now - compiling_since)
+                    if compiled >= SHADER_COMPILE_MAX_SEC:
+                        self._raise_enter_game_failed(
+                            f"客户端「{SHADER_COMPILE_TEXT}」加载页已持续 {compiled}s，超过上限 "
+                            f"{SHADER_COMPILE_MAX_SEC}s（疑似卡死）")
+                    start = now
+                    next_log = now + HEARTBEAT_INTERVAL
+                    if now >= next_compile_log:
+                        next_compile_log = now + HEARTBEAT_INTERVAL
+                        self.log_info(
+                            f"客户端正在编译着色器（版本更新后的首次启动），暂停标题页计时，"
+                            f"已编译 {compiled}s")
+                    self._safe_sleep(1)
                     continue
                 if self._title_menus_visible() and wakes < MAX_TITLE_WAKES:
                     wakes += 1
@@ -599,6 +726,15 @@ class LauncherTask(GameTaskBase):
         boxes = self.ocr(match=self._title_menu_patterns(), box=region, log=False)
         return len(boxes) >= TITLE_MENU_MIN_HITS
 
+    def _shader_compiling(self):
+        """当前帧是否停在「正在编译着色器」加载页（只读识别，不点击）。
+
+        只在画面下部中央的小区域 OCR；标题页（CLICK TO START 在其上方）与主世界 HUD 在该区域
+        不会命中这段文案（2026-12-20 实机 1.0.0.36 两张截图回放核对）。
+        """
+        region = self.box_of_screen(*SHADER_COMPILE_REGION)
+        return bool(self.ocr(match=self._contains_pattern(SHADER_COMPILE_TEXT), box=region, log=False))
+
     @staticmethod
     def _title_menu_patterns():
         return LauncherTask._text_patterns(TITLE_MENU_TEXTS)
@@ -630,16 +766,33 @@ class LauncherTask(GameTaskBase):
         self.log_info(
             f"检测到「更新已完成，请重新启动游戏」弹窗，点击「确认」并等待客户端重启"
             f"（第 {attempt}/{MAX_UPDATE_RESTARTS} 次；旧客户端 PID: {sorted(old_pids) or '未枚举到'}）")
-        self._slow_click_box(confirm_box)
-        if not self._wait_game_restarted(old_pids, UPDATE_RESTART_TIMEOUT):
-            self._raise_enter_game_failed(
-                f"点击「更新已完成，请重新启动游戏」确认后 {UPDATE_RESTART_TIMEOUT}s "
-                f"内未等到客户端重启（旧 PID: {sorted(old_pids)}）")
-        self._attach_game()
-        # 切换截图目标/交互实例是异步的（DeviceManager.start 投递到 handler 线程），
-        # 停顿 1s 再回标题页轮询，避免拿到旧窗口的陈旧帧
-        self._safe_sleep(1)
-        self.log_info("客户端重启完成，已重新绑定游戏窗口")
+        self._safe_sleep(UPDATE_DIALOG_SETTLE_SEC)
+        deadline = time.time() + UPDATE_RESTART_TIMEOUT
+        box = confirm_box
+        clicks = 0
+        while True:
+            if box is None:
+                box = self._find_update_restart_dialog()
+            if box is not None and clicks < MAX_UPDATE_CLICKS:
+                self._slow_click_box(box)
+                clicks += 1
+                self.log_info(
+                    f"已点击「确认」等待客户端重启（第 {clicks}/{MAX_UPDATE_CLICKS} 次；"
+                    f"旧客户端 PID: {sorted(old_pids) or '未枚举到'}）")
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            if self._wait_game_restarted(old_pids, min(UPDATE_CLICK_VERIFY_SEC, remaining)):
+                self._attach_game()
+                # 切换截图目标/交互实例是异步的（DeviceManager.start 投递到 handler 线程），
+                # 停顿 1s 再回标题页轮询，避免拿到旧窗口的陈旧帧
+                self._safe_sleep(1)
+                self.log_info("客户端重启完成，已重新绑定游戏窗口")
+                return
+            box = None
+        self._raise_enter_game_failed(
+            f"点击「更新已完成，请重新启动游戏」确认 {clicks} 次后 {UPDATE_RESTART_TIMEOUT}s "
+            f"内未等到客户端重启（旧 PID: {sorted(old_pids)}）")
 
     def _game_pids(self):
         name = self._game_exe().lower()
@@ -679,20 +832,9 @@ class LauncherTask(GameTaskBase):
         实机 1.0.0.28：更新完成弹窗对 pyautogui 单点无反应，框架 click 的瞬移 + 短按
         也不稳；Pynput SendInput 平滑移动 20 步、悬停 0.35s、按住 0.15s 才点中。
         框内坐标经当前截图目标的 get_abs_cords 换算成屏幕绝对坐标（窗口化时带偏移/缩放）。
+        实现共用 GameTaskBase.slow_click_box；这里显式传入模块级 pynput_slow_click 保持测试可替换。
         """
-        self._ensure_foreground()
-        self._authorize_input()
-        center_x = int(box.x + box.width / 2)
-        center_y = int(box.y + box.height / 2)
-        interaction = getattr(self.executor, "interaction", None)
-        capture = getattr(interaction, "capture", None)
-        get_abs = getattr(capture, "get_abs_cords", None)
-        if isinstance(interaction, PynputInteraction) and callable(get_abs):
-            abs_x, abs_y = get_abs(center_x, center_y)
-            pynput_slow_click(int(abs_x), int(abs_y), hold=hold)
-        else:
-            # 非 Pynput（未切交互/测试桩）：退回框架点击，不绕过交互层直接发输入
-            self.click(center_x, center_y, down_time=hold, after_sleep=1)
+        return self.slow_click_box(box, hold=hold, click_function=pynput_slow_click)
 
     def _refresh_title_box(self, patterns):
         self._foreground_frame()
@@ -757,7 +899,7 @@ class LauncherTask(GameTaskBase):
         return self._split_texts(self.config.get("Title Screen Texts"), [TITLE_SCREEN_TEXT])
 
     def _game_exe(self):
-        return str(self.config.get("Game Exe") or GAME_EXE)
+        return game_env.game_exe(self)
 
     def _find_process(self, exe_name, exe_path_prefix=None):
         matches = self._find_processes(exe_name, exe_path_prefix)
@@ -791,11 +933,11 @@ class LauncherTask(GameTaskBase):
 
     def _handle_zombie_processes(self, zombies):
         descriptions = "；".join(zombie.describe() for zombie in zombies)
-        if not self._cfg_bool("Clean Zombie Processes", False):
+        if not game_env.clean_zombie_processes(self):
             raise TaskDisabledException(
                 f"检测到疑似僵尸游戏进程：{descriptions}。这通常是上次退出残留的无窗口进程，"
                 "继续接管只会等到标题页/主世界超时。请先手动结束该进程再运行；"
-                "或在「启动游戏」任务配置里打开 Clean Zombie Processes（默认关闭；开启后只结束"
+                "或在设置页「Game Install」打开 Clean Zombie Processes（默认关闭；开启后只结束"
                 "满足无可见窗口/无响应且 1 秒内 CPU 增量 < 5ms 的旧进程）。")
         self.log_info(f"检测到疑似僵尸游戏进程（Clean Zombie Processes 已开启）：{descriptions}")
         failed = []

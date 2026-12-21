@@ -1,0 +1,608 @@
+"""活动签到（tasks/signin.py）离线测试：假 OCR / 假帧 / 内存账本 / 假主世界。
+
+覆盖：入口文案/坐标配置、7 格 OCR 读数（行排序/区域/静态点覆盖/自定义文案）、恰好唯一可领才点、
+两帧回执（含旧帧拒绝、首帧旧态重试）、ActionJournal 账本、skip/unknown、失败取证、ESC 回主世界。
+全部离线，不连真实窗口，不发真实输入。
+"""
+
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from ok import BaseTask, TaskDisabledException
+from tasks import sign_rules
+from tasks.flow_modules import SignInFlowTask
+from tasks.framework.evidence import EvidenceLevel, ModuleStatus
+from tasks.framework.journal import PendingOperationError
+from tasks.sign_rules import DONE, READY, WAIT
+from tasks.signin import SignInTask
+
+
+def make_box(name, x, y, width=140, height=50):
+    return SimpleNamespace(name=name, x=x, y=y, width=width, height=height)
+
+
+def entry_boxes(name="活动签到"):
+    return [make_box(name, 1500, 260, 120, 40)]
+
+
+def page_boxes(states, title="活动签到"):
+    boxes = [make_box(title, 880, 80, 160, 40)]
+    for index, state in enumerate(states):
+        boxes.append(make_box(state, 300 + index * 200, 600, 140, 50))
+    return boxes
+
+
+def cell_rects_text():
+    parts = []
+    for index in range(7):
+        x1 = (300 + index * 200) / 1920.0
+        x2 = (300 + index * 200 + 140) / 1920.0
+        parts.append("%.6f,%.6f,%.6f,%.6f" % (x1, 600 / 1080.0, x2, 650 / 1080.0))
+    return ";".join(parts)
+
+
+class FakeExecutor:
+    def __init__(self):
+        self.check_enabled_calls = 0
+        self._last_frame_time = 0.0
+        self.frame = SimpleNamespace(shape=(1080, 1920, 3))
+
+    def check_enabled(self):
+        self.check_enabled_calls += 1
+
+
+class FakeJournal:
+    path = "memory"
+
+    def __init__(self):
+        self.pending = None
+        self.calls = []
+
+    def has_pending(self):
+        return self.pending is not None
+
+    def pending_message(self):
+        return "存在未核验记录" if self.pending is not None else ""
+
+    def assert_clear(self):
+        if self.pending is not None:
+            raise PendingOperationError("存在未核验记录")
+
+    def begin(self, plan):
+        self.assert_clear()
+        self.pending = plan
+        self.calls.append(("begin", plan))
+        return "token"
+
+    def confirm(self, token, evidence=""):
+        if token != "token" or not str(evidence).strip():
+            raise PendingOperationError("回执不匹配或缺少证据")
+        self.pending = None
+        self.calls.append(("confirm", evidence))
+
+    def mark_uncertain(self, token, reason):
+        self.calls.append(("uncertain", reason))
+
+
+class FakeSignInTask(SignInTask):
+    def __init__(self, config=None, ocr_provider=None, journal=None, on_click=None, on_key=None):
+        base_config = {
+            "Main World Features": "main_world_key_h",
+            "Main World Threshold": 0.70,
+            "UI Timeout": 0,
+            "Claim Settle Seconds": 0.0,
+            "Sign Entry Texts": "活动签到",
+            "Sign Verify Poll Seconds": 0.0001,
+            "Sign Verify Timeout": 5.0,
+            "Sign Esc Settle Seconds": 0.0,
+            "Sign Max Exit Escapes": 2,
+        }
+        base_config.update(config or {})
+        self.config = base_config
+        self._executor = FakeExecutor()
+        self.logs = []
+        self._claim_journal_override = journal or FakeJournal()
+        self._ocr_provider = ocr_provider or (lambda: [])
+        self.on_click = on_click
+        self.on_key = on_key
+        self.clicks = []
+        self.click_journal_states = []
+        self.keys = []
+        self.failures = []
+        self.attach_calls = 0
+        self.foreground_calls = 0
+        self.advance_stamp = True
+        self.main_world_results = None
+        self.main_world_calls = 0
+        self.main_world_features = ["main_world_key_h"]
+
+    def log_info(self, message, *args, **kwargs):
+        self.logs.append(str(message))
+
+    def _attach_game(self):
+        self.attach_calls += 1
+
+    def _ensure_foreground(self):
+        pass
+
+    def _foreground_frame(self):
+        self.foreground_calls += 1
+        if self.advance_stamp:
+            self._executor._last_frame_time += 1.0
+
+    def ocr(self, *args, **kwargs):
+        return list(self._ocr_provider())
+
+    def box_of_screen(self, x, y, width=0.0, height=0.0, name=None, **kwargs):
+        return SimpleNamespace(x=x, y=y, width=width, height=height, name=name)
+
+    def click(self, box, after_sleep=0, **kwargs):
+        self.clicks.append(box)
+        self.click_journal_states.append(self._claim_journal_override.has_pending())
+        if self.on_click is not None:
+            self.on_click(box)
+        return True
+
+    def send_key(self, key, after_sleep=0, **kwargs):
+        self.keys.append(key)
+        if self.on_key is not None:
+            self.on_key(key)
+        return True
+
+    def _ui_timeout(self):
+        return int(self.config.get("UI Timeout", 0) or 0)
+
+    def _main_world_features(self):
+        return list(self.main_world_features)
+
+    def _wait_main_world(self, timeout):
+        self.main_world_calls += 1
+        if self.main_world_results is None:
+            return True
+        try:
+            return bool(next(self.main_world_results))
+        except StopIteration:
+            return False
+
+    def _fail_with_evidence(self, reason, screenshot_name="task_failed"):
+        self.failures.append((str(reason), screenshot_name))
+        raise TaskDisabledException(str(reason))
+
+
+def run_task(task):
+    with mock.patch("tasks.signin.is_admin", return_value=True):
+        return task.run_module()
+
+
+def make_scene(before_states=(DONE, READY, WAIT, WAIT, WAIT, WAIT, WAIT),
+               after_states=(DONE, DONE, WAIT, WAIT, WAIT, WAIT, WAIT),
+               after_sequence=None):
+    """返回 (状态字典, ocr 提供者, on_click, on_key)：模拟主世界→签到页→领取后页面。"""
+
+    state = {"phase": "main", "after_calls": 0}
+
+    def provider():
+        if state["phase"] == "main":
+            return entry_boxes()
+        if state["phase"] == "sign":
+            return page_boxes(before_states)
+        if after_sequence is not None:
+            index = min(state["after_calls"], len(after_sequence) - 1)
+            state["after_calls"] += 1
+            return page_boxes(after_sequence[index])
+        return page_boxes(after_states)
+
+    def on_click(box):
+        if state["phase"] == "main":
+            state["phase"] = "sign"
+        elif box.name == "signin_claim":
+            state["phase"] = "claimed"
+
+    return state, provider, on_click
+
+
+class SignInTaskDefaultsTest(unittest.TestCase):
+    @staticmethod
+    def _columns(text):
+        return sum(1 if ord(char) < 128 else 2 for char in text)
+
+    def test_defaults_disabled_hidden_and_described(self):
+        def fake_base_init(self, *args, **kwargs):
+            self.default_config = {}
+            self.config = {}
+            self.config_description = {}
+            self.config_type = {}
+            self.info = {}
+            self._enabled = False
+            self.name = ""
+            self.description = ""
+            self.icon = None
+            self.group_name = None
+            self.group_icon = None
+            self.visible = True
+            self.logger = mock.Mock()
+
+        with mock.patch.object(BaseTask, "__init__", fake_base_init):
+            task = SignInTask()
+        self.assertTrue(issubclass(SignInTask, SignInFlowTask))
+        self.assertEqual(task.name, "活动签到")
+        self.assertFalse(task.visible)
+        self.assertFalse(task.default_config["启用活动签到"])
+        self.assertEqual(task.default_config["Sign Entry Texts"], "")
+        self.assertEqual(task.default_config["Sign Entry Point"], "")
+        self.assertEqual(task.default_config["Sign Done Text"], DONE)
+        self.assertEqual(task.default_config["Sign Ready Text"], READY)
+        self.assertEqual(task.default_config["Sign Wait Text"], WAIT)
+        self.assertEqual(task.evidence, EvidenceLevel.OFFLINE_VERIFIED)
+        self.assertLessEqual(self._columns(task.description), 34)
+        self.assertTrue(str(task.page_unavailable_reason).strip())
+        for key in ("Sign Entry Texts", "Sign Entry Point", "Sign Cell Rects", "Sign Claim Point",
+                    "Sign Verify Timeout", "Sign Verify Poll Seconds", "Sign Entry Open Esc"):
+            self.assertIn(key, task.config_description)
+
+    def test_rule_mapping_reuses_sign_rules(self):
+        task = FakeSignInTask()
+        before = sign_rules.SignView(page="签到", states=(DONE, READY) + (WAIT,) * 5,
+                                     claim_point=(0.3, 0.6))
+        after = sign_rules.SignView(page="签到", states=(DONE, DONE) + (WAIT,) * 5)
+        self.assertEqual(task.decide(before), "claim")
+        self.assertEqual(task.decide(None), "unknown")
+        self.assertEqual(task.point_key_for("claim"), "Sign Claim Point")
+        self.assertIsNone(task.point_key_for("skip"))
+        self.assertTrue(task.verify(before, after, "claim"))
+        self.assertFalse(task.verify(before, before, "claim"))
+        self.assertFalse(task.verify(before, after, "other"))
+        self.assertEqual(task.action_effect("claim"), "恰好唯一「待领取」格变为「已领取」，其余 6 格不变")
+
+
+class SignInReadViewTest(unittest.TestCase):
+    def test_reads_seven_cells_and_unique_ready_point(self):
+        boxes = list(reversed(page_boxes((DONE, READY) + (WAIT,) * 5)))
+        task = FakeSignInTask(ocr_provider=lambda: boxes)
+        view = task.read_view()
+        self.assertEqual(view.page, "签到")
+        self.assertEqual(view.states, (DONE, READY) + (WAIT,) * 5)
+        self.assertAlmostEqual(view.claim_point[0], (300 + 200 + 70) / 1920.0, places=5)
+        self.assertAlmostEqual(view.claim_point[1], 625 / 1080.0, places=5)
+        self.assertEqual(task.decide(view), "claim")
+
+    def test_ocr_spacing_is_normalized(self):
+        states = ("已 领 取", "待领取", "待 签 到", WAIT, WAIT, WAIT, WAIT)
+        boxes = page_boxes(states)
+        task = FakeSignInTask(ocr_provider=lambda: boxes)
+        view = task.read_view()
+        self.assertEqual(view.states, (DONE, READY) + (WAIT,) * 5)
+        self.assertEqual(task.decide(view), "claim")
+
+    def test_orders_two_rows_by_row_then_column(self):
+        states = (DONE, DONE, READY) + (WAIT,) * 4
+        boxes = [make_box("活动签到", 880, 80, 160, 40)]
+        positions = [(300, 460), (560, 460), (820, 460), (1080, 460),
+                     (300, 700), (560, 700), (820, 700)]
+        cells = [make_box(state, x, y, 140, 50) for state, (x, y) in zip(states, positions)]
+        boxes.extend(reversed(cells))
+        task = FakeSignInTask(ocr_provider=lambda: boxes)
+        view = task.read_view()
+        self.assertEqual(view.states, states)
+        self.assertEqual(task.decide(view), "claim")
+        self.assertAlmostEqual(view.claim_point[0], (820 + 70) / 1920.0, places=5)
+
+    def test_cell_rects_define_order(self):
+        states = (DONE, DONE, DONE, DONE, READY, WAIT, WAIT)
+        boxes = page_boxes(states)
+        state_before = {"calls": 0}
+
+        def provider():
+            state_before["calls"] += 1
+            return list(reversed(boxes))
+
+        task = FakeSignInTask(config={"Sign Cell Rects": cell_rects_text()}, ocr_provider=provider)
+        view = task.read_view()
+        self.assertEqual(view.states, states)
+        self.assertEqual(task.decide(view), "claim")
+        self.assertAlmostEqual(view.claim_point[0], (300 + 4 * 200 + 70) / 1920.0, places=5)
+
+    def test_bad_or_incomplete_cells_never_claim(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        boxes = page_boxes(states)
+        task = FakeSignInTask(config={"Sign Cell Rects": cell_rects_text()},
+                              ocr_provider=lambda: [box for box in boxes if box.name != "待领取"])
+        view = task.read_view()
+        self.assertEqual(view.states, ())
+        self.assertEqual(task.decide(view), "unknown")
+        self.assertNotEqual(task.decide(view), "claim")
+
+    def test_static_claim_point_overrides_dynamic_centre(self):
+        task = FakeSignInTask(config={"Sign Claim Point": "0.5,0.5"},
+                              ocr_provider=lambda: page_boxes((DONE, READY) + (WAIT,) * 5))
+        view = task.read_view()
+        self.assertEqual(view.claim_point, (0.5, 0.5))
+        self.assertEqual(task._signin_claim_point(view), (0.5, 0.5))
+
+    def test_custom_state_texts(self):
+        boxes = page_boxes(("已完成", "可领取", "未开启", "未开启", "未开启", "未开启", "未开启"))
+        task = FakeSignInTask(config={
+            "Sign Done Text": "已完成", "Sign Ready Text": "可领取", "Sign Wait Text": "未开启",
+        }, ocr_provider=lambda: boxes)
+        view = task.read_view()
+        self.assertEqual(view.states, (DONE, READY) + (WAIT,) * 5)
+        self.assertEqual(task.decide(view), "claim")
+
+    def test_missing_title_or_missing_cell_is_unknown(self):
+        task = FakeSignInTask(ocr_provider=lambda: [])
+        self.assertIsNone(task.read_view())
+        no_title = [box for box in page_boxes((DONE, READY) + (WAIT,) * 5) if box.name != "活动签到"]
+        task = FakeSignInTask(ocr_provider=lambda: no_title)
+        view = task.read_view()
+        self.assertEqual(view.page, "")
+        self.assertEqual(task.decide(view), "unknown")
+        missing = page_boxes((DONE, READY) + (WAIT,) * 5)[:-1]
+        task = FakeSignInTask(ocr_provider=lambda: missing)
+        view = task.read_view()
+        self.assertEqual(view.states, ())
+        self.assertEqual(task.decide(view), "unknown")
+        extra = page_boxes((DONE, READY) + (WAIT,) * 5) + [make_box(WAIT, 1700, 600, 100, 50)]
+        task = FakeSignInTask(ocr_provider=lambda: extra)
+        view = task.read_view()
+        self.assertEqual(task.decide(view), "unknown")
+
+    def test_duplicate_state_text_config_is_unknown(self):
+        task = FakeSignInTask(config={"Sign Ready Text": "已领取"},
+                              ocr_provider=lambda: page_boxes((DONE, READY) + (WAIT,) * 5))
+        self.assertEqual(task.decide(task.read_view()), "unknown")
+
+
+class SignInFlowTest(unittest.TestCase):
+    def test_happy_path_clicks_unique_ready_cell_and_confirms_journal(self):
+        _state, provider, on_click = make_scene()
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              journal=journal, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual((result.actions, result.verified_actions), (1, 1))
+        self.assertTrue(result.returned_home)
+        self.assertEqual([box.name for box in task.clicks], ["活动签到", "signin_claim"])
+        claim_box = task.clicks[1]
+        self.assertAlmostEqual(claim_box.x + claim_box.width / 2.0, (300 + 200 + 70) / 1920.0, places=5)
+        self.assertAlmostEqual(claim_box.y + claim_box.height / 2.0, 625 / 1080.0, places=5)
+        self.assertEqual(task.click_journal_states, [False, True], "点击唯一待领取格前必须已写 pending")
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "confirm"])
+        plan = journal.calls[0][1]
+        self.assertEqual(plan.module_id, "signin")
+        self.assertEqual(plan.action_id, "claim")
+        self.assertEqual(plan.expected_page, "活动签到")
+        self.assertTrue(plan.target_key.startswith("signin_claim@"))
+        self.assertIn("待领取", plan.expected_effect)
+        self.assertFalse(journal.has_pending())
+        self.assertEqual(task.failures, [])
+
+    def test_disabled_returns_skipped_without_attach_or_input(self):
+        task = FakeSignInTask(config={"启用活动签到": False}, ocr_provider=lambda: entry_boxes())
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.SKIPPED)
+        self.assertEqual(task.attach_calls, 0)
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.foreground_calls, 0)
+
+    def test_missing_entry_config_returns_not_implemented_without_attach(self):
+        task = FakeSignInTask(config={"启用活动签到": True, "Sign Entry Texts": ""},
+                              ocr_provider=lambda: entry_boxes())
+        task.config["Sign Entry Point"] = ""
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.NOT_IMPLEMENTED)
+        self.assertIn("Sign Entry Texts", result.note)
+        self.assertEqual(task.attach_calls, 0)
+        self.assertEqual(task.clicks, [])
+
+    def test_invalid_config_refuses_before_attach(self):
+        cases = [
+            ({"Sign Entry Point": "0.5;0.5"}, "Sign Entry Point"),
+            ({"Sign Cell Rects": "0.1,0.1,0.2"}, "Sign Cell Rects"),
+            ({"Sign Claim Point": "nope"}, "Sign Claim Point"),
+            ({"Sign Ready Text": "已领取"}, "重复"),
+        ]
+        for overrides, marker in cases:
+            with self.subTest(overrides=overrides):
+                config = {"启用活动签到": True}
+                config.update(overrides)
+                task = FakeSignInTask(config=config, ocr_provider=lambda: entry_boxes())
+                result = run_task(task)
+                self.assertEqual(result.status, ModuleStatus.NOT_IMPLEMENTED)
+                self.assertIn(marker, result.note)
+                self.assertEqual(task.attach_calls, 0)
+
+    def test_pending_journal_blocks_before_attach(self):
+        journal = FakeJournal()
+        journal.pending = "stale"
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=lambda: entry_boxes(),
+                              journal=journal)
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_task(task)
+        self.assertIn("未核验", str(ctx.exception))
+        self.assertEqual(task.attach_calls, 0)
+        self.assertEqual(task.clicks, [])
+
+    def test_entry_not_found_fails_with_evidence_and_no_click(self):
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=lambda: [])
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.failures[-1][1], "signin_entry_not_found")
+
+    def test_ambiguous_entry_text_is_not_clicked(self):
+        boxes = [make_box("活动签到", 1500, 260, 120, 40), make_box("活动签到", 900, 400, 120, 40)]
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=lambda: boxes)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.failures[-1][1], "signin_entry_not_found")
+        self.assertTrue(any("需唯一" in line for line in task.logs))
+
+    def test_entry_click_but_page_not_reached_fails_with_evidence(self):
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=lambda: entry_boxes())
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(len(task.clicks), 1)
+        self.assertEqual(task.failures[-1][1], "signin_page_failed")
+
+    def test_entry_via_esc_and_static_point(self):
+        state, provider, on_click = make_scene()
+        state["phase"] = "esc"
+
+        def esc_provider():
+            if state["phase"] == "esc":
+                return []
+            return provider()
+
+        def click_handler(box):
+            if state["phase"] == "esc" and box.name == "signin_entry":
+                state["phase"] = "sign"
+                return
+            on_click(box)
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True, "Sign Entry Texts": "", "Sign Entry Point": "0.8,0.3",
+            "Sign Entry Open Esc": True,
+        }, ocr_provider=esc_provider, on_click=click_handler)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["esc"])
+        self.assertEqual(task.clicks[0].name, "signin_entry")
+        self.assertAlmostEqual(task.clicks[0].x + task.clicks[0].width / 2.0, 0.8, places=5)
+        self.assertAlmostEqual(task.clicks[0].y + task.clicks[0].height / 2.0, 0.3, places=5)
+
+    def test_all_done_skips_without_clicking(self):
+        states = (DONE,) * 7
+        _state, provider, on_click = make_scene(before_states=states, after_states=states)
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              journal=journal, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.SKIPPED)
+        self.assertTrue(result.returned_home)
+        self.assertEqual([box.name for box in task.clicks], ["活动签到"])
+        self.assertEqual(journal.calls, [])
+
+    def test_two_ready_cells_is_unknown_and_not_clicked(self):
+        states = (READY, READY) + (WAIT,) * 5
+        _state, provider, on_click = make_scene(before_states=states, after_states=states)
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              journal=journal, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertTrue(result.returned_home)
+        self.assertEqual([box.name for box in task.clicks], ["活动签到"])
+        self.assertEqual(journal.calls, [])
+
+    def test_disordered_states_is_unknown_and_not_clicked(self):
+        states = (WAIT, DONE, READY, WAIT, WAIT, WAIT, WAIT)
+        _state, provider, on_click = make_scene(before_states=states, after_states=states)
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.UNCONFIRMED)
+        self.assertEqual([box.name for box in task.clicks], ["活动签到"])
+
+    def test_verify_failure_marks_uncertain_and_keeps_pending(self):
+        before = (DONE, READY) + (WAIT,) * 5
+        _state, provider, on_click = make_scene(before_states=before, after_states=before)
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True, "Sign Verify Timeout": 0.001},
+                              ocr_provider=provider, journal=journal, on_click=on_click)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.failures[-1][1], "signin_verify_failed")
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "uncertain"])
+        self.assertTrue(journal.has_pending(), "回执不符必须保留 pending")
+        self.assertEqual([box.name for box in task.clicks], ["活动签到", "signin_claim"])
+
+    def test_stale_after_frame_marks_uncertain(self):
+        _state, provider, on_click = make_scene()
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True, "Sign Verify Timeout": 0.001},
+                              ocr_provider=provider, journal=journal, on_click=on_click)
+        task.advance_stamp = False
+        task._executor._last_frame_time = 5.0
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.failures[-1][1], "signin_stale_frame")
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "uncertain"])
+        self.assertTrue(journal.has_pending())
+
+    def test_verify_requires_two_consecutive_good_frames(self):
+        before = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        wrong = (DONE, WAIT, READY) + (WAIT,) * 4
+        state, provider, on_click = make_scene(before_states=before, after_states=after,
+                                               after_sequence=[before, wrong, after, after])
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              journal=journal, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(state["after_calls"], 4)
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "confirm"])
+
+    def test_click_exception_marks_uncertain_and_preserves_pending(self):
+        _state, provider, on_click = make_scene()
+        journal = FakeJournal()
+
+        def bad_click(box):
+            if box.name == "signin_claim":
+                raise RuntimeError("click boom")
+            on_click(box)
+
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              journal=journal, on_click=bad_click)
+        with self.assertRaises(RuntimeError):
+            run_task(task)
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "uncertain"])
+        self.assertTrue(journal.has_pending())
+
+    def test_leave_to_main_world_uses_esc_and_verifies(self):
+        _state, provider, on_click = make_scene()
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              on_click=on_click)
+        task.main_world_results = iter([True, False, True])
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["esc"])
+        self.assertTrue(result.returned_home)
+
+    def test_return_home_failure_with_evidence_after_confirm(self):
+        _state, provider, on_click = make_scene()
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              journal=journal, on_click=on_click)
+        task.main_world_results = iter([True, False, False, False, False])
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.failures[-1][1], "signin_return_main_world_failed")
+        self.assertEqual(task.keys, ["esc", "esc"])
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "confirm"])
+        self.assertFalse(journal.has_pending(), "领取回执已确认，回主世界失败不再保留 pending")
+
+    def test_run_wrapper_logs_result_when_disabled(self):
+        task = FakeSignInTask(config={"启用活动签到": False})
+        with mock.patch("tasks.signin.is_admin", return_value=True):
+            result = task.run()
+        self.assertEqual(result.status, ModuleStatus.SKIPPED)
+        self.assertTrue(any("执行结果" in line for line in task.logs))
+
+    def test_missing_frame_size_read_view_returns_none(self):
+        task = FakeSignInTask(ocr_provider=lambda: page_boxes((DONE, READY) + (WAIT,) * 5))
+        task._executor.frame = None
+        self.assertIsNone(task.read_view())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

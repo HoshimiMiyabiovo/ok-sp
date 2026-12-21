@@ -114,6 +114,22 @@ def character_names() -> list[str]:
     return list(_character_entries.keys())
 
 
+def available_character_names(task) -> list[str]:
+    """已注册且当前运行时确实导出了模板切片的头像特征名。"""
+    names = character_names()
+    checker = getattr(task, "feature_exists", None)
+    if not callable(checker):
+        return names
+    available = []
+    for name in names:
+        try:
+            if checker(name):
+                available.append(name)
+        except Exception:
+            available.append(name)
+    return available
+
+
 def get_character_info(name: str | None) -> CharacterInfo | None:
     if not name:
         return None
@@ -164,8 +180,19 @@ def _apply_char_config(char: BaseChar, info: CharacterInfo) -> BaseChar:
     return char
 
 
-def get_char_by_pos(task, box, index: int, old_char: BaseChar | None = None) -> BaseChar:
-    """识别第 index 个位置的角色；认不出返回旧对象或 BaseChar 兜底。"""
+def get_char_by_pos(
+    task,
+    box,
+    index: int,
+    old_char: BaseChar | None = None,
+    fallback_name: str | None = None,
+) -> BaseChar:
+    """识别第 index 个位置的角色；认不出返回旧对象、槽位记忆角色或 BaseChar 兜底。
+
+    fallback_name：该槽位上次成功识别的模板名（BaseCombatTask._slot_char_memory）。
+    战斗中头像会变暗（实测劳伦 0.48~0.59 不命中）或切人高亮变化，匹配失败时按记忆恢复
+    角色类，避免槽位回落成没有专属输出轴的通用 BaseChar。
+    """
     load_builtin_characters()
     if box is not None and _character_entries:
         if old_char is not None and old_char.confidence > 0.92 and old_char.char_name in _character_entries:
@@ -176,13 +203,20 @@ def get_char_by_pos(task, box, index: int, old_char: BaseChar | None = None) -> 
                     return _build_char(task, info, index, float(getattr(found, "confidence", 0) or 0))
                 return _apply_char_config(old_char, info)
 
-        found = task.find_best_match_in_box(box, character_names(), CHAR_MATCH_THRESHOLD)
+        found = task.find_best_match_in_box(box, available_character_names(task), CHAR_MATCH_THRESHOLD)
         if found:
             info = _character_entries.get(found.name)
             if info is not None:
                 return _build_char(task, info, index, float(getattr(found, "confidence", 0) or 0))
 
-    _task_log_info(task, f"could not find char {index} box={box}")
+    if box is not None:
+        _task_log_info(task, f"could not find char {index} box={box}")
+    if old_char is not None and old_char.char_name in _character_entries:
+        return old_char
+    if fallback_name and fallback_name in _character_entries:
+        info = _character_entries[fallback_name]
+        _task_log_info(task, f"槽位 {index} 头像识别失败，沿用记忆角色 {fallback_name}")
+        return _build_char(task, info, index, 0.0)
     if old_char is not None:
         return old_char
     return BaseChar(task, index, char_name=None)

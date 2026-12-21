@@ -42,6 +42,17 @@ TRAINING_CATEGORIES = {
             {"name": "腐化实验", "subtitle": "潜质突破材料-腐化", "stamina": None, "row": 3, "col": 1},
         ),
     },
+    "行装整顿": {
+        # 材料名/副标题尚未在本工程实机取证（PLANNED）：只登记副本名与单场精力 30。
+        # 副本名对照参考实现（Els00Qan/ok-sp 的 daily_vision.py 与使用说明.md 的「行装整顿」列表）。
+        "material": "",
+        "dungeons": (
+            {"name": "狼王的狩猎", "subtitle": "", "stamina": 30, "row": 1, "col": 1},
+            {"name": "督察的管制", "subtitle": "", "stamina": 30, "row": 1, "col": 2},
+            {"name": "乱党的骚动", "subtitle": "", "stamina": 30, "row": 1, "col": 3},
+            {"name": "滚石的炮火", "subtitle": "", "stamina": 30, "row": 2, "col": 1},
+        ),
+    },
     "手法积累": {
         "material": "手法钻研材料",
         "dungeons": (
@@ -60,3 +71,78 @@ TRAINING_CATEGORIES = {
         ),
     },
 }
+
+# 左侧分类顺序（实机 2026-12-15 截图 daily_training*.png 可见五个分类；行装整顿条目名来自参考实现）。
+CATEGORY_ORDER = ("日常筹备", "潜质探索", "行装整顿", "手法积累", "重案回顾")
+# 周本分类：每场 60 精力，只有 x1 档位（参考 Els00Qan daily_vision.py 的 bill() 注释）。
+WEEKLY_CATEGORY = "重案回顾"
+
+
+def category_names():
+    """按左侧列表顺序返回五个分类名。"""
+    return CATEGORY_ORDER
+
+
+def get_category(category):
+    """返回分类 dict（material/dungeons）；未知分类返回 None。"""
+    return TRAINING_CATEGORIES.get(str(category or "").strip())
+
+
+def dungeons_in(category):
+    """返回分类下全部副本条目（tuple）；未知分类返回空 tuple。"""
+    data = get_category(category)
+    return tuple(data.get("dungeons", ())) if data else ()
+
+
+def dungeon_names(category):
+    """返回分类下全部副本名（tuple）。"""
+    return tuple(item["name"] for item in dungeons_in(category))
+
+
+def find_dungeon(category, dungeon):
+    """在指定分类下按名字找副本条目；找不到返回 None。"""
+    name = str(dungeon or "").strip()
+    for item in dungeons_in(category):
+        if item["name"] == name:
+            return item
+    return None
+
+
+def category_of(dungeon):
+    """按副本名反查所属分类；未知返回 None。"""
+    name = str(dungeon or "").strip()
+    for category in CATEGORY_ORDER:
+        if find_dungeon(category, name):
+            return category
+    return None
+
+
+def validate_selection(category, dungeon):
+    """校验分类+副本组合；合法返回空串，否则返回中文原因。"""
+    category = str(category or "").strip()
+    dungeon = str(dungeon or "").strip()
+    if category not in TRAINING_CATEGORIES:
+        return "未知历练分类「%s」（可选：%s）" % (category, "、".join(CATEGORY_ORDER))
+    if not dungeon:
+        return "未填写历练副本名"
+    if find_dungeon(category, dungeon) is None:
+        names = "、".join(dungeon_names(category))
+        return "分类「%s」下没有副本「%s」（可选：%s）" % (category, dungeon, names)
+    return ""
+
+
+def training_cost(category, dungeon):
+    """单场基础精力：重案回顾 60，其余 30；条目 stamina 明确时以条目为准。
+
+    腐化实验在旧截图里被列表裁切（stamina=None），按分类默认 30 计。
+    """
+    category = str(category or "").strip()
+    item = find_dungeon(category, dungeon)
+    if item and isinstance(item.get("stamina"), int) and item["stamina"] > 0:
+        return item["stamina"]
+    return 60 if category == WEEKLY_CATEGORY else 30
+
+
+def is_weekly(category):
+    """是否重案回顾周本分类。"""
+    return str(category or "").strip() == WEEKLY_CATEGORY

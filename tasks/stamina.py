@@ -13,20 +13,24 @@
 →（地图详情页 →「快速移动」）→ 主世界传送点 → 小步往前走直到识别到「开启历练」→ 按 F
 → 确认「实战锻炼」详情页 → 点「进入历练」→ 确认副本内 HUD（「击败所有敌人」）。
 
-边界：只负责「开启副本」。进入副本后任务到此结束——战斗/结算/「再来一次」循环与主动离开副本
-都还没有自动化（未取证不猜）；接自动战斗后再续。
+边界：`StaminaTask` 只负责「开启副本」。进入副本后任务到此结束——战斗/回沙漏领奖/回主世界
+交给「一条龙」（tasks/one_dragon.py 的 OneDragonTask：进本 → 驱动自动战斗 → 等回主世界 →
+`TrainingClaimFlowMixin` 回沙漏按 F「领取奖励」→ 选档 → 核验「历练成功」→「退出历练」；
+2026-12-20 使用者截图取证，见 tasks/training_claim.py）。
+流程方法收在 `StaminaFlowMixin`，一条龙直接复用，不再维护第二套进入副本的按钮序列。
 """
 
-import re
 import time
 
 from ok import TaskDisabledException
 from ok.util.process import is_admin
 
+from tasks import training_dungeons, training_plan, training_rules
+from tasks.daily import TODO_PAGE_TEXTS
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
+from tasks.task_ui import apply_task_ui
 
 ESC_MENU_ENTRY_TEXT = "待办事项"
-TODO_PAGE_TEXTS = ("待办事项", "城中漫游")
 TRAINING_TAB_TEXT = "历练"
 TRAINING_CATEGORY_TEXT = "日常筹备"
 TRAINING_PAGE_MARKERS = ("培养目标", "日常筹备", "潜质探索")
@@ -44,37 +48,76 @@ APPROACH_STEP_SEC = 0.18
 APPROACH_STEPS = 12
 APPROACH_SETTLE_SEC = 0.35
 
+# ---- 历练增强（周本/难度）页面文案与配置键 ----
+# 以下周本文案来自参考实现 Els00Qan/ok-sp（daily.py weekly_party/leave_weekly_trial 与
+# daily_vision.py weekly_*）；本工程尚未实机取证（PLANNED），全部可配置，找不到就失败取证不盲点。
+WEEKLY_PARTY_TITLE_TEXT = "搭档"
+WEEKLY_START_TEXT = "开始战斗"
+WEEKLY_QUICK_TEAM_TEXT = "快速编队"
+WEEKLY_NO_REWARD_HINT = "次数已满"
+WEEKLY_CONFIRM_TEXT = "确认"
+WEEKLY_CANCEL_TEXT = "取消"
+WEEKLY_EXIT_TEXT = "退出战斗"
+WEEKLY_COMPLETE_TEXT = "历练完成"
+DEFAULT_TRAINING_DIALOG_MARKERS = ",".join(DIALOG_MARKER_TEXTS)
+DEFAULT_TRAINING_COMBAT_MARKER = COMBAT_MARKER_TEXT
 
-class StaminaTask(GameTaskBase):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.name = "清体力"
-        self.description = (
-            "主世界 → ESC → 待办事项 → 历练 → 日常筹备 → 实战锻炼「前往」→ 快速移动 → "
-            "走到沙漏边按 F「开启历练」→ 实战锻炼详情页点「进入历练」→ 确认进入副本"
-        )
-        self.default_config.update({
-            "Main World Features": DEFAULT_MAIN_WORLD_FEATURES,
-            "Main World Threshold": 0.70,
-            "UI Timeout": UI_TIMEOUT,
-            "Approach Step Seconds": APPROACH_STEP_SEC,
-            "Max Approach Steps": APPROACH_STEPS,
-        })
+# 难度选项坐标（1080p 像素；留空=未实机取证，拒绝点击）。参考实现用 1280x720 的
+# x=106、y=(95 或 116)+54*(tier-1)，换算 1080p 为 x=159、y=142.5/174+81*(tier-1)，
+# 但本工程未实机验证，所以默认留空、由配置注入。
+TRAINING_FLOW_DEFAULT_CONFIG = {
+    "Training Max Unlocked Tier": "",
+    "Training Difficulty Option X": "",
+    "Training Difficulty Option Y First": "",
+    "Training Difficulty Option Y Step": "",
+    "Training Dialog Marker Texts": DEFAULT_TRAINING_DIALOG_MARKERS,
+    "Training Combat Marker": DEFAULT_TRAINING_COMBAT_MARKER,
+    "Training Stamina Region X": 0.75,
+    "Training Stamina Region Y": 0.15,
+    "Weekly Party Title Text": WEEKLY_PARTY_TITLE_TEXT,
+    "Weekly Start Text": WEEKLY_START_TEXT,
+    "Weekly Quick Team Text": WEEKLY_QUICK_TEAM_TEXT,
+    "Weekly No Reward Hint": WEEKLY_NO_REWARD_HINT,
+    "Weekly Confirm Text": WEEKLY_CONFIRM_TEXT,
+    "Weekly Cancel Text": WEEKLY_CANCEL_TEXT,
+    "Weekly Exit Text": WEEKLY_EXIT_TEXT,
+    "Weekly Complete Text": WEEKLY_COMPLETE_TEXT,
+}
 
-    def run(self):
-        if not is_admin():
-            raise TaskDisabledException(
-                "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
-        self._assert_claim_journal_clear()
-        self._attach_game()
-        self._ensure_main_world("清体力", "stamina_not_main_world")
-        self._open_training_tab()
-        self._select_training_category()
-        self._open_dungeon_entry()
-        self._approach_open_prompt()
-        self._press_open_prompt()
-        self._enter_dungeon()
-        self.log_info("已进入历练副本「实战锻炼·一阶」（清体力只负责开启副本，战斗/结算未接入）")
+TRAINING_FLOW_CONFIG_DESCRIPTION = {
+    "Training Max Unlocked Tier": (
+        "最高已解锁难度阶数 1-6（Training Difficulty=auto 时使用；留空则尝试场景识别，"
+        "当前场景识别未实机验证（PLANNED），读不到会失败取证而不猜）"),
+    "Training Difficulty Option X": "难度选项点击 x 坐标（1080p 像素；留空=未取证拒绝点击，PLANNED）",
+    "Training Difficulty Option Y First": "一阶选项点击 y 坐标（1080p 像素；留空=未取证拒绝点击，PLANNED）",
+    "Training Difficulty Option Y Step": "每升一阶 y 坐标增量（1080p 像素；留空=未取证拒绝点击，PLANNED）",
+    "Training Dialog Marker Texts": "历练详情页独有标记文案（逗号分隔，默认「敌方情报,进入历练」）",
+    "Training Combat Marker": "进入副本后 HUD 标记文案（默认「击败所有敌人」；周本 HUD 未实机验证）",
+    "Training Stamina Region X": "场景精力读数所在右上区域的横向起点比例（默认 0.75，与领奖弹窗已取证区域一致）",
+    "Training Stamina Region Y": "场景精力读数所在右上区域的纵向终点比例（默认 0.15）",
+    "Weekly Party Title Text": "重案回顾搭档页标题文案（默认「搭档」，参考实现文案，PLANNED）",
+    "Weekly Start Text": "重案回顾搭档页开始按钮文案（默认「开始战斗」，只点它、沿用当前编队，PLANNED）",
+    "Weekly Quick Team Text": "重案回顾搭档页「快速编队」文案（只读确认存在，绝不点击，PLANNED）",
+    "Weekly No Reward Hint": "周本次数已满确认弹窗提示片段（默认「次数已满」，PLANNED）",
+    "Weekly Confirm Text": "周本次数已满确认弹窗「确认」按钮文案（默认「确认」，PLANNED）",
+    "Weekly Cancel Text": "周本次数已满确认弹窗「取消」按钮文案（默认「取消」，只读确认，PLANNED）",
+    "Weekly Exit Text": "周本无奖励试炼结束后退出副本的按钮/菜单文案（默认「退出战斗」，PLANNED）",
+    "Weekly Complete Text": "周本战斗完成 HUD 文案（默认「历练完成」，参考实现文案，PLANNED）",
+}
+
+STAMINA_DEFAULT_CONFIG = {
+    "Main World Features": DEFAULT_MAIN_WORLD_FEATURES,
+    "Main World Threshold": 0.70,
+    "UI Timeout": UI_TIMEOUT,
+    "Approach Step Seconds": APPROACH_STEP_SEC,
+    "Max Approach Steps": APPROACH_STEPS,
+}
+STAMINA_DEFAULT_CONFIG.update(training_plan.TRAINING_PLAN_DEFAULT_CONFIG)
+STAMINA_DEFAULT_CONFIG.update(TRAINING_FLOW_DEFAULT_CONFIG)
+
+
+class StaminaFlowMixin:
+    """清体力开启副本子流程：主世界 → 待办事项 → 历练 → 实战锻炼 → 进入副本并确认 HUD。"""
 
     # ---------------- 待办事项 → 历练页签 ----------------
 
@@ -134,55 +177,166 @@ class StaminaTask(GameTaskBase):
     def _is_training_page(self):
         return all(self._find_boxes(text) for text in TRAINING_PAGE_MARKERS)
 
+    # ---------------- 配置读取 / 通用小工具 ----------------
+
+    @staticmethod
+    def _training_box_text(box):
+        return str(getattr(box, "name", box) or "").strip()
+
+    def _training_config_text(self, key, default):
+        value = self.config.get(key)
+        if value is None or not str(value).strip():
+            return default
+        return str(value).strip()
+
+    def _training_category_name(self):
+        return training_plan.config_category(getattr(self, "config", None))
+
+    def _training_dungeon_name(self):
+        return training_plan.config_dungeon(getattr(self, "config", None))
+
+    def _training_is_weekly(self):
+        return training_dungeons.is_weekly(self._training_category_name())
+
+    def _training_select_difficulty_enabled(self):
+        return training_plan.config_select_difficulty(getattr(self, "config", None))
+
+    def _training_dialog_markers(self):
+        raw = self._training_config_text(
+            "Training Dialog Marker Texts", DEFAULT_TRAINING_DIALOG_MARKERS)
+        return tuple(part.strip() for part in raw.replace("，", ",").split(",") if part.strip())
+
+    def _training_combat_marker(self):
+        return self._training_config_text("Training Combat Marker", DEFAULT_TRAINING_COMBAT_MARKER)
+
+    def _training_pixel_point(self, x, y):
+        """把 1080p 像素坐标按当前帧尺寸缩放（帧不可用时原样返回）。"""
+        frame = getattr(self, "frame", None)
+        width = height = None
+        if frame is not None and getattr(frame, "ndim", 0) >= 2:
+            height, width = frame.shape[:2]
+        if width and height and width > 0 and height > 0:
+            x = x * width / 1920.0
+            y = y * height / 1080.0
+        return int(round(x)), int(round(y))
+
+    def _training_max_unlocked_tier(self, boxes=None):
+        """最高已解锁阶数：优先配置 Training Max Unlocked Tier，其次场景识别钩子（PLANNED）。"""
+        configured = training_plan.config_max_unlocked(getattr(self, "config", None))
+        if configured is not None:
+            return configured
+        return self._read_max_unlocked_tier_from_scene(boxes)
+
+    def _read_max_unlocked_tier_from_scene(self, boxes=None):
+        """场景读取最高已解锁阶数（PLANNED：未实机验证阶数锁定态样式，默认读不到）。"""
+        return None
+
+    # ---------------- 待办事项 → 历练页签 / 分类 / 副本 ----------------
+
     def _select_training_category(self):
+        category = self._training_category_name()
+        dungeon = self._training_dungeon_name()
+        selection_error = training_dungeons.validate_selection(category, dungeon)
+        if selection_error:
+            self._fail_with_evidence(selection_error, "stamina_selection_invalid")
         self._foreground_frame()
-        boxes = self._find_boxes(TRAINING_CATEGORY_TEXT)
+        boxes = self._find_boxes(category)
         if not boxes:
             self._fail_with_evidence(
-                f"历练页未识别到分类「{TRAINING_CATEGORY_TEXT}」", "stamina_category_missing")
+                f"历练页未识别到分类「{category}」", "stamina_category_missing")
         item = min(boxes, key=lambda b: b.y)
-        self.log_info(f"选择分类「{TRAINING_CATEGORY_TEXT}」: {item.name} {item}")
+        self.log_info(f"选择分类「{category}」: {item.name} {item}")
         self._ensure_foreground()
         self.click(item, after_sleep=ESC_SETTLE_SEC)
-        if not self._wait_dungeon_cards():
+        if not self._wait_dungeon_cards(category=category):
+            expected = training_dungeons.dungeon_names(category)
             self._fail_with_evidence(
-                f"点击分类「{TRAINING_CATEGORY_TEXT}」后未识别到关卡卡片"
-                f"（{'、'.join(TRAINING_CARD_TEXTS)}）",
+                f"点击分类「{category}」后未识别到关卡卡片（{'、'.join(expected)}）",
                 "stamina_category_failed")
-        self.log_info("已打开日常筹备关卡列表")
+        self.log_info("已打开「%s」关卡列表" % category)
 
-    def _wait_dungeon_cards(self, timeout=None):
+    def _wait_dungeon_cards(self, timeout=None, category=None):
+        category = category or self._training_category_name()
         deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
         while True:
             self._foreground_frame()
-            if all(self._find_boxes(name) for name in TRAINING_CARD_TEXTS):
+            if self._training_cards_visible(category):
                 return True
             if time.time() >= deadline:
                 return False
             self._safe_sleep(1)
 
+    def _training_cards_visible(self, category):
+        # 日常筹备保持旧行为：三张卡片（实战锻炼/动机分析/资金筹集）都要识别到。
+        if category == TRAINING_CATEGORY_TEXT:
+            return all(self._find_boxes(name) for name in TRAINING_CARD_TEXTS)
+        names = training_dungeons.dungeon_names(category)
+        if not names:
+            return False
+        dungeon = self._training_dungeon_name()
+        # 其他分类：目标副本 + 该分类任一已知副本可见即可（列表可能滚动/裁切）。
+        return bool(self._find_boxes(dungeon)) and any(
+            self._find_boxes(name) for name in names)
+
     # ---------------- 关卡「前往」→ 传送点 ----------------
 
     def _open_dungeon_entry(self):
+        dungeon = self._training_dungeon_name()
         self._foreground_frame()
-        cards = self._find_boxes(TRAINING_DUNGEON_TEXT)
+        cards = self._find_boxes(dungeon)
         if not cards:
             self._fail_with_evidence(
-                f"关卡列表未识别到「{TRAINING_DUNGEON_TEXT}」", "stamina_dungeon_missing")
+                f"关卡列表未识别到「{dungeon}」", "stamina_dungeon_missing")
         card = min(cards, key=lambda b: b.y)
         go = self._find_card_go_button(card)
         if go is None:
             self._fail_with_evidence(
-                f"未在「{TRAINING_DUNGEON_TEXT}」卡片附近找到「{GO_TEXT}」按钮", "stamina_go_missing")
-        self.log_info(f"点击「{TRAINING_DUNGEON_TEXT}」的「{GO_TEXT}」: {go}")
+                f"未在「{dungeon}」卡片附近找到「{GO_TEXT}」按钮", "stamina_go_missing")
+        self.log_info(f"点击「{dungeon}」的「{GO_TEXT}」: {go}")
         self._ensure_foreground()
         self.click(go, after_sleep=ESC_SETTLE_SEC)
+        self._training_detail_open = False
+        if self._training_is_weekly():
+            # 参考实现：重案回顾「前往」可直接打开难度/详情页，不经地图与沙漏；
+            # 若仍走地图/传送点则沿用旧链路。两条路都要求 OCR 确认（PLANNED）。
+            if self._wait_weekly_entry():
+                self.log_info("已到达重案回顾入口/详情页")
+                return
+            self._fail_with_evidence(
+                f"点「{GO_TEXT}」后未进入重案回顾详情页或传送点"
+                f"（未确认「{ENTER_DUNGEON_TEXT}」详情与地图「{QUICK_MOVE_TEXT}」）",
+                "stamina_arrive_failed")
         if not self._wait_at_entrance():
             self._fail_with_evidence(
                 f"点「{GO_TEXT}」后未到达副本传送点"
                 f"（地图页「{QUICK_MOVE_TEXT}」与主世界传送点均未确认）",
                 "stamina_arrive_failed")
         self.log_info("已到达副本传送点")
+
+    def _wait_weekly_entry(self, timeout=None):
+        """重案回顾「前往」后等待直接打开详情页或到达传送点；失败返回 False。"""
+        deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
+        quick_move_clicked = False
+        while True:
+            self._foreground_frame()
+            if self._is_dungeon_dialog():
+                self._training_detail_open = True
+                self.log_info("重案回顾「前往」直接打开详情/难度页")
+                return True
+            if not quick_move_clicked:
+                buttons = self._find_boxes(QUICK_MOVE_TEXT)
+                if buttons:
+                    button = max(buttons, key=lambda b: b.y)
+                    self.log_info(f"进入副本详情地图页，点击「{QUICK_MOVE_TEXT}」: {button}")
+                    self._ensure_foreground()
+                    self.click(button, after_sleep=ESC_SETTLE_SEC)
+                    quick_move_clicked = True
+                    deadline = time.time() + self._ui_timeout()
+            if self._at_entrance():
+                return True
+            if time.time() >= deadline:
+                return False
+            self._safe_sleep(0.8)
 
     def _find_card_go_button(self, card_box):
         card_cx = card_box.x + card_box.width / 2
@@ -214,12 +368,15 @@ class StaminaTask(GameTaskBase):
     def _at_entrance(self):
         if not self._is_main_world():
             return False
-        return bool(self._find_boxes(TRAINING_DUNGEON_TEXT)
-                    or self._find_boxes(TRAINING_CATEGORY_TEXT))
+        return bool(self._find_boxes(self._training_dungeon_name())
+                    or self._find_boxes(self._training_category_name()))
 
     # ---------------- 走到沙漏边 →「开启历练」→ 副本详情页 ----------------
 
     def _approach_open_prompt(self):
+        if getattr(self, "_training_detail_open", False):
+            self.log_info("已在副本详情页，跳过靠近沙漏/开启历练提示")
+            return
         step = self._cfg_float("Approach Step Seconds", APPROACH_STEP_SEC)
         max_steps = max(1, self._cfg_int("Max Approach Steps", APPROACH_STEPS))
         for direction in ("w", "s"):
@@ -251,13 +408,17 @@ class StaminaTask(GameTaskBase):
         return bool(self._find_boxes(OPEN_PROMPT_TEXT))
 
     def _press_open_prompt(self):
+        if getattr(self, "_training_detail_open", False):
+            self.log_info("已在副本详情页，跳过按 F 开启历练")
+            return
         self._ensure_foreground()
         self.log_info(f"按 F 交互「{OPEN_PROMPT_TEXT}」")
         self.send_key("f", after_sleep=ESC_SETTLE_SEC)
         if not self._wait_dungeon_dialog():
+            markers = self._training_dialog_markers()
             self._fail_with_evidence(
-                f"按 F 后未进入「{TRAINING_DUNGEON_TEXT}」详情页"
-                f"（未同时识别到「{'」「'.join(DIALOG_MARKER_TEXTS)}」）",
+                f"按 F 后未进入「{self._training_dungeon_name()}」详情页"
+                f"（未同时识别到「{'」「'.join(markers)}」）",
                 "stamina_dialog_failed")
         self.log_info("已打开历练副本详情页")
 
@@ -272,74 +433,239 @@ class StaminaTask(GameTaskBase):
             self._safe_sleep(1)
 
     def _is_dungeon_dialog(self):
-        return (all(self._find_boxes(text) for text in DIALOG_MARKER_TEXTS)
-                and bool(self._find_boxes_containing(TRAINING_DUNGEON_TEXT)))
+        return (all(self._find_boxes(text) for text in self._training_dialog_markers())
+                and bool(self._find_boxes_containing(self._training_dungeon_name())))
+
+    # ---------------- 难度选择（PLANNED：需实机取证标题/选项坐标） ----------------
+
+    def _select_training_difficulty(self):
+        """按 Training Difficulty 切换副本难度；auto 需要最高已解锁阶数，读不到不猜。"""
+        requested = self.config.get("Training Difficulty", training_plan.DEFAULT_DIFFICULTY)
+        normalized, error = training_plan.normalize_difficulty(requested)
+        if error:
+            self._fail_with_evidence(error, "stamina_difficulty_invalid")
+        self._foreground_frame()
+        boxes = self.ocr(log=False) or []
+        texts = [self._training_box_text(box) for box in boxes]
+        parsed = training_rules.parse_difficulty_title(texts)
+        if parsed is None:
+            self._fail_with_evidence(
+                "无法从历练详情页标题识别副本名与当前难度（PLANNED，需实机取证；拒绝猜难度）",
+                "stamina_difficulty_title_unreadable")
+        current_name, current_tier = parsed
+        dungeon = self._training_dungeon_name()
+        if current_name != dungeon:
+            self._fail_with_evidence(
+                "历练详情页副本「%s」与配置「%s」不一致，未切换难度" % (current_name, dungeon),
+                "stamina_difficulty_dungeon_mismatch")
+        max_unlocked = self._training_max_unlocked_tier(boxes)
+        resolved, resolve_error = training_plan.resolve_difficulty(
+            requested, select_difficulty=True, max_unlocked=max_unlocked)
+        if resolve_error:
+            self._fail_with_evidence(resolve_error, "stamina_difficulty_unresolved")
+        if resolved == current_tier:
+            self.log_info("当前已是目标难度 %s，无需切换" % training_plan.difficulty_label(resolved))
+            return current_tier
+        x_text = self._training_config_text("Training Difficulty Option X", "")
+        y_first_text = self._training_config_text("Training Difficulty Option Y First", "")
+        y_step_text = self._training_config_text("Training Difficulty Option Y Step", "")
+        try:
+            x = float(x_text)
+            y_first = float(y_first_text)
+            y_step = float(y_step_text)
+        except ValueError:
+            self._fail_with_evidence(
+                "未配置难度选项坐标（Training Difficulty Option X / Y First / Y Step，"
+                "PLANNED 需实机取证），拒绝点击",
+                "stamina_difficulty_coords_missing")
+        y = y_first + y_step * (resolved - 1)
+        px, py = self._training_pixel_point(x, y)
+        self.log_info(
+            "切换历练难度：%s → %s，点击 (%d, %d)" % (
+                training_plan.difficulty_label(current_tier),
+                training_plan.difficulty_label(resolved), px, py))
+        self._ensure_foreground()
+        self.click(px, py, after_sleep=ESC_SETTLE_SEC)
+        if not self._wait_difficulty_title(resolved):
+            self._fail_with_evidence(
+                "点击难度 %s 后标题未确认切换到目标阶数（PLANNED，需实机取证）"
+                % training_plan.difficulty_label(resolved),
+                "stamina_difficulty_switch_failed")
+        self.log_info("已切换到难度 %s 并复核标题" % training_plan.difficulty_label(resolved))
+        return resolved
+
+    def _wait_difficulty_title(self, expected_tier, timeout=None):
+        deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
+        while True:
+            self._foreground_frame()
+            texts = [self._training_box_text(box) for box in (self.ocr(log=False) or [])]
+            parsed = training_rules.parse_difficulty_title(texts)
+            if parsed and parsed[1] == expected_tier:
+                return True
+            if time.time() >= deadline:
+                return False
+            self._safe_sleep(0.8)
+
+    # ---------------- 周本（重案回顾）：次数读取 / 搭档页 ----------------
+
+    def _read_weekly_quota(self):
+        """读取重案回顾详情页「本周可收取奖励次数:N/M」；读不到不猜。"""
+        self._foreground_frame()
+        boxes = self.ocr(log=False) or []
+        texts = [self._training_box_text(box) for box in boxes]
+        parsed = training_rules.parse_weekly_quota(texts)
+        if parsed is None:
+            self._fail_with_evidence(
+                "重案回顾详情页未读到「本周可收取奖励次数:N/M」（PLANNED，需实机取证），"
+                "不猜是否领奖/是否无奖励试炼",
+                "stamina_weekly_quota_unreadable")
+        self._training_weekly_quota = parsed[0]
+        self.log_info("重案回顾本周剩余奖励次数 %d/%d" % parsed)
+        return parsed
+
+    def _weekly_party_start(self):
+        """周本搭档页：沿用当前编队点「开始战斗」；次数已满先确认进入（只打一场、不领奖）。"""
+        hint_text = self._training_config_text("Weekly No Reward Hint", WEEKLY_NO_REWARD_HINT)
+        confirm_text = self._training_config_text("Weekly Confirm Text", WEEKLY_CONFIRM_TEXT)
+        cancel_text = self._training_config_text("Weekly Cancel Text", WEEKLY_CANCEL_TEXT)
+        title_text = self._training_config_text("Weekly Party Title Text", WEEKLY_PARTY_TITLE_TEXT)
+        start_text = self._training_config_text("Weekly Start Text", WEEKLY_START_TEXT)
+        quick_text = self._training_config_text("Weekly Quick Team Text", WEEKLY_QUICK_TEAM_TEXT)
+        deadline = time.time() + max(1, self._ui_timeout())
+        confirm_clicks = 0
+        while True:
+            self._foreground_frame()
+            boxes = self.ocr(log=False) or []
+            texts = [self._training_box_text(box) for box in boxes]
+            if training_rules.weekly_no_reward_prompt(texts, hint_text):
+                confirm_pattern = self._text_pattern(confirm_text)
+                cancel_pattern = self._text_pattern(cancel_text)
+                confirms = [b for b in boxes if confirm_pattern.match(self._training_box_text(b))]
+                cancels = [b for b in boxes if cancel_pattern.match(self._training_box_text(b))]
+                hints = [b for b in boxes if hint_text in self._training_box_text(b)]
+                if not confirms or not cancels or not hints:
+                    self._fail_with_evidence(
+                        "周本「%s」弹窗未同时识别到提示、「%s」与「%s」按钮，未点击"
+                        % (hint_text, cancel_text, confirm_text),
+                        "stamina_weekly_confirm_missing")
+                if confirm_clicks >= 1:
+                    self._fail_with_evidence(
+                        "周本无奖励确认弹窗点击后仍未关闭，停止重复确认",
+                        "stamina_weekly_confirm_stuck")
+                hint_box = max(hints, key=lambda b: b.y + b.height)
+                below = [b for b in confirms if b.y >= hint_box.y] or confirms
+                confirm_box = max(below, key=lambda b: b.y)
+                self.log_info("重案回顾：本周奖励次数已满，确认进入（只打一场、不领奖）")
+                self._training_weekly_trial = True
+                self._ensure_foreground()
+                self.click(confirm_box, after_sleep=0.85)
+                confirm_clicks += 1
+                continue
+            start_pattern = self._text_pattern(start_text)
+            starts = [b for b in boxes if start_pattern.match(self._training_box_text(b))]
+            title_ok = any(title_text in text for text in texts)
+            if starts and title_ok:
+                if any(quick_text in text for text in texts):
+                    self.log_info("重案回顾搭档页：沿用当前编队（不点「%s」）" % quick_text)
+                button = max(starts, key=lambda b: b.y)
+                self.log_info("重案回顾：点击「%s」开始战斗: %s" % (start_text, button))
+                self._ensure_foreground()
+                self.click(button, after_sleep=ESC_SETTLE_SEC)
+                return
+            if time.time() >= deadline:
+                self._fail_with_evidence(
+                    "未识别到周本搭档页「%s」与「%s」（PLANNED，需实机取证）"
+                    % (title_text, start_text),
+                    "stamina_weekly_party_failed")
+            self._safe_sleep(0.8)
 
     # ---------------- 「进入历练」→ 确认进入副本 ----------------
 
     def _enter_dungeon(self):
+        self._training_weekly_trial = False
+        weekly = self._training_is_weekly()
+        if weekly and getattr(self, "_training_weekly_quota", None) is None:
+            # 周本：先读本周剩余奖励次数（场景值），读不到不发输入；次数为 0 时进入后只打一场、不领奖。
+            self._read_weekly_quota()
+        if self._training_select_difficulty_enabled():
+            self._select_training_difficulty()
         boxes = self._find_boxes(ENTER_DUNGEON_TEXT)
         if not boxes:
             self._fail_with_evidence(
                 f"副本详情页未识别到「{ENTER_DUNGEON_TEXT}」按钮", "stamina_enter_button_missing")
         button = max(boxes, key=lambda b: b.y)
+        dungeon = self._training_dungeon_name()
+        combat_marker = self._training_combat_marker()
         self.log_info(f"点击「{ENTER_DUNGEON_TEXT}」: {button}")
         self._ensure_foreground()
         token = self._begin_claim(
             module_id="stamina",
             action_id="enter_dungeon",
-            expected_page=TRAINING_DUNGEON_TEXT,
+            expected_page=dungeon,
             target_key=f"{button.name}@{round(button.x)},{round(button.y)}",
-            expected_effect=f"点击「{ENTER_DUNGEON_TEXT}」后识别到副本内 HUD「{COMBAT_MARKER_TEXT}」",
+            expected_effect=f"点击「{ENTER_DUNGEON_TEXT}」后识别到副本内 HUD「{combat_marker}」",
         )
         try:
             self.click(button, after_sleep=ESC_SETTLE_SEC)
         except Exception:
             self._mark_claim_uncertain(token, f"点击「{ENTER_DUNGEON_TEXT}」过程中抛出异常，结果未知")
             raise
+        if weekly:
+            if getattr(self, "_training_weekly_quota", None) == 0:
+                self._training_weekly_trial = True
+            try:
+                self._weekly_party_start()
+            except Exception:
+                self._mark_claim_uncertain(
+                    token, f"周本搭档页开始战斗过程中异常/未确认: {ENTER_DUNGEON_TEXT}")
+                raise
         if not self._wait_combat_started():
             self._mark_claim_uncertain(
-                token, f"点击「{ENTER_DUNGEON_TEXT}」后未识别到「{COMBAT_MARKER_TEXT}」")
+                token, f"点击「{ENTER_DUNGEON_TEXT}」后未识别到「{combat_marker}」")
             self._fail_with_evidence(
-                f"点击「{ENTER_DUNGEON_TEXT}」后未进入副本（未识别到「{COMBAT_MARKER_TEXT}」）",
+                f"点击「{ENTER_DUNGEON_TEXT}」后未进入副本（未识别到「{combat_marker}」）",
                 "stamina_enter_failed")
-        self._confirm_claim(token, f"点击后识别到副本内 HUD「{COMBAT_MARKER_TEXT}」")
+        self._confirm_claim(token, f"点击后识别到副本内 HUD「{combat_marker}」")
 
     def _wait_combat_started(self, timeout=None):
+        marker = self._training_combat_marker()
         deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
         while True:
             self._foreground_frame()
-            if self._find_boxes_containing(COMBAT_MARKER_TEXT):
+            if self._find_boxes_containing(marker):
                 return True
             if time.time() >= deadline:
                 return False
             self._safe_sleep(1)
 
-    # ---------------- 通用工具 ----------------
 
-    def _ui_timeout(self):
-        return self._cfg_int("UI Timeout", UI_TIMEOUT)
+class StaminaTask(StaminaFlowMixin, GameTaskBase):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        apply_task_ui(
+            self,
+            name="清体力",
+            description="进「实战锻炼」开启历练副本",
+            icon="pulse",
+            group="日常",
+        )
+        self.default_config.update(dict(STAMINA_DEFAULT_CONFIG))
+        # 任务页唯一日常入口是「一条龙」；本类保留为子流程调试壳（一条龙用 Run Stamina 开关）
+        self.visible = False
 
-    def _wait_text_box(self, text, timeout=None):
-        deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
-        while True:
-            self._foreground_frame()
-            boxes = self._find_boxes(text)
-            if boxes:
-                return boxes[0]
-            if time.time() >= deadline:
-                return None
-            self._safe_sleep(1)
-
-    def _find_boxes(self, text):
-        return self.ocr(match=self._text_pattern(text), log=False)
-
-    def _find_boxes_containing(self, text):
-        return self.ocr(match=re.compile(re.escape(text)), log=False)
-
-    @staticmethod
-    def _text_pattern(text):
-        # 与待办事项日常一致：OCR 可能在字间带上空格，按字符拆开、字符间允许空白
-        chars = [re.escape(char) for char in text if not char.isspace()]
-        body = r"\s*".join(chars)
-        return re.compile(r"^\s*" + body + r"\s*$")
+    def run(self):
+        if not is_admin():
+            raise TaskDisabledException(
+                "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
+        self._assert_claim_journal_clear()
+        self._attach_game()
+        self._ensure_main_world("清体力", "stamina_not_main_world")
+        self._open_training_tab()
+        self._select_training_category()
+        self._open_dungeon_entry()
+        self._approach_open_prompt()
+        self._press_open_prompt()
+        self._enter_dungeon()
+        self.log_info(
+            "已进入历练副本「%s」（清体力只负责开启副本；战斗/回主世界请用一条龙）"
+            % self._training_dungeon_name())

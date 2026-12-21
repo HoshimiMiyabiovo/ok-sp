@@ -14,6 +14,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
@@ -21,7 +22,7 @@ for _path in (str(ROOT), str(HERE)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from test_combat import FakeCombatTask  # noqa: E402
+from test_combat import FakeBlindCombatTask, FakeCombatTask  # noqa: E402
 
 from tasks.combat import char_registry, custom_team  # noqa: E402
 from tasks.combat.base_task import (  # noqa: E402
@@ -31,16 +32,24 @@ from tasks.combat.base_task import (  # noqa: E402
 from tasks.combat.character import CharType  # noqa: E402
 from tasks.combat.chars.afu import Afu  # noqa: E402
 from tasks.combat.chars.cordelia import Cordelia  # noqa: E402
+from tasks.combat.chars.cynthia_ii import CynthiaII  # noqa: E402
 from tasks.combat.chars.detective import Detective  # noqa: E402
+from tasks.combat.chars.firtho import Firtho  # noqa: E402
 from tasks.combat.chars.lorin import Lorin  # noqa: E402
 
-BUILTIN_CLASSES = (Detective, Lorin, Afu, Cordelia)
-BUILTIN_TEMPLATES = ("char_detective", "char_lorin", "char_afu", "char_cordelia")
-BUILTIN_TYPES = (CharType.MAIN_DPS, CharType.SUB_DPS, CharType.SUB_DPS, CharType.SUB_DPS)
+BUILTIN_CLASSES = (Detective, Lorin, Afu, Cordelia, CynthiaII, Firtho)
+BUILTIN_TEMPLATES = (
+    "char_detective", "char_lorin", "char_afu", "char_cordelia", "char_cynthia_ii", "char_firtho",
+)
+BUILTIN_TYPES = (
+    CharType.MAIN_DPS, CharType.SUB_DPS, CharType.SUB_DPS, CharType.SUB_DPS,
+    CharType.SUB_DPS, CharType.HEALER,
+)
 ALL_ACTIONS = ("skill", "ultimate", "execute", "extra", "parry")
 TIMING_ATTRS = (
     "ULTIMATE_TIMEOUT", "SKILL_TIMEOUT", "CHARGED_SKILL_DURATION",
     "HEAVY_ATTACK_DURATION", "ATTACK_BURST", "ATTACK_INTERVAL", "NORMAL_ATTACK_INTERVAL",
+    "LEAP_INTERVAL",
 )
 CLASS_TEMPLATES = dict(zip(BUILTIN_CLASSES, BUILTIN_TEMPLATES))
 CLASS_TYPES = dict(zip(BUILTIN_CLASSES, BUILTIN_TYPES))
@@ -70,18 +79,34 @@ class BuiltinCharacterRegistryTest(unittest.TestCase):
                 self.assertIsNotNone(info)
                 self.assertIs(info.cls, cls)
                 self.assertEqual(info.canonical_name, template)
+
                 self.assertEqual(info.template_names, (template,))
                 self.assertEqual(info.char_type, char_type)
-        self.assertEqual(len(char_registry.registered_character_infos()), 4)
+        self.assertEqual(len(char_registry.registered_character_infos()), len(BUILTIN_CLASSES))
+
+    def test_available_character_names_filters_missing_templates(self):
+        char_registry.load_builtin_characters()
+        task = SimpleNamespace(feature_exists=lambda name: name in ("char_detective", "char_firtho"))
+        self.assertEqual(
+            char_registry.available_character_names(task),
+            ["char_detective", "char_firtho"],
+            "未导出模板的注册角色应先被过滤，避免 FeatureSet 抛 ValueError",
+        )
+        self.assertEqual(
+            char_registry.available_character_names(SimpleNamespace()),
+            char_registry.character_names(),
+            "没有 feature_exists 的离线桩保持原候选列表",
+        )
 
     def test_load_chars_instantiates_builtin_classes_from_templates(self):
         char_registry.load_builtin_characters()
         task = FakeCombatTask(team_index=0)
-        task.templates = {f"box{i}": name for i, name in enumerate(BUILTIN_TEMPLATES)}
+        team_templates = BUILTIN_TEMPLATES[:4]
+        task.templates = {f"box{i}": name for i, name in enumerate(team_templates)}
         self.assertTrue(task.load_chars())
-        self.assertEqual([type(char) for char in task.chars], list(BUILTIN_CLASSES))
-        self.assertEqual([char.char_name for char in task.chars], list(BUILTIN_TEMPLATES))
-        self.assertEqual([char.char_type for char in task.chars], list(BUILTIN_TYPES))
+        self.assertEqual([type(char) for char in task.chars], list(BUILTIN_CLASSES[:4]))
+        self.assertEqual([char.char_name for char in task.chars], list(team_templates))
+        self.assertEqual([char.char_type for char in task.chars], list(BUILTIN_TYPES[:4]))
         self.assertEqual([char.index for char in task.chars], [0, 1, 2, 3])
         self.assertTrue(task.chars[0].is_current_char)
         self.assertFalse(any(char.is_current_char for char in task.chars[1:]))
@@ -95,9 +120,12 @@ class BuiltinRotationTest(unittest.TestCase):
         _reset_registry()
 
     def _make_task(self, char_cls=Detective, current_index=0):
-        classes = list(BUILTIN_CLASSES)
+        classes = list(BUILTIN_CLASSES[:4])
         if char_cls is not None:
-            classes.remove(char_cls)
+            if char_cls in classes:
+                classes.remove(char_cls)
+            else:
+                classes.pop()
             classes.insert(current_index, char_cls)
         task = FakeCombatTask(team_index=current_index)
         task.chars = [
@@ -132,6 +160,8 @@ class BuiltinRotationTest(unittest.TestCase):
             "Lorin": {"skill", "ultimate", "execute"},
             "Afu": {"skill", "ultimate", "execute"},
             "Cordelia": {"ultimate", "execute", "parry"},
+            "CynthiaII": {"skill", "ultimate", "execute"},
+            "Firtho": {"ultimate", "execute"},
         }
         for cls in BUILTIN_CLASSES:
             with self.subTest(char=cls.__name__):
@@ -158,13 +188,13 @@ class BuiltinRotationTest(unittest.TestCase):
                 self.assertIsNot(new_current, char)
                 self.assertTrue(new_current.is_current_char)
                 self.assertEqual(task.team_index, new_current.index)
-                if cls is Cordelia:
-                    # 长按 E（hold_skill）走 send_key(down_time=...)，记录为按住时长
-                    self.assertIn(("e", 0.02), task.key_holds)
+                if cls in (Cordelia, Firtho):
+                    # 长按 E（hold_skill）走 send_key_down → combat_sleep 轮询闪光 → send_key_up
+                    self.assertIn("e", task.key_downs)
+                    self.assertIn("e", task.key_ups)
 
     def test_detective_enhanced_hold_e_requires_full_energy(self):
-        # 故意失败：技能按下被吞、读屏一直显示技能可用，确保能走到强化长按门控；
-        # 这样「未满能量不发长按 E」只由能量条读屏决定，而不是被技能可用性挡住
+        # 故意失败：技能按下被吞、读屏一直显示技能可用；能量未满时仍不得发强化长按 E
         task = self._make_task(Detective, current_index=0)
         task.action_state = {action: True for action in ALL_ACTIONS}
         task.action_effects["skill"] = False
@@ -172,7 +202,9 @@ class BuiltinRotationTest(unittest.TestCase):
         self._shorten_rotation(char)
         char.perform_window = 0.8
         char.perform()
-        self.assertFalse(any(key == "e" and hold for key, hold in task.key_holds))
+        # 能量未满：不会走 hold_skill（send_key_down/up 只由长按路径产生）
+        self.assertNotIn("e", task.key_downs)
+        self.assertNotIn("e", task.key_ups)
 
         # 能量条满（实机 HOLD 帧模板命中）：能量满 + 技能可用时发强化长按 E
         task_full = self._make_task(Detective, current_index=0)
@@ -183,18 +215,83 @@ class BuiltinRotationTest(unittest.TestCase):
         self._shorten_rotation(char_full)
         char_full.perform_window = 0.8
         char_full.perform()
-        self.assertIn(("e", char_full.CHARGED_SKILL_DURATION), task_full.key_holds)
+        self.assertIn("e", task_full.key_downs)
+        self.assertIn("e", task_full.key_ups)
+        self.assertTrue(task_full.key_hold_log)
+        self.assertGreaterEqual(task_full.key_hold_log[-1][1], char_full.CHARGED_SKILL_DURATION * 0.8)
 
-        # 能量条满但技能不可用/读屏未确认：仍不发长按 E
-        task_blocked = self._make_task(Detective, current_index=0)
-        task_blocked.features_present = {PLAYER_ENERGY_FULL_FEATURE}
-        task_blocked.action_state = {}
-        char_blocked = task_blocked.chars[0]
-        self._shorten_rotation(char_blocked)
-        char_blocked.perform_window = 0.5
-        char_blocked.perform()
-        self.assertEqual(task_blocked.key_holds, [])
-        self.assertEqual(task_blocked.pressed_actions, [])
+        # 2026-12-19 使用者口径：长 E 不受子弹数量限制、E 无 CD；能量条满即可发长按 E，
+        # 不再要求 action_available('skill')（盲发冷却只是防连按间隔，不是技能 CD）
+        task_energy_only = self._make_task(Detective, current_index=0)
+        task_energy_only.features_present = {PLAYER_ENERGY_FULL_FEATURE}
+        task_energy_only.action_state = {}
+        char_energy_only = task_energy_only.chars[0]
+        self._shorten_rotation(char_energy_only)
+        char_energy_only.perform_window = 0.5
+        char_energy_only.perform()
+        self.assertIn("e", task_energy_only.key_downs)
+        self.assertIn("e", task_energy_only.key_ups)
+        self.assertEqual(task_energy_only.pressed_actions, [])
+
+    def test_detective_enhanced_hold_e_gated_only_by_full_energy(self):
+        # 2026-12-19 使用者口径：E 本身没有 CD（短按 E 只受子弹数量限制），强化长按 E
+        # 不受子弹数量限制、能量条满就能放。回归：开场不满、短 E 链后满能量时，即使
+        # Assumed Action Cooldown 的盲发防连按间隔（5s）远未结束也要立刻长按 E。
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Assumed Action Cooldown": 5.0,
+            },
+            team_index=0,
+        )
+        energy_checks = {"count": 0}
+
+        def energy_full():
+            energy_checks["count"] += 1
+            return energy_checks["count"] == 2
+
+        task.is_player_energy_full = energy_full
+        task.chars = [
+            cls(task, index, char_name=CLASS_TEMPLATES[cls], char_type=CLASS_TYPES[cls])
+            for index, cls in enumerate(BUILTIN_CLASSES)
+        ]
+        for char in task.chars:
+            char.is_current_char = char.index == 0
+        char = task.chars[0]
+        self._shorten_rotation(char)
+        char.perform_window = 0.8
+        char.perform()
+        self.assertIn("e", task.key_downs)
+        self.assertIn("e", task.key_ups)
+        self.assertTrue(task.key_hold_log)
+        self.assertEqual(energy_checks["count"], 2)
+        self.assertEqual(task.key_downs.count("e"), 1)
+
+    def test_detective_short_e_gated_by_bullet_count_long_e_ignores_bullets(self):
+        # 2026-12-19 使用者口径：短按 E 只受子弹数量限制（0 发时不空按），
+        # 强化长按 E 不受子弹数量限制，能量条满即可发。
+        task = self._make_task(Detective, current_index=0)
+        task.action_state = {action: True for action in ALL_ACTIONS}
+        task.action_effects["skill"] = False
+        task.get_player_ammo_count = lambda: 0
+        char = task.chars[0]
+        self._shorten_rotation(char)
+        char.perform_window = 0.8
+        char.perform()
+        self.assertNotIn("skill", task.pressed_actions)
+        self.assertTrue(task.clicks, "没子弹时应该普攻补弹")
+
+        task_full = self._make_task(Detective, current_index=0)
+        task_full.features_present = {PLAYER_ENERGY_FULL_FEATURE}
+        task_full.action_state = {}
+        task_full.get_player_ammo_count = lambda: 0
+        char_full = task_full.chars[0]
+        self._shorten_rotation(char_full)
+        char_full.perform_window = 0.5
+        char_full.perform()
+        self.assertIn("e", task_full.key_downs, "0 发子弹也不妨碍满能量长按 E")
+        self.assertIn("e", task_full.key_ups)
 
     def test_swallowed_actions_fall_back_to_attacks_and_still_switch(self):
         for cls in BUILTIN_CLASSES:
@@ -202,8 +299,10 @@ class BuiltinRotationTest(unittest.TestCase):
                 task = self._make_task(cls, current_index=0)
                 task.action_state = {"skill": True, "ultimate": True, "execute": False, "parry": False}
                 task.action_effects["skill"] = False  # 故意失败：E 被吞，技能仍显示可用
-                if cls is Cordelia:
-                    task.action_effects["ultimate"] = False  # 故意失败：Q 被吞
+                if cls in (Cordelia, Firtho):
+                    # 故意失败：Q 被吞。Firtho 的核心长按 E（hold_skill）不做完成确认，
+                    # 由 Q 先走 _press_action 验证「被吞仍回退普攻并交棒」的告警契约。
+                    task.action_effects["ultimate"] = False
                 char = task.chars[0]
                 self._shorten_rotation(char)
                 char.SKILL_TIMEOUT = 0.05
@@ -240,6 +339,7 @@ class BuiltinRotationTest(unittest.TestCase):
                 self.assertEqual(task.pressed_actions, [])
                 self.assertEqual(task.keys, [])
                 self.assertEqual(task.key_holds, [])
+                self.assertEqual(task.key_downs, [])
                 self.assertTrue(
                     any(isinstance(event, tuple) and event[0] == "switch" for event in task.events),
                 )
@@ -247,7 +347,9 @@ class BuiltinRotationTest(unittest.TestCase):
                     task.clicks or "mouse_down" in task.events,
                 )
 
-    def test_switch_timeout_after_rotation_raises_bounded(self):
+    def test_switch_timeout_after_rotation_backs_off_bounded(self):
+        # 2026-12-18 修复：切人超时不再抛 NotInCombatException 结束整轮自动战斗，
+        # 而是冷却退避、保持当前角色输出；输出轴仍要有界返回。
         for cls in BUILTIN_CLASSES:
             with self.subTest(char=cls.__name__):
                 task = self._make_task(cls, current_index=0)
@@ -259,10 +361,12 @@ class BuiltinRotationTest(unittest.TestCase):
                 self._shorten_rotation(char)
                 char.perform_window = 0.3
                 started = time.time()
-                with self.assertRaises(NotInCombatException):
-                    char.perform()
+                char.perform()
                 self.assertLess(time.time() - started, 2.0)
                 self.assertTrue(task.has_log("warning", "切换角色超时"))
+                self.assertTrue(char.is_current_char)
+                self.assertGreater(task._next_switch_allowed_at, 0)
+                self.assertTrue(task.clicks or "mouse_down" in task.events)
 
     def test_combat_detection_failure_stops_rotation(self):
         for cls in BUILTIN_CLASSES:

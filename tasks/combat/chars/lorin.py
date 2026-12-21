@@ -13,8 +13,8 @@ class Lorin(BaseChar):
     输出轴依据 docs/silver_palace_combat_rotations.md 4.8：
     Q 补第 2 点战斗本能/增伤 → 普攻攒街头经验 → 短按 E 上勾拳（第 1 点）→
     再攒一次/Q 补第 2 点 → 长按 E 重击 → 处决提示按 F → 交棒。
-    街头经验条、技能 CD、处决提示读屏尚未实机校准：E/Q/F 均以 action_available
-    门控（默认 False 不发键），仅普攻直接出手。
+    街头经验条、技能 CD 读屏尚未实机校准：E/Q 按 Assumed Actions（默认 skill,ultimate）盲发
+    并带发键冷却；F 处决仅在识别到 F 键帽 + 红白圆环提示时按（2026-12-19 取消盲发）。
     """
 
     ULTIMATE_TIMEOUT = 0.6

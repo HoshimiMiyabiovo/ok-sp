@@ -11,7 +11,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from ok import TaskDisabledException
-from tasks.launcher import AutoStartGameTask, LauncherTask
+from tasks import game_env
+from tasks.launcher import LAUNCHER_UI_EXE, LAUNCHER_UI_TIMEOUT, AutoStartGameTask, LauncherTask
 from tasks.process_guard import ZombieProcess
 
 
@@ -26,10 +27,18 @@ class FakeExecutor:
 
 
 class FakeLauncher(LauncherTask):
-    def __init__(self, config=None):
+    """config = 任务配置；global_config = 设置页「Game Install」（安装项都在这里）。"""
+
+    def __init__(self, config=None, global_config=None):
         self.config = dict(config or {})
+        self.global_config = dict(global_config or {})
         self._executor = FakeExecutor()
         self.logs = []
+
+    def get_global_config(self, option):
+        if option != game_env.GAME_INSTALL_NAME:
+            raise RuntimeError(f"Can not find global config {option}")
+        return self.global_config
 
     def log_info(self, message):
         self.logs.append(str(message))
@@ -58,11 +67,12 @@ class ZombieProcessTest(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("僵尸游戏进程", message)
         self.assertIn("Clean Zombie Processes", message)
+        self.assertIn("Game Install", message)
         self.assertIn("PID 42", message)
         detect.assert_called_once()
 
     def test_zombie_cleaned_when_enabled_then_none_left(self):
-        task = FakeLauncher({"Clean Zombie Processes": True})
+        task = FakeLauncher(global_config={"Clean Zombie Processes": True})
         proc = SimpleNamespace(pid=42)
         with mock.patch.object(task, "_find_processes", return_value=[proc]), \
                 mock.patch("tasks.launcher.process_guard.detect_zombie_processes",
@@ -74,7 +84,7 @@ class ZombieProcessTest(unittest.TestCase):
         self.assertTrue(any("已结束僵尸进程 PID 42" in line for line in task.logs))
 
     def test_zombie_cleaned_but_live_process_returned(self):
-        task = FakeLauncher({"Clean Zombie Processes": True})
+        task = FakeLauncher(global_config={"Clean Zombie Processes": True})
         dead = SimpleNamespace(pid=42)
         live = SimpleNamespace(pid=43)
         with mock.patch.object(task, "_find_processes", return_value=[dead, live]), \
@@ -85,7 +95,7 @@ class ZombieProcessTest(unittest.TestCase):
             self.assertIs(task._check_existing_game_process(), live)
 
     def test_zombie_terminate_failure_raises(self):
-        task = FakeLauncher({"Clean Zombie Processes": True})
+        task = FakeLauncher(global_config={"Clean Zombie Processes": True})
         proc = SimpleNamespace(pid=42)
         with mock.patch.object(task, "_find_processes", return_value=[proc]), \
                 mock.patch("tasks.launcher.process_guard.detect_zombie_processes",
@@ -123,6 +133,77 @@ class ZombieProcessTest(unittest.TestCase):
         self.assertTrue(task.aborted)
 
 
+class AutoStartDelegationTest(unittest.TestCase):
+    def test_autostart_marks_launcher_run_as_delegated(self):
+        """AutoStartGameTask 调 LauncherTask.run() 期间必须带委派标记，否则输入守卫拒绝点击。"""
+
+        seen = {}
+
+        class ProbeLauncher:
+            _enabled = False
+
+            def _check_existing_game_process(self):
+                return None
+
+            def run(self):
+                seen["depth"] = getattr(self, "_delegated_call_depth", 0)
+
+        launcher = ProbeLauncher()
+
+        class FakeAuto(AutoStartGameTask):
+            def __init__(self, target):
+                self.target = target
+                self.logs = []
+                self.aborted = False
+
+            def get_task_by_class(self, cls):
+                return self.target
+
+            def log_info(self, message):
+                self.logs.append(str(message))
+
+            def _abort_pending_tasks(self):
+                self.aborted = True
+
+        task = FakeAuto(launcher)
+        with mock.patch("tasks.launcher.is_admin", return_value=True):
+            task.run()
+        self.assertEqual(seen.get("depth"), 1)
+        self.assertEqual(getattr(launcher, "_delegated_call_depth", 0), 0)
+        self.assertFalse(task.aborted)
+
+    def test_autostart_delegation_cleared_after_failure(self):
+        class FailingLauncher:
+            def _check_existing_game_process(self):
+                return None
+
+            def run(self):
+                raise TaskDisabledException("boom")
+
+        launcher = FailingLauncher()
+
+        class FakeAuto(AutoStartGameTask):
+            def __init__(self, target):
+                self.target = target
+                self.aborted = False
+
+            def get_task_by_class(self, cls):
+                return self.target
+
+            def log_info(self, message):
+                pass
+
+            def _abort_pending_tasks(self):
+                self.aborted = True
+
+        task = FakeAuto(launcher)
+        with mock.patch("tasks.launcher.is_admin", return_value=True):
+            with self.assertRaises(TaskDisabledException):
+                task.run()
+        self.assertTrue(task.aborted)
+        self.assertEqual(getattr(launcher, "_delegated_call_depth", 0), 0)
+
+
 class TapTapFallbackTest(unittest.TestCase):
     def test_unresolved_launcher_falls_back_to_taptap(self):
         task = FakeLauncher()
@@ -138,7 +219,7 @@ class TapTapFallbackTest(unittest.TestCase):
         self.assertTrue(any("TapTap" in line for line in task.logs))
 
     def test_configured_launcher_path_does_not_fall_back(self):
-        task = FakeLauncher({"Launcher Path": r"D:\\NoSuchDir\\Launcher.exe"})
+        task = FakeLauncher(global_config={"Launcher Path": r"D:\\NoSuchDir\\Launcher.exe"})
         with mock.patch.object(task, "_check_existing_game_process", return_value=None), \
                 mock.patch.object(task, "_start_launcher",
                                   side_effect=TaskDisabledException("配置的启动器路径不存在")), \
@@ -148,7 +229,7 @@ class TapTapFallbackTest(unittest.TestCase):
         tap.assert_not_called()
 
     def test_taptap_can_be_disabled(self):
-        task = FakeLauncher({"Allow TapTap Shortcut": False})
+        task = FakeLauncher(global_config={"Allow TapTap Shortcut": False})
         with mock.patch.object(task, "_check_existing_game_process", return_value=None), \
                 mock.patch.object(task, "_start_launcher",
                                   side_effect=TaskDisabledException("找不到启动器")), \
@@ -156,6 +237,23 @@ class TapTapFallbackTest(unittest.TestCase):
             with self.assertRaises(TaskDisabledException):
                 task._launch_from_launcher()
         tap.assert_not_called()
+
+    def test_launcher_ui_wait_uses_capped_slice_of_total_budget(self):
+        # Start Timeout 是一段总预算：启动器界面只占前 180s，剩下的留给热更下载/客户端启动
+        task = FakeLauncher({"Start Timeout": "600"})
+        with mock.patch.object(task, "_check_existing_game_process", return_value=None), \
+                mock.patch.object(task, "_start_launcher"), \
+                mock.patch.object(task, "_ensure_capture"), \
+                mock.patch.object(task, "_ensure_real_input"), \
+                mock.patch.object(task, "_capture_window_identity"), \
+                mock.patch.object(task, "_click_start_until_game_starts"), \
+                mock.patch.object(task, "_wait_process", return_value=True) as wait:
+            task._launch_from_launcher()
+        ui_call, game_call = wait.call_args_list
+        self.assertEqual(ui_call.args[0], LAUNCHER_UI_EXE)
+        self.assertLessEqual(ui_call.args[1], LAUNCHER_UI_TIMEOUT)
+        self.assertEqual(game_call.args[0], task._game_exe())
+        self.assertGreater(game_call.args[1], LAUNCHER_UI_TIMEOUT)
 
     def test_start_via_taptap_requests_known_url(self):
         task = FakeLauncher()

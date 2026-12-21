@@ -1,0 +1,609 @@
+"""实战锻炼（历练）通关后领奖流程的离线测试（不连真实游戏窗口/OCR）。
+
+覆盖：
+- tasks/training_rules.py 的解析/选中态/回执核验（含 training_claim_dialog.png 真实夹具）；
+- TrainingClaimFlowMixin：找沙漏（转镜头/对准/靠近）、F 弹窗、档位选中态、ActionJournal、
+  「历练成功」回执核验、失败不重试不瞎点、退出历练回主世界、副本进度/倒计时只读解析。
+"""
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import cv2
+import numpy as np
+from ok import Box, TaskDisabledException
+
+from tasks import training_rules
+from tasks.game_base import GameTaskBase
+from tasks.training_claim import (
+    CLAIM_MARKER_FEATURE,
+    CLAIM_PROMPT_TEXT,
+    EXIT_TRAINING_TEXT,
+    OPEN_PROMPT_TEXT,
+    TRAINING_CLAIM_CONFIG_DESCRIPTION,
+    TRAINING_CLAIM_DEFAULT_CONFIG,
+    TRAINING_SUCCESS_TEXT,
+    TrainingClaimFlowMixin,
+)
+
+DIALOG_FIXTURE = ROOT / "ok_templates" / "training_claim_dialog.png"
+DIALOG_IMAGE = cv2.imread(str(DIALOG_FIXTURE))
+assert DIALOG_IMAGE is not None, DIALOG_FIXTURE
+
+
+def B(name, x, y, w, h):
+    return Box(x, y, w, h, 1.0, name)
+
+
+def prompt_boxes():
+    return [
+        B("F", 932, 549, 26, 26),
+        B(CLAIM_PROMPT_TEXT, 1053, 549, 92, 28),
+        B("3m", 932, 240, 31, 16),
+    ]
+
+
+def open_prompt_boxes():
+    return [
+        B("F", 940, 554, 22, 16),
+        B(OPEN_PROMPT_TEXT, 1050, 550, 94, 28),
+    ]
+
+
+def dialog_boxes(stamina_text="120/240"):
+    boxes = [
+        B("领取奖励", 480, 270, 130, 41),
+        B("可消耗精力领取对应奖励，请确认是否领取", 560, 359, 423, 32),
+        B("消耗x30获取奖励", 698, 466, 208, 26),
+        B("消耗x60获取2倍奖励", 690, 597, 254, 34),
+        B("放弃奖励", 740, 746, 96, 33),
+        B("领取奖励", 1079, 741, 101, 41),
+    ]
+    if stamina_text is not None:
+        boxes.insert(0, B(stamina_text, 1737, 40, 132, 39))
+    return boxes
+
+
+def success_boxes(cost=30):
+    return [
+        B(TRAINING_SUCCESS_TEXT, 889, 214, 135, 52),
+        B("获得", 936, 272, 49, 28),
+        B(f"消耗：{cost}", 1149, 920, 130, 34),
+        B(EXIT_TRAINING_TEXT, 656, 972, 98, 34),
+        B("再来一次", 1165, 972, 96, 34),
+    ]
+
+
+def swapped_dialog_image():
+    """把弹窗截图两行选项底色对调（模拟默认选中 x2/60 的弹窗）。"""
+    frame = DIALOG_IMAGE.copy()
+    row1 = frame[410:545].copy()
+    row2 = frame[555:690].copy()
+    frame[410:545] = row2[:135]
+    frame[555:690] = row1[:135]
+    return frame
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        self.now += 1.0
+        return self.now
+
+
+class RecordingJournal:
+    path = "memory"
+
+    def __init__(self):
+        self.pending = None
+        self.plans = []
+        self.evidence = []
+        self.uncertain = []
+        self.confirm_calls = 0
+
+    def has_pending(self):
+        return self.pending is not None
+
+    def pending_message(self):
+        return "存在未核验记录" if self.pending is not None else ""
+
+    def assert_clear(self):
+        if self.pending is not None:
+            raise AssertionError("pending")
+
+    def begin(self, plan):
+        self.assert_clear()
+        self.pending = plan
+        self.plans.append(plan)
+        return "token"
+
+    def confirm(self, token, evidence=""):
+        if self.pending is None:
+            raise AssertionError("no pending")
+        if not str(evidence).strip():
+            raise AssertionError("empty evidence")
+        self.pending = None
+        self.confirm_calls += 1
+        self.evidence.append(str(evidence))
+
+    def mark_uncertain(self, token, reason):
+        self.uncertain.append(str(reason))
+
+
+class FakeClaimTask(TrainingClaimFlowMixin, GameTaskBase):
+    """绕过 BaseTask.__init__：脚本化帧队列模拟主世界→弹窗→结算页→回主世界。"""
+
+    def __init__(self, config=None, frames=None):
+        self.config = dict(config or {})
+        self._executor = SimpleNamespace(
+            frame=np.zeros((1080, 1920, 3), dtype=np.uint8),
+            check_enabled=lambda: None,
+            exit_event=SimpleNamespace(is_set=lambda: False),
+            paused=False,
+            current_task=None,
+        )
+        self.logs = []
+        self.shots = []
+        self.keys = []
+        self.clicks = []
+        self.turns = []
+        self.steps = []
+        self.sleeps = []
+        self.marker_matches = []
+        self.marker_frames = None
+        self.move_returns = True
+        self.main_world_returns = True
+        self.world_waits = []
+        self._claim_journal_override = RecordingJournal()
+        self._frames = list(frames or [])
+        self._frame_index = -1
+        self._boxes = []
+        self._enabled = True
+
+    def log_info(self, message, *args, **kwargs):
+        self.logs.append(str(message))
+
+    def log_debug(self, message, *args, **kwargs):
+        self.logs.append(str(message))
+
+    def log_warning(self, message, *args, **kwargs):
+        self.logs.append(str(message))
+
+    def log_error(self, message, *args, **kwargs):
+        self.logs.append(str(message))
+
+    def has_log(self, fragment):
+        return any(fragment in line for line in self.logs)
+
+    # ---- 脚本化帧/OCR ----
+
+    def _foreground_frame(self):
+        if not self._frames:
+            return
+        if self._frame_index + 1 < len(self._frames):
+            self._frame_index += 1
+        item = self._frames[self._frame_index]
+        if isinstance(item, tuple):
+            image, boxes = item
+            if image is not None:
+                self._executor.frame = image
+            self._boxes = list(boxes)
+        else:
+            self._boxes = list(item)
+
+    def ocr(self, match=None, log=False, **kwargs):
+        boxes = list(self._boxes)
+        if match is None:
+            return boxes
+        patterns = list(match) if isinstance(match, (list, tuple)) else [match]
+        matched = []
+        for box in boxes:
+            name = self._box_text(box)
+            for pattern in patterns:
+                if hasattr(pattern, "search") and pattern.search(name):
+                    matched.append(box)
+                    break
+        return matched
+
+    def find_feature(self, feature_name=None, **kwargs):
+        if feature_name != CLAIM_MARKER_FEATURE:
+            return []
+        if self.marker_frames is not None:
+            index = min(max(self._frame_index, 0), len(self.marker_frames) - 1)
+            return list(self.marker_frames[index])
+        return list(self.marker_matches)
+
+    def _ensure_foreground(self):
+        pass
+
+    def _safe_sleep(self, seconds):
+        self.sleeps.append(seconds)
+
+    def screenshot(self, name=None, frame=None, show_box=False, frame_box=None):
+        self.shots.append(name)
+
+    def send_key(self, key, down_time=0.02, interval=-1, after_sleep=0):
+        self.keys.append((key, after_sleep))
+
+    def click(self, x=-1, y=-1, move_back=False, name=None, interval=-1, move=True,
+              down_time=0.02, after_sleep=0, key="left", hcenter=False, vcenter=False):
+        if hasattr(x, "name"):
+            self.clicks.append((self._box_text(x), round(x.x + x.width / 2),
+                                round(x.y + x.height / 2)))
+        else:
+            self.clicks.append((name, x, y))
+
+    def move_mouse_relative(self, dx, dy=0):
+        self.turns.append((int(dx), int(dy)))
+        return self.move_returns
+
+    def _step_key(self, key, seconds):
+        self.steps.append((key, seconds))
+
+    def _wait_main_world(self, timeout):
+        self.world_waits.append(timeout)
+        return self.main_world_returns
+
+
+def run_claim(task, run_index=1):
+    with mock.patch("tasks.training_claim.time.time", FakeClock().time):
+        return task._claim_training_reward(run_index)
+
+
+class TrainingRulesTest(unittest.TestCase):
+    def test_parse_progress_and_countdown(self):
+        self.assertEqual(training_rules.parse_progress(["击败所有敌人：0/10"]),
+                         {"kills": 0, "total": 10})
+        self.assertEqual(training_rules.parse_progress(["击败所有敌人", "3/10"]),
+                         {"kills": 3, "total": 10})
+        self.assertEqual(training_rules.parse_progress(["击败所有敌人: 10/10"]),
+                         {"kills": 10, "total": 10})
+        self.assertIsNone(training_rules.parse_progress(["击败所有敌人：11/10"]))
+        self.assertIsNone(training_rules.parse_progress(["3/10"]))
+        self.assertIsNone(training_rules.parse_progress(["无文字"]))
+        self.assertEqual(training_rules.parse_countdown(["02:27.35"]), 147)
+        self.assertEqual(training_rules.parse_countdown(["01:05"]), 65)
+        self.assertIsNone(training_rules.parse_countdown(["99:99"]))
+        self.assertIsNone(training_rules.parse_countdown(["击败所有敌人：0/10"]))
+
+    def test_parse_stamina_and_cost(self):
+        self.assertEqual(training_rules.parse_stamina(["120/240"]), (120, 240))
+        self.assertEqual(training_rules.parse_stamina(["12O/24O"]), (120, 240))
+        self.assertIsNone(training_rules.parse_stamina(["120/240", "90/240"]))
+        self.assertIsNone(training_rules.parse_stamina(["999/240"]))
+        self.assertIsNone(training_rules.parse_stamina(["0/0"]))
+        self.assertEqual(training_rules.parse_cost(["消耗：30"]), 30)
+        self.assertEqual(training_rules.parse_cost(["消耗: 30"]), 30)
+        self.assertEqual(training_rules.parse_cost(["消耗：.30"]), 30)
+        self.assertIsNone(training_rules.parse_cost(["消耗：30", "消耗：60"]))
+        self.assertIsNone(training_rules.parse_cost(["获得"]))
+
+    def test_parse_option(self):
+        self.assertEqual(training_rules.parse_option("消耗x30获取奖励"), (1, 30))
+        self.assertEqual(training_rules.parse_option("消耗x60获取2倍奖励"), (2, 60))
+        self.assertEqual(training_rules.parse_option("消耗 X 30 获取奖励"), (1, 30))
+        self.assertIsNone(training_rules.parse_option("可消耗精力领取对应奖励，请确认是否领取"))
+        self.assertIsNone(training_rules.parse_option("放弃奖励"))
+
+    def test_option_highlight_scores_on_real_dialog_fixture(self):
+        boxes = [B("消耗x30获取奖励", 698, 466, 208, 26),
+                 B("消耗x60获取2倍奖励", 690, 597, 254, 34)]
+        scores = training_rules.option_highlight_scores(DIALOG_IMAGE, boxes)
+        self.assertGreater(scores[0], 0.8)
+        self.assertLess(scores[1], 0.05)
+        self.assertEqual(training_rules.selected_option(scores), 0)
+        swapped = training_rules.option_highlight_scores(swapped_dialog_image(), boxes)
+        self.assertLess(swapped[0], 0.05)
+        self.assertGreater(swapped[1], 0.8)
+        self.assertEqual(training_rules.selected_option(swapped), 1)
+        self.assertEqual(training_rules.selected_option([0.0, 0.0]), -1)
+        self.assertEqual(training_rules.selected_option([]), -1)
+        self.assertEqual(training_rules.selected_option([0.4, 0.38]), -1)
+        self.assertEqual(training_rules.option_highlight_scores(None, boxes), [0.0, 0.0])
+        self.assertEqual(
+            training_rules.option_highlight_scores(DIALOG_IMAGE, []), [])
+
+    def test_verify_claim_receipt(self):
+        self.assertTrue(training_rules.verify_claim_receipt(True, 30, 30, (120, 240))[0])
+        ok, reason = training_rules.verify_claim_receipt(False, 30, 30, (120, 240))
+        self.assertFalse(ok)
+        self.assertIn("历练成功", reason)
+        self.assertFalse(training_rules.verify_claim_receipt(True, None, 30, (120, 240))[0])
+        self.assertFalse(training_rules.verify_claim_receipt(True, 60, 30, (120, 240))[0])
+        self.assertFalse(training_rules.verify_claim_receipt(True, 30, 30, (20, 240))[0])
+        self.assertFalse(training_rules.verify_claim_receipt(True, 30, 30, None)[0])
+        self.assertFalse(training_rules.verify_claim_receipt(True, 30, None, (120, 240))[0])
+
+    def test_success_page_detection(self):
+        self.assertTrue(training_rules.is_training_success_page(["历练成功", "退出历练"]))
+        self.assertFalse(training_rules.is_training_success_page(["历练成功"]))
+        self.assertFalse(training_rules.is_training_success_page(["退出历练"]))
+
+    def test_config_description_covers_defaults(self):
+        self.assertEqual(set(TRAINING_CLAIM_DEFAULT_CONFIG), set(TRAINING_CLAIM_CONFIG_DESCRIPTION))
+        self.assertEqual(TRAINING_CLAIM_DEFAULT_CONFIG["Claim Reward Multiplier"], 1)
+
+
+class TrainingClaimFlowTest(unittest.TestCase):
+    def test_happy_path_claims_30_and_exits(self):
+        task = FakeClaimTask(frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        claim = run_claim(task, 1)
+        self.assertEqual(claim, {
+            "run": 1, "multiplier": 1, "cost": 30,
+            "stamina_before": 120, "stamina_max": 240,
+        })
+        self.assertEqual(task.keys, [("f", 1.5)])
+        self.assertEqual(task.clicks, [
+            (CLAIM_PROMPT_TEXT, 1130, 762),
+            (EXIT_TRAINING_TEXT, 705, 989),
+        ])
+        self.assertEqual(task.turns, [])
+        self.assertEqual(task.steps, [])
+        self.assertEqual(task.shots, [])
+        self.assertEqual(task.world_waits, [30])
+        journal = task._claim_journal_override
+        self.assertEqual(len(journal.plans), 1)
+        plan = journal.plans[0]
+        self.assertEqual(plan.module_id, "stamina")
+        self.assertEqual(plan.action_id, "claim_training_reward")
+        self.assertEqual(plan.expected_page, CLAIM_PROMPT_TEXT)
+        self.assertIn("历练成功", plan.expected_effect)
+        self.assertIn("消耗：30", plan.expected_effect)
+        self.assertTrue(plan.mutating)
+        self.assertIsNone(journal.pending)
+        self.assertEqual(journal.confirm_calls, 1)
+        self.assertIn("消耗：30", journal.evidence[0])
+        self.assertTrue(task.has_log("领奖成功并核验"))
+        self.assertTrue(task.has_log("已退出历练并确认回到主世界"))
+
+    def test_switches_to_x2_when_selection_differs(self):
+        task = FakeClaimTask({"Claim Reward Multiplier": 2}, frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (swapped_dialog_image(), dialog_boxes()),
+            (None, success_boxes(60)),
+            (None, success_boxes(60)),
+        ])
+        claim = run_claim(task, 2)
+        self.assertEqual(claim["multiplier"], 2)
+        self.assertEqual(claim["cost"], 60)
+        self.assertEqual(task.clicks[0], ("消耗x60获取2倍奖励", 817, 614))
+        self.assertEqual(task.clicks[1], (CLAIM_PROMPT_TEXT, 1130, 762))
+        self.assertIn("消耗：60", task._claim_journal_override.plans[0].expected_effect)
+        self.assertTrue(task.has_log("改点目标档位 x2"))
+
+    def test_unknown_selection_fails_without_clicking_claim(self):
+        black = np.zeros_like(DIALOG_IMAGE)
+        task = FakeClaimTask(frames=[
+            (None, prompt_boxes()),
+            (black, dialog_boxes()),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("无法判定领奖弹窗当前选中档位", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_option_unknown"])
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task._claim_journal_override.plans, [])
+        self.assertEqual(task.keys, [("f", 1.5)])
+
+    def test_option_click_not_reflected_fails_before_claim(self):
+        task = FakeClaimTask({"Claim Reward Multiplier": 2}, frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("选中态仍未确认", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_option_verify_failed"])
+        self.assertEqual(task.clicks, [("消耗x60获取2倍奖励", 817, 614)])
+        self.assertEqual(task._claim_journal_override.plans, [])
+
+    def test_insufficient_stamina_fails_before_journal(self):
+        task = FakeClaimTask(frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes("20/240")),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("精力不足", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_insufficient_stamina"])
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task._claim_journal_override.plans, [])
+
+    def test_unreadable_stamina_never_opens_claim(self):
+        task = FakeClaimTask({"UI Timeout": 1}, frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes(stamina_text=None)),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("未识别到完整「领取奖励」弹窗", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_dialog_failed"])
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task._claim_journal_override.plans, [])
+
+    def test_success_page_cost_mismatch_keeps_pending_uncertain(self):
+        task = FakeClaimTask(frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(60)),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("回执未通过", str(ctx.exception))
+        self.assertIn("不一致", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_unverified"])
+        journal = task._claim_journal_override
+        self.assertIsNotNone(journal.pending)
+        self.assertEqual(len(journal.uncertain), 1)
+        self.assertEqual(journal.confirm_calls, 0)
+        self.assertEqual(task.clicks, [(CLAIM_PROMPT_TEXT, 1130, 762)])
+
+    def test_missing_success_page_keeps_pending_uncertain(self):
+        task = FakeClaimTask({"UI Timeout": 1}, frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, []),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("未识别到「历练成功」结算页", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_unverified"])
+        journal = task._claim_journal_override
+        self.assertIsNotNone(journal.pending)
+        self.assertEqual(len(journal.uncertain), 1)
+        self.assertEqual(task.clicks, [(CLAIM_PROMPT_TEXT, 1130, 762)])
+
+    def test_missing_exit_button_does_not_click_repeat(self):
+        task = FakeClaimTask(frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, []),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("未识别到「退出历练」按钮", str(ctx.exception))
+        self.assertIn("再来一次", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_exit_missing"])
+        self.assertEqual(task.clicks, [(CLAIM_PROMPT_TEXT, 1130, 762)])
+        self.assertIsNone(task._claim_journal_override.pending)
+
+    def test_exit_not_back_to_main_world_fails_with_evidence(self):
+        task = FakeClaimTask(frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.main_world_returns = False
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("未确认回到主世界", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_exit_failed"])
+        self.assertEqual(task.world_waits, [30])
+        self.assertIsNone(task._claim_journal_override.pending)
+
+    def test_turns_camera_then_approaches_when_prompt_not_in_view(self):
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, [B("6m", 936, 327, 41, 14)]),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [(260, 0), (260, 0)])
+        self.assertEqual(task.steps, [("w", 0.18)])
+        self.assertTrue(task.has_log("转向 2 步，行走 1 步"))
+
+    def test_aligns_off_center_marker_before_walking(self):
+        task = FakeClaimTask(frames=[
+            (None, [B("6m", 1380, 300, 40, 16)]),
+            (None, [B("6m", 940, 300, 40, 16)]),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [(154, 0)])
+        self.assertEqual(task.steps, [("w", 0.18)])
+        self.assertTrue(task.has_log("转向 1 步，行走 1 步"))
+
+    def test_marker_template_hit_is_used_without_distance_text(self):
+        marker = B(CLAIM_MARKER_FEATURE, 934, 290, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[], [], [marker], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [(260, 0), (260, 0)])
+        self.assertEqual(task.steps, [("w", 0.18)])
+
+    def test_open_prompt_means_not_cleared_and_fails_without_input(self):
+        task = FakeClaimTask(frames=[(None, open_prompt_boxes())])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("只识别到「开启历练」", str(ctx.exception))
+        self.assertIn("未通关", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_not_cleared"])
+        self.assertEqual(task.keys, [])
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task._claim_journal_override.plans, [])
+
+    def test_full_circle_without_prompt_fails_with_evidence(self):
+        task = FakeClaimTask(frames=[(None, [])])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("仍未识别到「领取奖励」交互提示", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_prompt_not_found"])
+        self.assertEqual(len(task.turns), 36)
+        self.assertEqual(task.keys, [])
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task._claim_journal_override.plans, [])
+
+    def test_relative_mouse_failure_fails_with_evidence(self):
+        task = FakeClaimTask(frames=[(None, [])])
+        task.move_returns = False
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("发送相对鼠标移动失败", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_turn_failed"])
+        self.assertEqual(task.clicks, [])
+
+    def test_progress_reading_tracks_kills_max_and_countdown(self):
+        task = FakeClaimTask(frames=[
+            (None, [B("击败所有敌人：3/10", 76, 260, 190, 20), B("02:27.35", 922, 163, 92, 26)]),
+            (None, [B("击败所有敌人：7/10", 76, 260, 190, 20), B("00:09.00", 922, 163, 92, 26)]),
+        ])
+        task._foreground_frame()
+        progress = task._update_dungeon_progress()
+        self.assertEqual(progress, {"kills": 3, "total": 10, "max_kills": 3, "countdown": 147})
+        self.assertEqual(task._dungeon_progress_text(), "击败所有敌人 3/10，倒计时 02:27")
+        task._foreground_frame()
+        progress = task._update_dungeon_progress()
+        self.assertEqual(progress, {"kills": 7, "total": 10, "max_kills": 7, "countdown": 9})
+        self.assertEqual(task._dungeon_progress_text(), "击败所有敌人 7/10，倒计时 00:09")
+        self.assertTrue(task.has_log("副本进度：击败所有敌人 3/10"))
+        self.assertTrue(task.has_log("副本进度：击败所有敌人 7/10"))
+        task._reset_dungeon_progress()
+        self.assertEqual(task._dungeon_progress_text(), "未读到副本进度")
+
+    def test_progress_reading_failure_is_ignored(self):
+        task = FakeClaimTask()
+        task.ocr = mock.Mock(side_effect=RuntimeError("boom"))
+        progress = task._update_dungeon_progress()
+        self.assertEqual(progress["kills"], None)
+        self.assertTrue(task.has_log("读取副本进度失败"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

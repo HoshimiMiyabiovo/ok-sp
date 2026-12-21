@@ -45,6 +45,41 @@ NO_FLASH_FIXTURES = (
     FIXTURE_DIR / "combat_red_vfx_negative.jpg",
 )
 
+# 2026-12-18 三段 1080p 实战视频补的脱敏回归夹具（左下 UID/延迟、右上 B 站水印已涂黑；
+# 左上在源帧里只有 Esc/小地图/击败敌人计数，无头像/昵称等个人信息）：
+# - combat_flash_yellow_combat_nj1636.jpg: BV1njUazaEpL.mp4 frame 1636 (t=54.533s) 旧/新阈值均命中；
+# - combat_flash_yellow_combat_nj499.jpg:  BV1njUazaEpL.mp4 frame 499  (t=16.633s) 旧阈值 1080p 漏检
+#   （row_frac≈0.10 低于旧阈值 0.12，实为完整金色十字闪光）；
+# - combat_flash_yellow_combat_n8_2534.jpg: BV1N8C1zaEAP.mp4 frame 2534 (t=84.467s) 旧阈值漏检
+#   （row_frac≈0.12 临界、旧掩码把画面算暗）；
+# - combat_flash_red_combat_nj10863.jpg: BV1njUazaEpL.mp4 frame 10863 (t=362.100s) 红光；
+#   旧阈值把它误判成 yellow（黄光 metrics 达标、红光 total 不够），新阈值正确返回 red；
+# - combat_flash_red_combat_nj10455.jpg: BV1njUazaEpL.mp4 frame 10455 (t=348.500s) 红光回归。
+YELLOW_COMBAT_FIXTURES = (
+    FIXTURE_DIR / "combat_flash_yellow_combat_nj1636.jpg",
+    FIXTURE_DIR / "combat_flash_yellow_combat_nj499.jpg",
+    FIXTURE_DIR / "combat_flash_yellow_combat_n8_2534.jpg",
+)
+RED_COMBAT_FIXTURES = (
+    FIXTURE_DIR / "combat_flash_red_combat_nj10863.jpg",
+    FIXTURE_DIR / "combat_flash_red_combat_nj10455.jpg",
+)
+# 火焰/技能 VFX 与近景负样本（旧阈值在 1080p 全分辨率下的误报帧）：
+# - combat_flash_fire_negative_bv1fk_1055.jpg: BV1fkCRz5ECF.mp4 frame 1055 (t=35.167s) 火焰 VFX，
+#   旧阈值误报 yellow（只有竖向亮柱 col_cov=0.68、row_cov=0.13）；
+# - combat_flash_fire_negative_n8_10515.jpg: BV1N8C1zaEAP.mp4 frame 10515 (t=350.500s)
+#   灰姑娘火焰场景，旧阈值误报 yellow（橙色火焰 H/S 与金光不同、竖臂不足）；
+# - combat_flash_fire_negative_n8_10606.jpg: BV1N8C1zaEAP.mp4 frame 10606 (t=353.533s)
+#   火焰场景，旧阈值误报 red（火焰橙红 H≈2-5 被旧 red H<=8 分支当成红光）；
+# - combat_flash_fire_negative_n8_9087.jpg: BV1N8C1zaEAP.mp4 frame 9087 (t=302.900s)
+#   人脸近景高光（竖向高光 col_cov=0.50、row_cov=0.10），旧阈值误报 yellow。
+FIRE_NEGATIVE_FIXTURES = (
+    FIXTURE_DIR / "combat_flash_fire_negative_bv1fk_1055.jpg",
+    FIXTURE_DIR / "combat_flash_fire_negative_n8_10515.jpg",
+    FIXTURE_DIR / "combat_flash_fire_negative_n8_10606.jpg",
+    FIXTURE_DIR / "combat_flash_fire_negative_n8_9087.jpg",
+)
+
 
 def load_image(path):
     image = cv2.imread(str(path))
@@ -130,6 +165,63 @@ class FlashDetectorTest(unittest.TestCase):
         result = analyze_flash(frame, KIND_YELLOW, strict)
         self.assertFalse(result.detected)
         self.assertGreater(result.total, 0)
+
+    def test_new_1080p_combat_fixtures_detected(self):
+        for path in YELLOW_COMBAT_FIXTURES:
+            with self.subTest(fixture=path.name):
+                detector = CombatFlashDetector()
+                detection = detector.detect(load_image(path))
+                self.assertIsNotNone(detection, f"1080p 黄光实战帧应命中: {path.name}")
+                self.assertEqual(detection.kind, KIND_YELLOW)
+                self.assertTrue(detection.yellow.detected)
+                self.assertIs(detector.last_detection, detection)
+                self.assertIsNotNone(detector.last_metrics)
+        for path in RED_COMBAT_FIXTURES:
+            with self.subTest(fixture=path.name):
+                detector = CombatFlashDetector()
+                detection = detector.detect(load_image(path))
+                self.assertIsNotNone(detection, f"1080p 红光实战帧应命中: {path.name}")
+                self.assertEqual(detection.kind, KIND_RED)
+                self.assertTrue(detection.red.detected)
+
+    def test_fire_and_closeup_vfx_negatives_not_detected(self):
+        for path in FIRE_NEGATIVE_FIXTURES:
+            with self.subTest(fixture=path.name):
+                image = load_image(path)
+                detector = CombatFlashDetector()
+                self.assertIsNone(detector.detect(image), f"火焰/近景 VFX 不应命中: {path.name}")
+                self.assertIsNone(detector.last_detection)
+                metrics = detector.analyze(image)
+                self.assertFalse(metrics.red.detected)
+                self.assertFalse(metrics.yellow.detected)
+                # 指标要能反映真实误报原因：黄光必须横竖两臂都有证据，不能靠单臂覆盖率过线
+                self.assertGreater(metrics.yellow.total, 0)
+
+    def test_fire_vfx_frame_has_narrow_column_but_no_horizontal_cross_arm(self):
+        # BV1fkCRz5ECF frame 1055（旧误报）：黄光像素只是右侧竖向亮柱，横向覆盖极低
+        metrics = analyze_flash(load_image(FIRE_NEGATIVE_FIXTURES[0]), KIND_YELLOW)
+        self.assertGreater(metrics.col_cov, 0.50)
+        self.assertLess(metrics.row_cov, 0.34)
+        self.assertFalse(metrics.detected)
+
+    def test_last_metrics_and_last_detection_track_frames(self):
+        detector = CombatFlashDetector()
+        self.assertIsNone(detector.last_metrics)
+        self.assertIsNone(detector.last_detection)
+        dark = load_image(OUT_OF_COMBAT)
+        metrics = detector.analyze(dark)
+        self.assertIs(detector.last_metrics, metrics)
+        self.assertIsNone(detector.last_detection)
+        yellow = load_image(YELLOW_COMBAT_FIXTURES[0])
+        detection = detector.detect(yellow)
+        self.assertIsNotNone(detection)
+        self.assertIs(detector.last_detection, detection)
+        self.assertIs(detector.last_metrics, detection)
+        self.assertIsNone(detector.detect(yellow))
+        self.assertIsNone(detector.last_detection)
+        detector.reset()
+        self.assertIsNone(detector.last_metrics)
+        self.assertIsNone(detector.last_detection)
 
 
 if __name__ == "__main__":

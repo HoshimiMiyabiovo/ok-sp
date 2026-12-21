@@ -1,0 +1,662 @@
+"""活动签到（开幕签到 01–07）自动流程：主世界 → 活动签到页 → 唯一「待领取」格 → 回主世界。
+
+与 tasks/flow_modules.py 的 SignInFlowTask（骨架）关系：
+- SignInFlowTask 仍是未取证骨架（evidence=PLANNED、默认隐藏、read_view 默认 None）；
+- 本文件 SignInTask 继承它的默认配置键与规则映射接口（module_id/config_key/order/
+  read_view/decide/verify/point_key_for），补齐入口、OCR 读数、两帧回执与回主世界；
+- SignInFlowMixin 只依赖 GameTaskBase 提供的取帧/OCR/click/输入守卫/账本/失败取证，
+  可被一条龙任务或其他宿主直接混入调用 run_signin_flow()。
+
+证据与安全口径（如实标注）：
+- 规则层复用 tasks/sign_rules.py 纯函数（sign_decision / sign_verified）；
+- 本工程没有活动签到页的实机截图/夹具，入口路径、7 格布局与 OCR 文案均未实机取证；
+  当前只通过离线假帧/假 OCR 单测（tests/test_signin.py）验证，evidence=OFFLINE_VERIFIED，
+  默认关闭（启用活动签到=False），不会进入 DailyOrchestrator 的自动执行集合；
+- 不猜坐标：入口必须显式配置 Sign Entry Texts（OCR 文案，唯一命中才点）或
+  Sign Entry Point（比例坐标）；点击点取当帧唯一「待领取」格 OCR 框中心，
+  显式配置 Sign Claim Point 时以配置覆盖；没有坐标就不点；
+- 点前写 ActionJournal（module_id=signin, action_id=claim），点后要求连续两帧
+  （FrameGate 拒绝重复旧帧）都满足「恰好那一格由待领取变已领取、其余 6 格不变」
+  才 confirm；失败 mark_uncertain 并保留 pending；入口/页面/回主世界失败走 _fail_with_evidence。
+
+流程（参考 Xicheng-Z/ok-sp 的 docs/daily.md 对「开幕签到」的说明与
+Els00Qan/ok-sp 的 daily.py 的行为口径，未在本机实机验证）：
+  主世界 →（可选 Sign Entry Open Esc 先按 ESC）→ 点击活动入口 → 等待签到页标题 +
+  状态文案 → OCR 读出 7 格「已领取/待领取/待签到」→ sign_rules 有序状态机判定 →
+  恰好唯一「待领取」才点；全已领/未来活动期（skip）或状态冲突（unknown）不点；
+  → 领取后连续两帧核对状态跃迁 → ESC 逐级退回并确认主世界。
+"""
+
+import time
+
+from ok import TaskDisabledException
+from ok.util.process import is_admin
+
+from tasks import sign_rules
+from tasks.flow_base import POINT_BOX_SIZE
+from tasks.flow_modules import SignInFlowTask
+from tasks.framework.evidence import EvidenceLevel, ModuleResult, ModuleStatus
+from tasks.framework.frame_gate import FrameGate, StaleFrameError
+from tasks.framework.journal import PendingOperationError
+from tasks.task_ui import apply_task_ui
+
+SIGNIN_MODULE_ID = "signin"
+SIGNIN_CONFIG_KEY = "启用活动签到"
+SIGNIN_PAGE_NAME = "活动签到"
+SIGNIN_RULES_PAGE = "签到"
+SIGNIN_VERIFY_FRAMES = 2
+DEFAULT_SIGN_TITLE_TEXTS = ("活动签到", "开幕签到", "签到")
+DEFAULT_SIGN_ROW_TOLERANCE = 0.06
+DEFAULT_SIGN_VERIFY_TIMEOUT = 8.0
+DEFAULT_SIGN_VERIFY_POLL_SECONDS = 0.6
+DEFAULT_SIGN_ESC_SETTLE_SECONDS = 1.2
+DEFAULT_SIGN_MAX_EXIT_ESCAPES = 4
+DEFAULT_SIGN_CLAIM_SETTLE_SECONDS = 0.8
+DEFAULT_SIGN_UI_TIMEOUT = 15
+
+SIGNIN_EXTRA_DEFAULTS = {
+    "Sign Entry Texts": "",
+    "Sign Entry Point": "",
+    "Sign Entry Open Esc": False,
+    "Sign Page Title Texts": "活动签到,开幕签到,签到",
+    "Sign Done Text": sign_rules.DONE,
+    "Sign Ready Text": sign_rules.READY,
+    "Sign Wait Text": sign_rules.WAIT,
+    "Sign Cell Rects": "",
+    "Sign Row Tolerance": DEFAULT_SIGN_ROW_TOLERANCE,
+    "Sign Verify Timeout": DEFAULT_SIGN_VERIFY_TIMEOUT,
+    "Sign Verify Poll Seconds": DEFAULT_SIGN_VERIFY_POLL_SECONDS,
+    "Sign Esc Settle Seconds": DEFAULT_SIGN_ESC_SETTLE_SECONDS,
+    "Sign Max Exit Escapes": DEFAULT_SIGN_MAX_EXIT_ESCAPES,
+}
+
+SIGNIN_EXTRA_DESCRIPTIONS = {
+    "Sign Entry Texts": "主世界（或先按 ESC 后的菜单）里活动签到入口的 OCR 文案，多个用逗号分隔；必须唯一命中一个 OCR 框才点击；与 Sign Entry Point 至少配一个（默认空，不猜入口）",
+    "Sign Entry Point": "活动签到入口的兜底点击坐标（屏幕比例 x,y，如 0.85,0.30）；仅在没有命中 Sign Entry Texts 时使用；默认空拒绝点击",
+    "Sign Entry Open Esc": "定位活动入口前是否先按一次 ESC 打开菜单（默认 False；入口在主世界直接可见时不要打开）",
+    "Sign Page Title Texts": "签到页标题 OCR 文案（逗号分隔，默认 活动签到/开幕签到/签到，需实机校准）",
+    "Sign Done Text": "已领取格的 OCR 文案（默认 已领取，按实机页面文案校准）",
+    "Sign Ready Text": "待领取格的 OCR 文案（默认 待领取，按实机页面文案校准）",
+    "Sign Wait Text": "待签到格的 OCR 文案（默认 待签到，按实机页面文案校准）",
+    "Sign Cell Rects": "可选：7 格区域的屏幕比例矩形 x1,y1,x2,y2，按 01..07 顺序用 ; 分隔；空则按全屏 OCR 状态文案的 7 个框按行/列排序",
+    "Sign Claim Point": "可选：唯一「待领取」格的点击坐标覆盖（屏幕比例 x,y）；空则使用当帧该格 OCR 框中心",
+    "Sign Row Tolerance": "未配置 Sign Cell Rects 时按行聚类 OCR 框的纵向容差（帧高比例，默认 0.06）",
+    "Sign Verify Timeout": "点击后等待连续两帧回执的超时秒数（默认 8.0）",
+    "Sign Verify Poll Seconds": "点击后回执轮询间隔秒数（默认 0.6）",
+    "Sign Esc Settle Seconds": "按 ESC 后的等待秒数（入口菜单/退出页面，默认 1.2）",
+    "Sign Max Exit Escapes": "领取结束后最多按 ESC 退回主世界的次数（默认 4）",
+    "Claim Settle Seconds": "点击领取后等待画面回执的秒数（默认 0.8）",
+}
+
+
+class SignInFlowMixin:
+    """活动签到流程混入：只依赖 GameTaskBase 的取帧/OCR/click/输入守卫/账本/失败取证。"""
+
+    module_id = SIGNIN_MODULE_ID
+    title = SIGNIN_PAGE_NAME
+    config_key = SIGNIN_CONFIG_KEY
+    order = 20
+    evidence = EvidenceLevel.OFFLINE_VERIFIED
+    page_name = SIGNIN_PAGE_NAME
+    page_unavailable_reason = "活动签到入口、7 格页面布局与 OCR 文案尚未实机取证（仅离线假帧/假 OCR 验证，默认关闭）"
+
+    # ---------------- 配置读取 / 解析 ----------------
+
+    @staticmethod
+    def _signin_norm(text):
+        return "".join(str(text or "").split())
+
+    def _signin_cfg_text(self, key, default):
+        raw = self.config.get(key)
+        if raw is None or str(raw).strip() == "":
+            return self._signin_norm(default)
+        return self._signin_norm(raw)
+
+    def _signin_cfg_texts(self, key, default=()):
+        raw = self.config.get(key)
+        if raw is None or str(raw).strip() == "":
+            values = list(default or ())
+        else:
+            values = str(raw).replace("，", ",").split(",")
+        texts = []
+        for value in values:
+            text = self._signin_norm(value)
+            if text and text not in texts:
+                texts.append(text)
+        return tuple(texts)
+
+    def _signin_state_texts(self):
+        return (
+            self._signin_cfg_text("Sign Done Text", sign_rules.DONE),
+            self._signin_cfg_text("Sign Ready Text", sign_rules.READY),
+            self._signin_cfg_text("Sign Wait Text", sign_rules.WAIT),
+        )
+
+    @staticmethod
+    def _signin_parse_point(raw):
+        if raw is None:
+            return None
+        text = str(raw).strip().replace("，", ",")
+        if not text:
+            return None
+        parts = [part.strip() for part in text.split(",")]
+        if len(parts) != 2:
+            return None
+        try:
+            x = float(parts[0])
+            y = float(parts[1])
+        except ValueError:
+            return None
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            return None
+        return x, y
+
+    @staticmethod
+    def _signin_validate_point(value):
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            return None
+        try:
+            x, y = float(value[0]), float(value[1])
+        except (TypeError, ValueError):
+            return None
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            return None
+        return x, y
+
+    @staticmethod
+    def _signin_parse_rects(raw, expected_count):
+        text = str(raw or "").strip().replace("；", ";").replace("|", ";").replace("\n", ";")
+        if not text:
+            return None
+        parts = [part.strip() for part in text.split(";") if part.strip()]
+        if len(parts) != expected_count:
+            return None
+        rects = []
+        for part in parts:
+            fields = [field.strip() for field in part.replace("，", ",").split(",")]
+            if len(fields) != 4:
+                return None
+            try:
+                x1, y1, x2, y2 = (float(field) for field in fields)
+            except ValueError:
+                return None
+            if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+                return None
+            rects.append((x1, y1, x2, y2))
+        return tuple(rects)
+
+    def _signin_config_problem(self):
+        texts = self._signin_cfg_texts("Sign Entry Texts")
+        point_raw = str(self.config.get("Sign Entry Point") or "").strip()
+        point = self._signin_parse_point(point_raw)
+        if point_raw and point is None:
+            return "Sign Entry Point 格式非法（需屏幕比例 x,y）"
+        if not texts and point is None:
+            return "未配置活动签到入口（Sign Entry Texts / Sign Entry Point）"
+        done_text, ready_text, wait_text = self._signin_state_texts()
+        if not done_text or not ready_text or not wait_text:
+            return "签到状态文案未配置完整（Sign Done/Ready/Wait Text）"
+        if len({done_text, ready_text, wait_text}) != 3:
+            return "签到状态文案重复（Sign Done/Ready/Wait Text 需互不相同）"
+        cells_raw = str(self.config.get("Sign Cell Rects") or "").strip()
+        if cells_raw and self._signin_parse_rects(cells_raw, 7) is None:
+            return "Sign Cell Rects 格式非法（需 7 个 x1,y1,x2,y2 矩形，以 ; 分隔）"
+        claim_raw = str(self.config.get("Sign Claim Point") or "").strip()
+        if claim_raw and self._signin_parse_point(claim_raw) is None:
+            return "Sign Claim Point 格式非法（需屏幕比例 x,y）"
+        return ""
+
+    # ---------------- OCR 工具 ----------------
+
+    def _signin_ocr_boxes(self):
+        try:
+            boxes = self.ocr(log=False)
+        except TaskDisabledException:
+            raise
+        except Exception as exc:
+            self.log_info("[活动签到] OCR 失败: %s" % exc)
+            return []
+        return list(boxes or [])
+
+    def _signin_frame_size(self):
+        executor = getattr(self, "executor", None)
+        frame = getattr(executor, "frame", None)
+        shape = getattr(frame, "shape", None)
+        if shape is not None and len(shape) >= 2:
+            try:
+                width, height = int(shape[1]), int(shape[0])
+            except (TypeError, ValueError):
+                width, height = 0, 0
+            if width > 0 and height > 0:
+                return width, height
+        method = getattr(executor, "method", None)
+        try:
+            width = int(getattr(method, "width", 0) or 0)
+            height = int(getattr(method, "height", 0) or 0)
+            if width <= 0 or height <= 0:
+                width = int(getattr(self, "width", 0) or 0)
+                height = int(getattr(self, "height", 0) or 0)
+        except Exception:
+            return None
+        if width > 0 and height > 0:
+            return width, height
+        return None
+
+    @staticmethod
+    def _signin_box_center(box):
+        return float(box.x) + float(box.width) / 2.0, float(box.y) + float(box.height) / 2.0
+
+    def _signin_box_in_rect(self, box, rect, size):
+        cx, cy = self._signin_box_center(box)
+        rx = cx / float(size[0])
+        ry = cy / float(size[1])
+        x1, y1, x2, y2 = rect
+        return x1 <= rx <= x2 and y1 <= ry <= y2
+
+    def _signin_frame_stamp(self):
+        executor = getattr(self, "executor", None)
+        stamp = getattr(executor, "_last_frame_time", None)
+        if isinstance(stamp, (int, float)) and stamp > 0:
+            return float(stamp)
+        return time.monotonic()
+
+    def _signin_ratio_box(self, point, name):
+        size = POINT_BOX_SIZE
+        return self.box_of_screen(
+            point[0] - size / 2.0, point[1] - size / 2.0,
+            width=size, height=size, name=name)
+
+    def _signin_claim_settle(self):
+        return max(0.0, self._cfg_float("Claim Settle Seconds", DEFAULT_SIGN_CLAIM_SETTLE_SECONDS))
+
+    # ---------------- 页面识别 / 读数 ----------------
+
+    def _signin_state_map(self):
+        done_text, ready_text, wait_text = self._signin_state_texts()
+        if not done_text or not ready_text or not wait_text:
+            return None
+        if len({done_text, ready_text, wait_text}) != 3:
+            return None
+        return {
+            done_text: sign_rules.DONE,
+            ready_text: sign_rules.READY,
+            wait_text: sign_rules.WAIT,
+        }
+
+    def _signin_is_page(self):
+        boxes = self._signin_ocr_boxes()
+        if not boxes:
+            return False
+        title_texts = set(self._signin_cfg_texts("Sign Page Title Texts", DEFAULT_SIGN_TITLE_TEXTS))
+        state_map = self._signin_state_map()
+        if not title_texts or state_map is None:
+            return False
+        state_texts = set(state_map)
+        seen_title = False
+        seen_state = False
+        for box in boxes:
+            text = self._signin_norm(getattr(box, "name", ""))
+            if text in title_texts:
+                seen_title = True
+            if text in state_texts:
+                seen_state = True
+            if seen_title and seen_state:
+                return True
+        return False
+
+    def _signin_order_state_boxes(self, state_hits, size):
+        if len(state_hits) != 7:
+            return None
+        tolerance = max(0.0, self._cfg_float("Sign Row Tolerance", DEFAULT_SIGN_ROW_TOLERANCE))
+        tolerance_px = tolerance * size[1]
+        items = []
+        for box, state in state_hits:
+            cx, cy = self._signin_box_center(box)
+            items.append((cy, cx, box, state))
+        items.sort(key=lambda item: (item[0], item[1]))
+        rows = []
+        for item in items:
+            if not rows or abs(item[0] - rows[-1][0][0]) > tolerance_px:
+                rows.append([item])
+            else:
+                rows[-1].append(item)
+        ordered = []
+        for row in rows:
+            for item in sorted(row, key=lambda entry: entry[1]):
+                ordered.append((item[2], item[3]))
+        return ordered if len(ordered) == 7 else None
+
+    def read_view(self):
+        """读取签到页：标题 + 7 格状态；结构不完整/无尺寸返回空视图或 None，绝不猜。"""
+
+        boxes = self._signin_ocr_boxes()
+        if not boxes:
+            return None
+        size = self._signin_frame_size()
+        if size is None:
+            return None
+        title_texts = set(self._signin_cfg_texts("Sign Page Title Texts", DEFAULT_SIGN_TITLE_TEXTS))
+        state_map = self._signin_state_map()
+        if not title_texts or state_map is None:
+            return sign_rules.SignView()
+        normalized = []
+        for box in boxes:
+            text = self._signin_norm(getattr(box, "name", ""))
+            if text:
+                normalized.append((box, text))
+        title_ok = any(text in title_texts for _, text in normalized)
+        state_hits = [(box, state_map[text]) for box, text in normalized if text in state_map]
+        states = ()
+        ready_boxes = []
+        if title_ok and size is not None:
+            cells_raw = str(self.config.get("Sign Cell Rects") or "").strip()
+            if cells_raw:
+                rects = self._signin_parse_rects(cells_raw, 7)
+                ordered = None
+                if rects is not None:
+                    ordered = []
+                    for rect in rects:
+                        inside = [(box, state) for box, state in state_hits
+                                  if self._signin_box_in_rect(box, rect, size)]
+                        if len(inside) != 1:
+                            ordered = None
+                            break
+                        ordered.append(inside[0])
+                if ordered is not None and len(ordered) == 7:
+                    states = tuple(state for _, state in ordered)
+                    ready_boxes = [box for box, state in ordered if state == sign_rules.READY]
+            elif len(state_hits) == 7:
+                ordered = self._signin_order_state_boxes(state_hits, size)
+                if ordered is not None:
+                    states = tuple(state for _, state in ordered)
+                    ready_boxes = [box for box, state in ordered if state == sign_rules.READY]
+        claim_point = None
+        static_point = self._signin_parse_point(self.config.get("Sign Claim Point"))
+        if title_ok and len(states) == 7:
+            dynamic_point = None
+            if len(ready_boxes) == 1 and size is not None:
+                cx, cy = self._signin_box_center(ready_boxes[0])
+                dynamic_point = (cx / float(size[0]), cy / float(size[1]))
+            claim_point = static_point if static_point is not None else dynamic_point
+        return sign_rules.SignView(
+            page=SIGNIN_RULES_PAGE if title_ok else "",
+            states=states if title_ok else (),
+            claim_point=claim_point)
+
+    # ---------------- 规则映射（复用 sign_rules 纯函数） ----------------
+
+    def decide(self, view):
+        if view is None:
+            return "unknown"
+        return sign_rules.sign_decision(view)
+
+    def verify(self, before, after, action):
+        if action != "claim" or before is None or after is None:
+            return False
+        return sign_rules.sign_verified(before, after)
+
+    def point_key_for(self, action):
+        return "Sign Claim Point" if action == "claim" else None
+
+    def action_effect(self, action):
+        return "恰好唯一「待领取」格变为「已领取」，其余 6 格不变"
+
+    def _signin_claim_point(self, view):
+        static_point = self._signin_parse_point(self.config.get("Sign Claim Point"))
+        if static_point is not None:
+            return static_point
+        return self._signin_validate_point(getattr(view, "claim_point", None))
+
+    # ---------------- 入口 / 页面等待 ----------------
+
+    def _signin_find_entry_box(self, texts):
+        boxes = self._signin_ocr_boxes()
+        hits = []
+        for box in boxes:
+            text = self._signin_norm(getattr(box, "name", ""))
+            if any(entry in text for entry in texts):
+                hits.append(box)
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            self.log_info("[活动签到] 入口文案命中 %d 个 OCR 框（需唯一），拒绝点击" % len(hits))
+        return None
+
+    def _signin_wait_page(self, timeout=None):
+        wait = self._ui_timeout() if timeout is None else timeout
+        deadline = time.time() + max(0.0, float(wait))
+        while True:
+            self._foreground_frame()
+            if self._signin_is_page():
+                return True
+            if time.time() >= deadline:
+                return False
+            self._safe_sleep(1)
+
+    def _signin_open_page(self):
+        texts = self._signin_cfg_texts("Sign Entry Texts")
+        point = self._signin_parse_point(self.config.get("Sign Entry Point"))
+        settle = max(0.0, self._cfg_float("Sign Esc Settle Seconds", DEFAULT_SIGN_ESC_SETTLE_SECONDS))
+        if self._cfg_bool("Sign Entry Open Esc", False):
+            self._ensure_foreground()
+            self.log_info("[活动签到] 按 ESC 打开入口菜单")
+            self.send_key("esc", after_sleep=settle)
+        target = None
+        if texts:
+            deadline = time.time() + max(0.0, float(self._ui_timeout()))
+            while True:
+                self._foreground_frame()
+                target = self._signin_find_entry_box(texts)
+                if target is not None:
+                    break
+                if time.time() >= deadline:
+                    break
+                self._safe_sleep(1)
+        if target is None and point is not None:
+            target = self._signin_ratio_box(point, "signin_entry")
+        if target is None:
+            self._fail_with_evidence(
+                "未识别到活动签到入口（Sign Entry Texts / Sign Entry Point 未命中或命中不唯一）",
+                "signin_entry_not_found")
+        self.log_info("[活动签到] 点击活动签到入口: %s" % getattr(target, "name", target))
+        self._ensure_foreground()
+        self.click(target, after_sleep=self._signin_claim_settle())
+        if not self._signin_wait_page():
+            self._fail_with_evidence(
+                "点击活动签到入口后未进入活动签到页（未识别到标题文案与状态文案）",
+                "signin_page_failed")
+        self.log_info("[活动签到] 已进入活动签到页")
+
+    def _signin_leave_to_main_world(self, screenshot_name="signin_return_main_world_failed"):
+        if not self._main_world_features():
+            self.log_info("[活动签到] 未配置 Main World Features，跳过返回主世界确认")
+            return True
+        if self._wait_main_world(1):
+            self.log_info("[活动签到] 已确认在主世界")
+            return True
+        settle = max(0.0, self._cfg_float("Sign Esc Settle Seconds", DEFAULT_SIGN_ESC_SETTLE_SECONDS))
+        max_escapes = max(1, self._cfg_int("Sign Max Exit Escapes", DEFAULT_SIGN_MAX_EXIT_ESCAPES))
+        for attempt in range(1, max_escapes + 1):
+            self._ensure_foreground()
+            self.log_info("[活动签到] 按 ESC 退出活动签到页/菜单（第 %d/%d 次）" % (attempt, max_escapes))
+            self.send_key("esc", after_sleep=settle)
+            if self._wait_main_world(self._ui_timeout()):
+                self.log_info("[活动签到] 已确认回到主世界")
+                return True
+        self._fail_with_evidence(
+            "活动签到结束后未能确认回到主世界（主世界 HUD 特征未全部命中）", screenshot_name)
+
+    # ---------------- 结果 / 主流程 ----------------
+
+    def _signin_result(self, status, note, **fields):
+        """构造 ModuleResult；不依赖宿主是否有 module_id/evidence 属性（便于混入一条龙）。"""
+
+        return ModuleResult(
+            module_id=SIGNIN_MODULE_ID,
+            status=status,
+            title=SIGNIN_PAGE_NAME,
+            evidence=getattr(self, "evidence", EvidenceLevel.OFFLINE_VERIFIED),
+            note=note,
+            **fields)
+
+    def _signin_note_result(self, status, note, **fields):
+        self.log_info("[活动签到] %s" % note)
+        return self._signin_result(status, note, **fields)
+
+    def _signin_verify_two_frames(self, before, gate):
+        """点击后轮询新帧：连续 SIGNIN_VERIFY_FRAMES 帧通过 sign_verified 才算回执。"""
+
+        timeout = max(0.0, self._cfg_float("Sign Verify Timeout", DEFAULT_SIGN_VERIFY_TIMEOUT))
+        poll = max(0.0, self._cfg_float("Sign Verify Poll Seconds", DEFAULT_SIGN_VERIFY_POLL_SECONDS))
+        deadline = time.time() + timeout
+        hits = 0
+        fresh_seen = False
+        saw_view = False
+        while True:
+            self._foreground_frame()
+            try:
+                gate.accept(self._signin_frame_stamp())
+                fresh_seen = True
+            except StaleFrameError:
+                view = None
+            else:
+                view = self.read_view()
+                if view is not None:
+                    saw_view = True
+                if view is not None and self.verify(before, view, "claim"):
+                    hits += 1
+                    if hits >= SIGNIN_VERIFY_FRAMES:
+                        return view, ""
+                else:
+                    hits = 0
+            if time.time() >= deadline:
+                if not fresh_seen:
+                    return None, "stale_frame"
+                if not saw_view:
+                    return None, "after_view_missing"
+                return None, "verify_failed"
+            if poll > 0:
+                self._safe_sleep(poll)
+
+    def run_signin_flow(self, context=None, *, keep_menu=False, respect_enable_flag=True):
+        """活动签到主流程：返回 ModuleResult；未启用/未配置不发送任何输入。"""
+
+        del keep_menu
+        if not is_admin():
+            raise TaskDisabledException(
+                "游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
+        if respect_enable_flag and not self._cfg_bool(SIGNIN_CONFIG_KEY, False):
+            return self._signin_note_result(
+                ModuleStatus.SKIPPED, "未启用（%s=False），跳过" % SIGNIN_CONFIG_KEY)
+        journal = getattr(context, "journal", None)
+        try:
+            if journal is not None:
+                journal.assert_clear()
+            else:
+                self._assert_claim_journal_clear()
+        except PendingOperationError as exc:
+            raise TaskDisabledException(
+                "%s 请人工核对到账后清理待核验记录再运行。" % exc) from exc
+        problem = self._signin_config_problem()
+        if problem:
+            return self._signin_note_result(
+                ModuleStatus.NOT_IMPLEMENTED, "%s，未发送输入" % problem)
+
+        self._attach_game()
+        self._ensure_main_world(SIGNIN_PAGE_NAME, "signin_not_main_world")
+        self._signin_open_page()
+        gate = FrameGate()
+        self._foreground_frame()
+        try:
+            gate.accept(self._signin_frame_stamp())
+        except StaleFrameError:
+            self._signin_leave_to_main_world()
+            return self._signin_note_result(
+                ModuleStatus.UNCONFIRMED, "取不到有效页面帧时间戳，未发送输入",
+                returned_home=True)
+        before = self.read_view()
+        if before is None:
+            self._signin_leave_to_main_world()
+            return self._signin_note_result(
+                ModuleStatus.UNCONFIRMED, "活动签到页读数缺失/不完整，未发送输入",
+                returned_home=True)
+        action = self.decide(before)
+        if action in (None, "", "skip"):
+            self._signin_leave_to_main_world()
+            return self._signin_note_result(
+                ModuleStatus.SKIPPED, "7 格签到无可领格（skip），未发送输入",
+                returned_home=True)
+        if action != "claim":
+            self._signin_leave_to_main_world()
+            return self._signin_note_result(
+                ModuleStatus.UNCONFIRMED, "7 格签到状态证据不足/冲突（unknown），未发送输入",
+                returned_home=True)
+        point = self._signin_claim_point(before)
+        if point is None:
+            self._signin_leave_to_main_world()
+            return self._signin_note_result(
+                ModuleStatus.NOT_IMPLEMENTED,
+                "页面读数未给出唯一「待领取」格坐标且未配置 Sign Claim Point，拒绝点击",
+                returned_home=True)
+
+        target_key = "signin_claim@%.4f,%.4f" % (point[0], point[1])
+        token = self._begin_claim(
+            SIGNIN_MODULE_ID, "claim", SIGNIN_PAGE_NAME, target_key, self.action_effect("claim"))
+        settle = self._signin_claim_settle()
+        try:
+            self._ensure_foreground()
+            box = self._signin_ratio_box(point, "signin_claim")
+            self.log_info("[活动签到] 点击唯一「待领取」格: %.4f,%.4f" % (point[0], point[1]))
+            self.click(box, after_sleep=settle)
+        except TaskDisabledException:
+            self._mark_claim_uncertain(token, "点击「待领取」格时任务停止或输入被拒绝")
+            raise
+        except Exception as exc:
+            self._mark_claim_uncertain(token, "点击「待领取」格过程中异常: %s" % exc)
+            raise
+        after, reason = self._signin_verify_two_frames(before, gate)
+        if after is None:
+            self._mark_claim_uncertain(token, "点击「待领取」格后未取得连续两帧合规回执: %s" % reason)
+            code = "signin_stale_frame" if reason == "stale_frame" else "signin_verify_failed"
+            self._fail_with_evidence(
+                "活动签到：点击唯一「待领取」格后未能连续 %d 帧核对到该格变为「已领取」（%s）"
+                % (SIGNIN_VERIFY_FRAMES, reason), code)
+        self._confirm_claim(
+            token,
+            "点击唯一「待领取」格后连续 %d 帧核对：该格变为「已领取」，其余 6 格不变"
+            % SIGNIN_VERIFY_FRAMES)
+        self.log_info("[活动签到] 领取回执核验通过（连续 %d 帧），已清除待核验记录" % SIGNIN_VERIFY_FRAMES)
+        self._signin_leave_to_main_world()
+        return self._signin_result(
+            ModuleStatus.COMPLETED, "claim 已执行且连续两帧回执核验通过",
+            actions=1, verified_actions=1, returned_home=True)
+
+    def run_module(self, context=None, *, keep_menu=False):
+        return self.run_signin_flow(context=context, keep_menu=keep_menu)
+
+
+class SignInTask(SignInFlowMixin, SignInFlowTask):
+    """活动签到任务（离线验证版；默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
+
+    继承 SignInFlowTask 的骨架默认配置与规则映射接口；配置键「启用活动签到」与骨架共用，
+    但本类类名不同（configs/SignInTask.json 独立）；实机取证前不要放开任务页或上调 evidence。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        apply_task_ui(
+            self,
+            name="活动签到",
+            description="活动签到 7 格领奖（未实机）",
+            icon="calendar",
+            group="日常",
+        )
+        self.default_config.update(dict(SIGNIN_EXTRA_DEFAULTS))
+        self.config_description.update(dict(SIGNIN_EXTRA_DESCRIPTIONS))
+        self.visible = False
+
+    def run(self):
+        result = self.run_module()
+        self.log_info("[活动签到] 执行结果: %s %s" % (result.status.value, result.note))
+        return result
+

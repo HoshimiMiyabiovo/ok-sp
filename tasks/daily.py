@@ -12,9 +12,11 @@
 - 领取后的界面还没有实机截图：用 OCR 的「领取」数量减少验证生效；验证不过就保存截图 +
   全量 OCR 并报错，不放宽口径凑成功。
 - 邮箱领取默认跟着日常一起做（`Claim Mail` 默认 True），关掉就只做待办事项。
+
+结构：流程方法收在 `TodoDailyFlowMixin`，`TodoDailyTask` 是独立调试壳（任务页隐藏）；
+「一条龙」（tasks/one_dragon.py）复用同一个混入，日常入口统一走一条龙的 `Run Todo Daily` 开关。
 """
 
-import re
 import time
 
 from ok import TaskDisabledException
@@ -22,6 +24,7 @@ from ok.util.process import is_admin
 
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
 from tasks.mail import CLAIM_WAIT_SEC, MAIL_ICON_X, MAIL_ICON_Y, MailClaimMixin
+from tasks.task_ui import apply_task_ui
 
 # 实机 ESC 菜单（ok_templates/esc_menu.png）里入口文案；待办事项页左上标题也是同一文案
 ESC_MENU_ENTRY_TEXT = "待办事项"
@@ -34,77 +37,25 @@ UI_TIMEOUT = 15
 ESC_SETTLE_SEC = 1.5
 MAX_CLAIMS = 20
 
+TODO_DAILY_DEFAULT_CONFIG = {
+    "Main World Features": DEFAULT_MAIN_WORLD_FEATURES,
+    "Main World Threshold": 0.70,
+    "UI Timeout": UI_TIMEOUT,
+    "Max Claims": MAX_CLAIMS,
+    "Claim Mail": True,
+    "Claim Wait Seconds": CLAIM_WAIT_SEC,
+    "Require Claim Confirmation": False,
+    "Mail Icon X": MAIL_ICON_X,
+    "Mail Icon Y": MAIL_ICON_Y,
+}
 
-class TodoDailyTask(MailClaimMixin, GameTaskBase):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.name = "待办事项日常"
-        self.description = (
-            "主世界按 ESC → 待办事项 → 城中漫游页签 → 领取可见的「领取」奖励 → 退回主世界 → "
-            "邮箱领取（ESC → 邮件图标 →「领取全部」→ 退回主世界）；"
-            "「前往/进行中」与其他页签暂不处理"
-        )
-        self.default_config.update({
-            "Main World Features": DEFAULT_MAIN_WORLD_FEATURES,
-            "Main World Threshold": 0.70,
-            "UI Timeout": UI_TIMEOUT,
-            "Max Claims": MAX_CLAIMS,
-            "Claim Mail": True,
-            "Claim Wait Seconds": CLAIM_WAIT_SEC,
-            "Require Claim Confirmation": False,
-            "Mail Icon X": MAIL_ICON_X,
-            "Mail Icon Y": MAIL_ICON_Y,
-        })
 
-    def run(self):
-        if not is_admin():
-            raise TaskDisabledException(
-                "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
-        self._assert_claim_journal_clear()
-        self._attach_game()
-        self._ensure_main_world()
-        self._open_todo_page()
-        self._select_city_tab()
-        claimed = self._claim_visible_rewards()
-        self.log_info(f"待办事项领取完成，本次领取 {claimed} 项")
-        self._return_to_main_world()
-        if self._cfg_bool("Claim Mail", True):
-            self.log_info("继续邮箱领取：ESC → 右上邮件图标 →「领取全部」")
-            self._claim_mail_rewards()
-            self.log_info("邮箱领取完成")
-        else:
-            self.log_info("Claim Mail 已关闭，跳过邮箱领取")
+class TodoDailyFlowMixin:
+    """待办事项领取子流程：主世界 → ESC → 待办事项 → 城中漫游 → 领取 → 回主世界。"""
 
-    # ---------------- 主世界起点/收尾 ----------------
-
-    def _is_main_world(self):
-        features = self._main_world_features()
-        if not features:
-            return True
-        threshold = self._cfg_float("Main World Threshold", 0.70)
-        return all(self.find_one(name, threshold=threshold) for name in features)
-
-    def _wait_main_world(self, timeout):
-        deadline = time.time() + timeout
-        while True:
-            self._foreground_frame()
-            if self._is_main_world():
-                return True
-            if time.time() >= deadline:
-                return False
-            self._safe_sleep(1)
-
-    def _ensure_main_world(self):
-        features = self._main_world_features()
-        if not features:
-            self.log_info("未配置 Main World Features，跳过主世界检查")
-            return
-        if self._wait_main_world(self._ui_timeout()):
-            self.log_info("已确认在主世界，开始待办事项日常")
-            return
-        self._fail_with_evidence(
-            "待办事项日常必须从主世界开始，但未同时命中主世界 HUD 特征"
-            f"（{', '.join(features)}）；请先回到主世界再运行", "daily_not_main_world")
+    def _ensure_main_world(self, task_label="待办事项日常", screenshot_name="daily_not_main_world"):
+        # 保留旧默认参数（待办事项日常的报错截图名/文案），显式传参时原样透传
+        return super()._ensure_main_world(task_label, screenshot_name)
 
     def _return_to_main_world(self):
         if not self._main_world_features():
@@ -225,28 +176,36 @@ class TodoDailyTask(MailClaimMixin, GameTaskBase):
                 return False
             self._safe_sleep(1)
 
-    # ---------------- 通用工具 ----------------
 
-    def _ui_timeout(self):
-        return self._cfg_int("UI Timeout", UI_TIMEOUT)
+class TodoDailyTask(TodoDailyFlowMixin, MailClaimMixin, GameTaskBase):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        apply_task_ui(
+            self,
+            name="待办事项日常",
+            description="待办领取 + 邮箱领取全部",
+            icon="tasks",
+            group="日常",
+        )
+        self.default_config.update(dict(TODO_DAILY_DEFAULT_CONFIG))
+        # 任务页唯一日常入口是「一条龙」；本类保留为子流程调试壳
+        self.visible = False
 
-    def _wait_text_box(self, text, timeout=None):
-        deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
-        while True:
-            self._foreground_frame()
-            boxes = self._find_boxes(text)
-            if boxes:
-                return boxes[0]
-            if time.time() >= deadline:
-                return None
-            self._safe_sleep(1)
-
-    def _find_boxes(self, text):
-        return self.ocr(match=self._text_pattern(text), log=False)
-
-    @staticmethod
-    def _text_pattern(text):
-        # 与启动链路一致：OCR 可能在字间带上空格，按字符拆开、字符间允许空白
-        chars = [re.escape(char) for char in text if not char.isspace()]
-        body = r"\s*".join(chars)
-        return re.compile(r"^\s*" + body + r"\s*$")
+    def run(self):
+        if not is_admin():
+            raise TaskDisabledException(
+                "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
+        self._assert_claim_journal_clear()
+        self._attach_game()
+        self._ensure_main_world()
+        self._open_todo_page()
+        self._select_city_tab()
+        claimed = self._claim_visible_rewards()
+        self.log_info(f"待办事项领取完成，本次领取 {claimed} 项")
+        self._return_to_main_world()
+        if self._cfg_bool("Claim Mail", True):
+            self.log_info("继续邮箱领取：ESC → 右上邮件图标 →「领取全部」")
+            self._claim_mail_rewards()
+            self.log_info("邮箱领取完成")
+        else:
+            self.log_info("Claim Mail 已关闭，跳过邮箱领取")
