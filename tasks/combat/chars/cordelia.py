@@ -30,13 +30,16 @@ class Cordelia(BaseChar):
     def do_perform(self):
         start = time.time()
         self.check_combat()
+        buff_applied = False
         # Q：绝技；电锯速度窗口前置
         if self.time_left(start) > 0:
-            self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+            if self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT):
+                buff_applied = True
             self.sleep(0.1)
         # 长按 E：电锯切锯 1~2s 叠电锯速度
         if self.time_left(start) > 0 and self.skill_available():
-            self.hold_skill(self.CHARGED_SKILL_DURATION)
+            if self.hold_skill(self.CHARGED_SKILL_DURATION):
+                buff_applied = True
         # 普攻 4 段
         for _ in range(self.NORMAL_ATTACK_HITS):
             if self.time_left(start) <= 0:
@@ -54,4 +57,6 @@ class Cordelia(BaseChar):
             self.heavy_attack(self.HEAVY_ATTACK_DURATION)
         if self.time_left(start) > 0:
             self.continues_normal_attack(0.15, interval=self.NORMAL_ATTACK_INTERVAL)
+        if buff_applied:
+            self.mark_buff_applied()
         self.switch_next_char()

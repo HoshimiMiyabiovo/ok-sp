@@ -203,7 +203,7 @@ class MailClaimMixin:
     """邮箱领取子流程：主世界 → ESC 菜单 → 邮件图标 → 领取全部 → 回主世界。
 
     宿主类需要提供 GameTaskBase 的公共工具（前台/取帧/点击/OCR/失败取证/配置读取），
-    TodoDailyTask 与 MailDailyTask 都满足。
+    OneDragonTask、TodoDailyTask 与 MailDailyTask 均满足。
     """
 
     def _claim_mail_rewards(self):
@@ -533,7 +533,7 @@ class MailDailyTask(MailClaimMixin, GameTaskBase):
         # 多状态（亮起/灰置/未知）默认关闭：保持既有调用接口与默认行为兼容
         self.default_config.update(MAIL_STATE_DEFAULTS)
         self.config_description.update(MAIL_STATE_CONFIG_DESCRIPTION)
-        # 任务页唯一日常入口是「一条龙」；本类保留为子流程调试壳（一条龙用 Claim Mail 开关）
+        # 日常执行统一走「一条龙」的「邮箱领取」开关（兼容旧 Claim Mail）；本类保留为子流程调试壳
         self.visible = False
 
     def run(self):

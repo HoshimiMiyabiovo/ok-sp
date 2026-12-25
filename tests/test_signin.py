@@ -259,7 +259,9 @@ class SignInTaskDefaultsTest(unittest.TestCase):
         self.assertTrue(task.verify(before, after, "claim"))
         self.assertFalse(task.verify(before, before, "claim"))
         self.assertFalse(task.verify(before, after, "other"))
-        self.assertEqual(task.action_effect("claim"), "恰好唯一「待领取」格变为「已领取」，其余 6 格不变")
+        self.assertEqual(task.action_effect("claim"), "所有「待领取」格变为「已领取」，其余「已领取/待签到」格不变")
+        strict = FakeSignInTask(config={"Sign Multi Ready": False})
+        self.assertEqual(strict.action_effect("claim"), "恰好唯一「待领取」格变为「已领取」，其余 6 格不变")
 
 
 class SignInReadViewTest(unittest.TestCase):

@@ -4,11 +4,13 @@
 > 目的：为 ok-sp 自动战斗角色轴（`tasks/combat/`）积累可落地的输出流程资料。
 > 注意：本文是**网络攻略整理 + 交叉验证**，不是实机数帧结论；数值、阈值、键位在写入角色轴前仍须实机校准。
 >
-> 落地状态（2026-12-17）：侦探（女）/劳伦/阿芙/考狄莱 四个角色已按实机 1080p 队伍轮盘头像注册并写入
-> `tasks/combat/chars/`（Detective / Lorin / Afu / Cordelia）。因资源条、技能 CD、处决/化解提示读屏尚未
-> 实机校准，角色轴里的 E/Q/F/化解动作全部经 `action_available()` 门控（默认 False 不发键），
-> 循环只用 `click_skill`/`hold_skill`/`click_ultimate`/`try_execute`/`parry`/`continues_normal_attack`/
-> `heavy_attack`/`switch_next_char` 等封装，待读屏定标后再按下面资源阈值细化。
+> 落地状态（2026-12-24 更新）：侦探（女）/劳伦/阿芙/考狄莱/馨西亚二世/法索共 **6 个角色**已按实机
+> 1080p 队伍轮盘头像注册并写入 `tasks/combat/chars/`（Detective / Lorin / Afu / Cordelia / CynthiaII /
+> Firtho）。当前实机定标的读屏包括：侦探 6 格子弹计数（`get_player_ammo_count`）与满弹/满能量条
+> （`is_player_ammo_full` / `is_player_energy_full`）、处决提示（`is_execute_prompt_visible`）、
+> 红黄闪光视觉 + 提示音反应；动作门控为 E/Q 按 `Assumed Actions`（默认 `skill,ultimate`）盲发带冷却、
+> F 仅在识别到处决提示且冷却结束时按、侦探强化长按 E 仅由满能量条门控（`require_available=False`）。
+> 技能 CD、其余角色专属资源条与切换槽数值尚未实机定标。
 
 ## 0. 结论先说
 
@@ -249,13 +251,13 @@
 1. **先做 1~2 个角色轴验证闭环**：建议侦探（免费主 C、逻辑最标准）和灰姑娘（限定主 C、爆发窗口明确）。先确认读屏能稳定识别：当前角色、弹药/势能/热能等资源条、技能是否可用、切人能量（液滴/水滴）、敌人眩晕条。
 2. **现有 `BaseChar` 能力缺口**：
    - 已有 `click()`（普攻）、`heavy_attack(duration)`（长按左键）、`click_skill()`（E 短按）、`click_ultimate()`（Q）、`dodge()`、`parry()`（右键）、`switch_*`。
-   - **长按 E** 已封装为 `hold_skill(duration)`（执行 `BaseCombatTask.hold_action_key("skill", duration)`，先用 `skill_available()` 判定，技能不可用时不发键并返回 False；键盘键走 `send_key(down_time=...)`，鼠标键退回点按）。
-   - **F 处决** 已封装为 `execute()`：`Combat Hotkey` 新增 `Execute Key` 默认 `f`，执行 `BaseCombatTask.send_action_key("execute")`，缺键配置时不发键并告警；`Extra Key` 仍为未取证的占位 `r`。实机时仍需确认处决提示窗口与长按 E 的按住时长。
+   - **长按 E** 已封装为 `hold_skill(duration=1.0, require_available=True)`（执行 `BaseCombatTask.hold_action_key("skill", duration)`，默认按 `skill_available()` 判定，侦探强化长 E 传 `require_available=False` 仅按满能量门控；键盘键走 `send_key_down → combat_sleep(duration)` 30fps 轮询闪光 `→ finally: send_key_up`，离线桩缺 down/up 时回退 `send_key(down_time=...)`，鼠标键退回点按）。
+   - **F 处决** 已封装为 `execute()` / `try_execute()`：全局设置页「战斗按键」（兼容旧 `Combat Hotkey`）的「处决按键」（`Execute Key`）默认 `f`，执行前经 `action_available("execute")` 门控（仅在 `is_execute_prompt_visible()` 命中 F 键帽 + 红白圆环且不在发键冷却时发键，不再盲发）；`Extra Key` 仍为未取证的占位 `r`（已不在 UI 暴露）。
    - 「切人触发奇袭」不是单独按键：如果读屏发现切人能量满，切人本身就会触发；轴设计要把这个 QTE 的伤害/回弹/资源收益算进去。
    - 大量角色的 buff 持续 40~50s，适合给 `BaseChar.buff_time` 设 40~50 并做「buff 快到期回场续」的轮转；不要用默认 14s 一刀切。
    - 需要支持「在长动画中切走，动作在后台完成」的 Quick-Swap 语义：切人后不要立刻打断当前动作，至少要等该段完成再发下一键。
 3. **简化模式路线**：如果实机确认 Casual Mode 可用，可评估「长按左键自动连招 + 自动切人 + 只处理黄/红提示」的轻量方案；已知代价是伤害约 92%（-8%）、基础训练禁用、设置→战斗→玩法模式；这与手动角色轴不冲突，但需先确认是否允许在 ACE 保护进程内使用（按 AGENTS.md 仍需使用者单独确认）。
-4. **当前落地范围**：已用实机 1080p 队伍轮盘帧（`ok_templates/party_hud.png` 等）标定四个头像模板与四槽位比例，`tasks/combat/characters.py` 注册侦探（女）/劳伦/阿芙/考狄莱并写入首版角色轴；技能 CD、资源条、处决/化解提示与切换槽读屏尚未定标，`AutoCombatTask` 仍默认关闭，不要把这些首版输出轴当作已实机验证。
+4. **当前落地范围**：已用实机 1080p 队伍轮盘帧（`ok_templates/party_hud.png`、`party_hud_firtho.png` 等）标定 **6 个头像模板**与四槽位比例，`tasks/combat/characters.py` 注册侦探（女）/劳伦/阿芙/考狄莱/馨西亚二世/法索并写入首版角色轴；侦探子弹/满能量条、处决提示与红黄闪光（视觉+提示音）已定标接入，技能 CD、其余角色专属资源条与切换槽数值仍未定标，`AutoCombatTask` 仍默认关闭。
 
 ## 7. 待实机核实与版本冲突清单
 

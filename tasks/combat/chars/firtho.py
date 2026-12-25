@@ -28,15 +28,20 @@ class Firtho(BaseChar):
     def do_perform(self):
         start = time.time()
         self.check_combat()
+        buff_applied = False
         # Q：绝技前置
         if self.time_left(start) > 0:
-            self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+            if self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT):
+                buff_applied = True
             self.sleep(0.1)
         # 核心：完整长按 E，技能结束后挂全队持续回血与血清增攻
         if self.time_left(start) > 0 and self.skill_available():
-            self.hold_skill(self.CHARGED_SKILL_DURATION)
+            if self.hold_skill(self.CHARGED_SKILL_DURATION):
+                buff_applied = True
         # 处决提示出现时按 F，短普攻收尾后立刻交棒
         if self.time_left(start) > 0:
             self.try_execute()
             self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
+        if buff_applied:
+            self.mark_buff_applied()
         self.switch_next_char()

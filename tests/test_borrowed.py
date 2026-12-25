@@ -144,6 +144,38 @@ class EstateRulesTest(unittest.TestCase):
                           milestone_ready=False, cooldown=60)
         self.assertTrue(verified_income(before, extra, allow_single_column_extra=True))
 
+    def test_verified_income_allows_bounded_preview_lag_overshoot(self):
+        # 2026-12-21 实机：rate=+9/分钟，预览 16,588，点击后实际 +16,591（多 3）
+        before = self.base(balance=(41744, 61000), amount=(16588, 0), rate=(9, 0),
+                           milestone=(100, 10000), milestone_ready=False)
+        after = self.base(balance=(58335, 61000), amount=(0, 0), rate=(9, 0),
+                          milestone=(100, 10000), milestone_ready=False,
+                          available=False, cooldown=299)
+        self.assertFalse(verified_income(before, after))
+        self.assertTrue(verified_income(before, after, allow_single_column_extra=True))
+        # 多出超过该栏 1 分钟收益（9）不放行
+        too_much = self.base(balance=(41744 + 16588 + 10, 61000), amount=(0, 0), rate=(9, 0),
+                             milestone=(100, 10000), milestone_ready=False,
+                             available=False, cooldown=299)
+        self.assertFalse(verified_income(before, too_much, allow_single_column_extra=True))
+        # 少于预览（少 1）不放行
+        short = self.base(balance=(41744 + 16588 - 1, 61000), amount=(0, 0), rate=(9, 0),
+                          milestone=(100, 10000), milestone_ready=False,
+                          available=False, cooldown=299)
+        self.assertFalse(verified_income(before, short, allow_single_column_extra=True))
+        # 两栏都多出不放行
+        two_cols = self.base(balance=(58335, 61002), amount=(0, 0), rate=(9, 0),
+                             milestone=(100, 10000), milestone_ready=False,
+                             available=False, cooldown=299)
+        self.assertFalse(verified_income(before, two_cols, allow_single_column_extra=True))
+        # 无收益速率栏多出不放行
+        zero_rate = self.base(balance=(41744 + 16588 + 2, 61000), amount=(0, 0), rate=(0, 0),
+                              milestone=(100, 10000), milestone_ready=False,
+                              available=False, cooldown=299)
+        before_zero = self.base(balance=(41744, 61000), amount=(16588, 0), rate=(0, 0),
+                                milestone=(100, 10000), milestone_ready=False)
+        self.assertFalse(verified_income(before_zero, zero_rate, allow_single_column_extra=True))
+
 
 class SignRulesTest(unittest.TestCase):
     def test_sign_state_machine(self):
@@ -163,6 +195,18 @@ class SignRulesTest(unittest.TestCase):
         after = SignView(page="签到", states=(DONE, DONE) + (WAIT,) * 5)
         self.assertTrue(sign_verified(before, after))
         self.assertFalse(sign_verified(before, before))
+
+    def test_sign_multi_ready_matches_live_14day_event(self):
+        # 2026-12-24 实机「十四日推演」：08–11 同时待领取，点 08 一次全部变已领取
+        before = SignView(page="签到", states=(READY,) * 4 + (WAIT,) * 3, claim_point=(0.56, 0.53))
+        after = SignView(page="签到", states=(DONE,) * 4 + (WAIT,) * 3)
+        self.assertEqual(sign_decision(before), "unknown")
+        self.assertEqual(sign_decision(before, allow_multi_ready=True), "claim")
+        self.assertFalse(sign_verified(before, after))
+        self.assertTrue(sign_verified(before, after, allow_multi_ready=True))
+        # 部分未领完（漏了 1 格）仍判 False
+        partial = SignView(page="签到", states=(DONE,) * 3 + (READY,) + (WAIT,) * 3)
+        self.assertFalse(sign_verified(before, partial, allow_multi_ready=True))
 
     def test_roam_gift(self):
         view = RoamView(page="城中漫游", points=85, ready_gifts=frozenset({20, 40, 60}),

@@ -185,6 +185,14 @@ class StrategyTest(unittest.TestCase):
         self.assertEqual(best["牌型"], "双发")
         self.assertEqual(best["分数"], 820)
 
+    def test_e_s_prefers_guaranteed_two_play_finish_over_discard(self):
+        st = self.st(disc=3, plays=2, enhanced=True, offline_eval=True, e_s=True,
+                     knowers=[{"id": "named", "name": "双射之冠"}])
+        action, idx, best = strategy.plan(score.parse("AM AR KM KR 2M 3M 4M 5R"), st, 1400)
+        self.assertEqual(action, "play")
+        self.assertEqual(idx, [1, 2])
+        self.assertEqual(best["牌型"], "成对")
+
     def test_two_play_finish_uses_disjoint_cards(self):
         st = self.st(disc=3, plays=2, knowers=[{"id": "named", "name": "双射之冠"}])
         cards_list = score.parse("AM AR KM KR 2M 3M 4M 5R")

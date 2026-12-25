@@ -4,7 +4,7 @@
 送到主窗口 toast / 托盘 / Headless 通知管理器）；发送失败时退回 `og.show_notification`；
 Windows 任务栏闪烁为可选参数，任何一步失败都安全降级为日志记录，绝不向调用方抛异常。
 
-消息发送前经 `tasks.privacy.scrub_text` 脱敏（UID / 长数字）。本模块只在崩溃/暂停/完成时调用，
+消息发送前经 `tasks.diagnostics.scrub_sensitive_text` 脱敏（路径/凭据/UID/长数字等）。本模块只在崩溃/暂停/完成时调用，
 不依赖真实窗口或输入，单测全部使用 mock。
 """
 

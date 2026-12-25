@@ -113,7 +113,7 @@ class MainWorldTest(unittest.TestCase):
         ocr.assert_called_once_with(log=False)
 
     def test_ensure_main_world_skips_when_features_empty(self):
-        task = FakeDaily()
+        task = FakeDaily({"Main World Features": ""})
         with mock.patch.object(task, "_wait_main_world") as wait:
             task._ensure_main_world()
         wait.assert_not_called()
@@ -290,7 +290,7 @@ class ReturnMainWorldTest(unittest.TestCase):
         shot.assert_called_once_with("daily_return_main_world_failed")
 
     def test_skips_when_features_empty(self):
-        task = FakeDaily()
+        task = FakeDaily({"Main World Features": ""})
         with mock.patch.object(task, "_wait_main_world") as wait, \
                 mock.patch.object(task, "send_key") as send_key:
             task._return_to_main_world()

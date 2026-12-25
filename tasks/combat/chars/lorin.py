@@ -27,29 +27,40 @@ class Lorin(BaseChar):
     def do_perform(self):
         start = time.time()
         self.check_combat()
+        buff_applied = False
         # Q：补战斗本能/全队增益
         if self.time_left(start) > 0:
-            self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+            if self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT):
+                buff_applied = True
             self.sleep(0.1)
         # 普攻攒街头经验
         self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
         # 短按 E：上勾拳（第 1 点战斗本能）
         instinct = 0
         if self.time_left(start) > 0:
-            instinct += int(self.click_skill(time_out=self.SKILL_TIMEOUT))
+            skill_ok = self.click_skill(time_out=self.SKILL_TIMEOUT)
+            instinct += int(skill_ok)
+            buff_applied = buff_applied or skill_ok
         # 再攒一次或 Q 补第 2 点战斗本能
         for _ in range(self.INSTINCT_BUILD_STEPS):
             if instinct >= 2 or self.time_left(start) <= 0:
                 break
             self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
             if self.time_left(start) > 0 and self.skill_available():
-                instinct += int(self.click_skill(time_out=self.SKILL_TIMEOUT))
+                skill_ok = self.click_skill(time_out=self.SKILL_TIMEOUT)
+                instinct += int(skill_ok)
+                buff_applied = buff_applied or skill_ok
             if instinct < 2 and self.time_left(start) > 0:
-                instinct += int(self.click_ultimate(time_out=0.25))
+                ult_ok = self.click_ultimate(time_out=0.25)
+                instinct += int(ult_ok)
+                buff_applied = buff_applied or ult_ok
         # 长按 E 重击（第 2 点战斗本能后）
         if self.time_left(start) > 0 and self.skill_available():
-            self.hold_skill(self.CHARGED_SKILL_DURATION)
+            if self.hold_skill(self.CHARGED_SKILL_DURATION):
+                buff_applied = True
         if self.time_left(start) > 0:
             self.try_execute()
             self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
+        if buff_applied:
+            self.mark_buff_applied()
         self.switch_next_char()

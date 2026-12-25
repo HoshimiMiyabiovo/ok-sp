@@ -5,7 +5,8 @@
   - 否则在还有弃牌次数且当前最高分明显不够时计算弃牌换牌（draw）；
   - `enhanced` / `offline_eval` 状态会启用两手收尾检测与整数计分。
 与原实现的差异：相对导入；`draw()` 的剩余牌堆读取 `st["allowed_suits"]`（默认 MRSF），
-供角色 06 的月/羽牌组使用；其余判定逻辑保持原样。
+供角色 06 的月/羽牌组使用；`plays == 2 and disc > 0` 且开启 `st["e_s"]` 时走 `two_play_finish`；
+其余判定逻辑保持原样。
 """
 
 import random
@@ -71,6 +72,10 @@ def plan(cards, st, need):
     score = best["分数"]
     if score >= need:
         return direct
+    if st.get("e_s") and plays == 2 and disc > 0:
+        finish = two_play_finish(choices, st, need, best)
+        if finish is not None:
+            return ("play", finish["位置"], finish)
     # 不要把能凑够目标分的成手牌浪费去弃牌。
     if disc and (plays == 1 or score < goal * .85 or (disc >= 3 and score < goal and score < 1000)):
         if plays > 1 and best["牌型"] in {"三二互证", "四家族", "族中秘闻"}:

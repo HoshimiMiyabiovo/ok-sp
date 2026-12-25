@@ -18,10 +18,8 @@ ok-script 3.0.13 的 GUI 预览/截图路径调研（离线读 `.venv/Lib/site-p
   处理器），并可选给 `Win32GdiOverlay` 注册自定义画笔；不修改任何任务/识别逻辑。
 - `redact_preview_frame_with_info` / `PreviewRedaction`：返回坐标与标签绘制结果，便于单测与取证。
 
-接线方式（由 lead 在 `config.py` 或启动处调用，本模块不修改配置文件）：
-  `from tasks.preview_privacy import install as install_preview_privacy`
-  在构造完 `config` 字典后调用 `install_preview_privacy(config)`（或直接把 `config["screenshot_processor"]`
-  设为 `redact_preview_frame`）；GUI 运行时若已有 overlay 再传 `overlay=...`，未实机验证。
+接线现状：已在 `config.py` 末尾调用 `install_preview_privacy(config)` 挂入 `screenshot_processor`
+（自动串联已有处理器）；GUI 运行时若已有 overlay 可再传 `overlay=...`（overlay 画笔未实机验证）。
 """
 
 from __future__ import annotations

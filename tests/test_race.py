@@ -730,15 +730,15 @@ class RaceTaskMetadataTest(unittest.TestCase):
         self.assertEqual(task.name, "皇家骑术竞技赛")
         self.assertTrue(task.description)
         self.assertTrue(task.icon)
-        self.assertEqual(task.group_name, "骨架")
+        self.assertEqual(task.group_name, "活动")
         # 2026-12-21：任务页可见（常驻触发任务/手动赛前页任务），默认开关仍关闭且未实机验证
         self.assertTrue(task.visible)
         self.assertFalse(task.default_config[RACE_ENABLE_KEY])
-        self.assertEqual(task.default_config["Race Track"], "白日大道教堂北区")
-        self.assertEqual(task.default_config["Race Laps"], 2)
-        self.assertEqual(task.default_config["Race Claim Count"], 0)
-        self.assertEqual(task.default_config["Race Restart Text"], "重新挑战")
-        self.assertEqual(task.default_config["Race Green Bar Region"], "")
+        self.assertEqual(task.default_config["赛道"], "白日大道教堂北区")
+        self.assertEqual(task.default_config["单场圈数"], 2)
+        self.assertEqual(task.default_config["领取奖励次数"], 0)
+        self.assertEqual(RACE_DEFAULT_CONFIG["Race Restart Text"], "重新挑战")
+        self.assertEqual(RACE_DEFAULT_CONFIG["Race Green Bar Region"], "")
         self.assertEqual(RoyalRaceFlowTask.evidence, EvidenceLevel.PLANNED)
 
 

@@ -7,7 +7,7 @@
 |---|---|---|
 | `score.py` | `score.py` | 仅保留纯逻辑函数（去掉命令行入口与 argparse）；语言/注释按本工程口径整理 |
 | `advise.py` | `advise.py` | 去掉 `load_state()` 读写 `state.json` 的文件 I/O，改为纯函数 `default_state()` |
-| `strategy.py` | `strategy.py` | 相对导入；`draw()` 的剩余牌堆支持 `allowed_suits` 状态项（角色 06 的月/羽牌组） |
+| `strategy.py` | `strategy.py` | 相对导入；`draw()` 的剩余牌堆支持 `allowed_suits`（角色 06 月/羽牌组）；`plays==2 and disc>0` 且开启 `e_s` 时接入 `two_play_finish` |
 | `market.py` | `market.py` | 相对导入；其余逻辑保持原样 |
 | `cards.json` | `cards.json` | 原样数据 |
 | `templates/*.png` | `templates/*.png` | 原样点数汉字模板（19 个 PNG，每个约 200-300 字节） |

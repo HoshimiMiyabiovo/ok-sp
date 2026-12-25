@@ -672,14 +672,13 @@ class QuestTaskMetadataTest(unittest.TestCase):
         self.assertTrue(task.visible)
         self.assertEqual(task.trigger_interval, 0.4)
         self.assertFalse(task.default_config["_enabled"])
-        self.assertFalse(task.default_config["Skip Story"])
-        self.assertTrue(task.default_config["Auto Advance"])
-        self.assertEqual(task.default_config["Click Cooldown (s)"], 1.0)
-        self.assertEqual(task.default_config["Match Threshold"], 0.8)
-        self.assertGreaterEqual(task.default_config["Confirm Observe Seconds"], 4.0)
-        for key in ("Skip Story", "Auto Advance", "Click Cooldown (s)", "Match Threshold",
-                    "Confirm Observe Seconds"):
+        self.assertTrue(task.default_config["自动推进对话"])
+        self.assertFalse(task.default_config["自动跳过剧情"])
+        self.assertEqual(task.default_config["点击间隔（秒）"], 1.0)
+        for key in ("自动推进对话", "自动跳过剧情", "点击间隔（秒）"):
             self.assertIn(key, task.config_description)
+        self.assertEqual(QUEST_DEFAULT_CONFIG["Match Threshold"], 0.8)
+        self.assertGreaterEqual(QUEST_DEFAULT_CONFIG["Confirm Observe Seconds"], 4.0)
         self.assertEqual(task.evidence.value, "offline")
         self.assertIn("未实机", task.evidence_note)
 

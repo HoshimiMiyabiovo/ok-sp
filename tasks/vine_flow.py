@@ -1,20 +1,20 @@
 """红藤秘弈（竞秘）自动流程：导航 → 选角/逐关 → 出牌/弃牌 → 商店 → 结算/领奖。
 
-**未实机验证（offline）**：本模块的页面文案、OCR 框解析、1920x1080 手牌几何与按钮位置来自
-公开说明/MIT 参考实现（Gloaming02/silverpalace-auto 的手牌几何与流程，Els00Qan/ok-sp 的行为文档），
-只经过离线合成帧/假 OCR 回归，**没有在实机红藤秘弈牌桌上验证过**：
+**证据状态**：2026-12-24 已提权实机取证导航/F 提示/主菜单/选角/选关（夹具 `ok_templates/vine_map/prompt/menu/stage_select.png`，
+确认进度为「已通关 0/8」8 个包厢难度 I–VIII，已导出模板 `vine_role_next` 并适配 `|红藤秘弈` 提示前缀）；
+**牌桌对局、手牌几何、商店与结算领奖尚未实机开局验证**（来自 MIT 参考实现与离线合成帧回归）：
 - 所有输入只走 `self.click` / `self.send_key` / `send_key_down/up`（GameTaskBase 输入守卫）；
 - 按钮一律用 `self.ocr` 找到的**精确文案框**点击，不写死屏幕坐标；
 - 手牌读取用 ok-script `self.find_one(..., template=点数模板)` + `self.ocr` 文本；
 - 页面/读数/选中状态任一无法确认 → `self._fail_with_evidence` 截图 + 全量 OCR 失败，不猜、不重试点击；
-- 默认关闭（`Run Vine Gambit=False`、`Claim Rewards=False`、`Max Claim Count=0`）；任务默认不在任务页显示，
-  整合接线（注册任务/一条龙开关）由 lead 按需完成。
+- 默认关闭（UI 键 `启用红藤秘弈=False`、`领取奖励=False`、`最多领取份数=0`，兼容旧英文键）；
+  `ScarletGambitFlowTask` 已注册在 `config.py`（`visible=False`）并接入 `OneDragonTask`「实验性活动项目」。
 
 流程（`VineFlowMixin`，宿主需提供 GameTaskBase 的公共工具）：
 1. 导航：主世界 ESC →「城中动向」→「万能事务」→「红藤秘弈」→「快速移动」→ W 小步靠近牌桌 →
    出现「F 红藤秘弈」提示后按 F（`Auto Navigate=True` 时执行）；
-2. 角色/关卡：读「已通关 x/3」与「挑战」→「开始竞秘」；逐关挑战在 x/3 满后点角色右箭头
-   （模板 `vine_role_next` 或配置 `Role Next Arrow Point`，都没有就拒绝点击）；
+2. 角色/关卡：读「已通关 x/8」（2026-12-24 实机确认为 8 个包厢 难度 I–VIII）与「挑战」→「开始竞秘」；逐关挑战在 x/8 满后点角色右箭头
+   （模板 `vine_role_next` 已从 `ok_templates/vine_menu.png` 导出，或配置 `Role Next Arrow Point`，都没有就拒绝点击）；
    跳过已满角色，遇到「未解锁/解锁条件」停止；重复当前关卡模式不切角色；
 3. 局内：回合开始横幅/失败统计页/教学弹窗（内幕交换）/回合胜利页只点 OCR 确认的继续按钮
    （找不到文字按钮才用 `Continue Point`，未配置就失败）；牌桌按读数（回合/我方/对方/剩余出牌/剩余弃牌/
@@ -47,6 +47,7 @@ from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
 from tasks.stamina import APPROACH_SETTLE_SEC, APPROACH_STEP_SEC, APPROACH_STEPS
 from tasks.task_ui import apply_task_ui
+from tasks.ui_config import merged_task_config, vine_config_to_runtime
 from tasks.vine import market
 
 VINE_STATE_DEFAULT_PATH = "configs/vine-match-state.json"
@@ -84,6 +85,9 @@ VINE_DEFAULT_CONFIG = {
     "UI Timeout": 15,
     "Only Advise": False,
     "Strategy": "classic",
+    "Allow Sell Knower": False,
+    "Sell Knower Min Gain": vine_rules.E_S_MIN_SELL_GAIN,
+    "Max Sells Per Run": vine_rules.E_S_MAX_SELLS_PER_RUN,
     "Progress Mode": "advance",
     "Target Role": "",
     "Auto Navigate": True,
@@ -91,6 +95,9 @@ VINE_DEFAULT_CONFIG = {
     "Max Retries": 5,
     "Claim Rewards": False,
     "Max Claim Count": 0,
+    "Claim Reward Multiplier": "1",
+    "Adjust Multiplier By Balance": True,
+    "Claim Reserve Stamina": 0,
     "Max Games": 1,
     "State File": VINE_STATE_DEFAULT_PATH,
     "Approach Step Seconds": APPROACH_STEP_SEC,
@@ -112,11 +119,17 @@ VINE_CONFIG_DESCRIPTION = {
         "只看建议模式（默认关闭）：不导航、不选牌、不点击任何按钮，只读取当前牌桌/商店并"
         "日志输出策略建议；即使开启也会立刻结束"),
     "Strategy": (
-        "打牌策略：classic=原版估分（MIT 原逻辑）、enhanced=增强推演、flush=同色优先；"
-        "角色 05/06 默认使用 flush 并把通用策略标为增强推演；流程只买白名单商品、不刷新商店"),
+        "打牌策略：classic=原版估分（MIT 原逻辑）、enhanced=增强推演、flush=同色优先、"
+        "e_s=E_s 新策略（启用两手收尾保护；14 回合满槽且另开 Allow Sell Knower 时才评估换卡）；"
+        "角色 05/06 默认使用 flush；流程只买白名单商品、不刷新商店"),
+    "Allow Sell Knower": (
+        "是否允许 E_s 策略在 14 回合关卡满槽时出售低权知情者换卡（默认关闭，不可撤销）；"
+        "需同时选择 Strategy=e_s 且弹窗核对非宿命/可出售才点击，否则绝不出售"),
+    "Sell Knower Min Gain": "E_s 换卡时新卡权重相对被卖知情者的最低净增量（默认 4）",
+    "Max Sells Per Run": "单局最多允许出售知情者的次数上限（默认 2）",
     "Progress Mode": (
-        "关卡模式：advance=逐关挑战（读已通关 x/3，满了点右箭头切下一角色）；"
-        "repeat=重复当前关卡（不切角色）；遇到未解锁角色一律停止"),
+        "关卡模式：advance=逐关挑战（读已通关 x/8，满了点右箭头切下一角色）；"
+        "repeat=重复当前关卡（不切角色）；遇到未解锁或全部遍历角色一律停止"),
     "Target Role": "角色编号 01-06（留空=自动识别角色页编号；识别不到时用通用策略）",
     "Auto Navigate": (
         "是否自动导航到牌桌（ESC→城中动向→万能事务→红藤秘弈→快速移动→靠近牌桌 F）；"
@@ -127,6 +140,12 @@ VINE_CONFIG_DESCRIPTION = {
     "Max Claim Count": (
         "本次运行最多领取几份奖励（默认 0=不领；每份消耗 5 行程；领奖前核对结算页行程余额，"
         "不足或读不到就不领；点「领取奖励」前写 ActionJournal 并核验回执）"),
+    "Claim Reward Multiplier": (
+        "领奖倍数：1=单倍（默认，向后兼容）、2=双倍、3=三倍、auto=按行程余额与剩余上限自动选最高可用档；"
+        "页面未识别到对应倍数按钮时不盲点高倍"),
+    "Adjust Multiplier By Balance": (
+        "余额/上限不足或页面缺少目标高倍按钮时是否自动降档（默认开）；关闭则严格跳过不降档"),
+    "Claim Reserve Stamina": "领奖时强制保留的最低行程余额（默认 0；扣除预留后不足则降档或跳过）",
     "Max Games": "本次运行最多结束几局（默认 1；含通关/失败退出；重试不重复计数）",
     "State File": "续局状态 JSON 路径（默认 configs/vine-match-state.json，记录知情者/等级/印章/已见牌）",
     "Approach Step Seconds": "靠近牌桌时每次 W 小步的按住秒数（默认 0.18）",
@@ -359,8 +378,13 @@ class VineFlowMixin:
             self._role_id = role_hint or ""
             self._state["in_progress"] = False
         self._retries = 0
+        self._total_retries = 0
+        self._roles_switched = 0
         self._claims_done = 0
+        self._stamina_spent = 0
         self._games_finished = 0
+        self._sells_done = int(self._state.get("sells_done") or 0)
+        self._sell_aborted = False
         self._last_action_sig = None
         self._won_wait = 0
         self._settled_sig = None
@@ -370,6 +394,8 @@ class VineFlowMixin:
             self._state, role_id=self._role_id or None, strategy=self._strategy_name())
         self._state["in_progress"] = True
         self._retries = 0
+        self._sells_done = 0
+        self._sell_aborted = False
         self._last_action_sig = None
         self._won_wait = 0
         self._settled_sig = None
@@ -414,7 +440,8 @@ class VineFlowMixin:
         width, height = size
         candidates = []
         for box in boxes:
-            name = self._compact(self._vine_box_text(box))
+            # 2026-12-24 实机 42_vine_pos1：牌图标边缘可能被 OCR 粘连成「|红藤秘弈」，剥离常见竖线/标点前缀
+            name = self._compact(self._vine_box_text(box)).lstrip("|丨｜!！•·")
             cx, cy = self._vine_box_center(box)
             if name == f"F{VINE_PROMPT_TEXT}" and cy >= 0.35 * height:
                 return box
@@ -491,10 +518,11 @@ class VineFlowMixin:
 
     # ---------------- 角色 / 关卡选择 ----------------
 
-    def _resolve_role_id(self, boxes, texts):
-        target = self._target_role()
-        if target:
-            return target
+    def _resolve_role_id(self, boxes, texts, *, allow_target=True, allow_saved=True):
+        if allow_target:
+            target = self._target_role()
+            if target:
+                return target
         for number in range(1, 7):
             feature = f"vine_role_{number:02d}"
             try:
@@ -512,8 +540,10 @@ class VineFlowMixin:
         parsed = vine_rules.parse_role_number(texts)
         if parsed:
             return parsed
-        saved = getattr(self, "_state", {}).get("role_id") if isinstance(getattr(self, "_state", None), dict) else ""
-        return vine_rules.role_profile(saved).role_id
+        if allow_saved:
+            saved = getattr(self, "_state", {}).get("role_id") if isinstance(getattr(self, "_state", None), dict) else ""
+            return vine_rules.role_profile(saved).role_id
+        return ""
 
     def _locate_role_arrow(self):
         """角色页右箭头：优先模板 vine_role_next/vine_role_arrow，其次配置比例点，都没有拒绝点击。"""
@@ -547,7 +577,7 @@ class VineFlowMixin:
             if any(word in joined for word in ROLE_LOCK_TEXTS):
                 return True
             progress = vine_rules.parse_progress(texts)
-            new_role = self._resolve_role_id(boxes, texts)
+            new_role = self._resolve_role_id(boxes, texts, allow_target=False, allow_saved=False)
             if progress is not None and (progress != (cleared, total)
                                          or (new_role and new_role != role_id)):
                 return True
@@ -581,25 +611,33 @@ class VineFlowMixin:
                        "vine_match_not_started")
 
     def _select_character_page(self):
-        """在角色页读「已通关 x/3」：满则切下一角色（跳过已满，锁定则停），未满则开局。"""
+        """在角色页读「已通关 x/8」：满则切下一角色（跳过已满，锁定/遍历完则停），未满则开局。"""
         boxes, texts, _page = self._wait_page(
             "character", self._ui_timeout(),
-            "未确认红藤秘弈角色选择页（未识别到「已通关 x/3」与「挑战/开始竞秘」）",
+            "未确认红藤秘弈角色选择页（未识别到「已通关 x/8」与「挑战/开始竞秘」）",
             "vine_character_page_missing")
         hops = 0
+        visited_full = set()
         while True:
             joined = "".join(texts)
             if any(word in joined for word in ROLE_LOCK_TEXTS):
                 raise VineStop("下一角色未解锁或角色已全部通关，停止")
             progress = vine_rules.parse_progress(texts)
             if progress is None:
-                self._fail_with_evidence("角色页未识别到「已通关 x/3」进度，未点击",
+                self._fail_with_evidence("角色页未识别到「已通关 x/8」进度，未点击",
                                          "vine_progress_unreadable")
             cleared, total = progress
-            role_id = self._resolve_role_id(boxes, texts)
+            role_id = self._resolve_role_id(
+                boxes, texts, allow_target=(hops == 0), allow_saved=(hops == 0))
+            if cleared >= total and role_id:
+                visited_full.add(role_id)
+            next_role = vine_rules.next_role_id(role_id)
             decision = vine_rules.decide_progress(
-                cleared, total, mode=self._progress_mode(), role_id=role_id)
+                cleared, total, mode=self._progress_mode(), role_id=role_id,
+                next_role=next_role, visited_full=visited_full)
             if decision.action == "stop":
+                if decision.locked:
+                    raise VineStop(decision.reason)
                 self._fail_with_evidence(f"角色/关卡选择无法继续：{decision.reason}",
                                          "vine_progress_invalid")
             if decision.action == "switch_role":
@@ -619,6 +657,7 @@ class VineFlowMixin:
                         self._fail_with_evidence(
                             "点击角色右箭头后画面未变化（进度/角色编号/锁定文案均未变）",
                             "vine_role_switch_failed")
+                self._roles_switched = int(getattr(self, "_roles_switched", 0)) + 1
                 _frame, boxes, texts = self._read_screen()
                 continue
             self._role_id = role_id
@@ -721,7 +760,7 @@ class VineFlowMixin:
                 last_detail = "低置信牌位: " + ", ".join(
                     f"#{c.index} {c.card} r={c.rank_conf:.2f} s={c.suit_conf:.2f}" for c in bad)
             elif cards is not None:
-                last_detail = f"识别张数 {len(cards)} 不在 8-12 范围"
+                last_detail = f"识别张数 {len(cards)} 不在 5-12 范围"
             if attempt < VINE_HAND_READ_RETRIES:
                 self._safe_sleep(0.8)
         self._fail_with_evidence(
@@ -1137,6 +1176,153 @@ class VineFlowMixin:
         y = int(round(float(offer.y) * sy))
         return Box(x - 4, y - 4, 8, 8, 1.0, f"vine_buy_{offer.name}")
 
+    def _find_knower_card_box(self, boxes, knower_name, size):
+        """定位商店界面已持有知情者卡（排除 4 个商品购买区，必须唯一精确匹配）。"""
+        target = self._compact(knower_name)
+        if not target:
+            return None
+        width, height = size or vine_rules.FRAME_SIZE
+        sx, sy = width / 1920.0, height / 1080.0
+        matches = []
+        for box in boxes or []:
+            if self._compact(self._vine_box_text(box)) != target:
+                continue
+            cx, cy = self._vine_box_center(box)
+            nx, ny = cx / sx, cy / sy
+            in_offer_slot = any(
+                gx - 300 <= nx <= gx + 90 and gy - 190 <= ny <= gy + 25
+                for gx, gy in vine_rules.SHOP_GRID
+            )
+            if not in_offer_slot:
+                matches.append(box)
+        return matches[0] if len(matches) == 1 else None
+
+    def _mark_knower_unsellable(self, name):
+        for card in self._state.get("knowers") or []:
+            if isinstance(card, dict) and card.get("name") == name:
+                card["fated"] = True
+                card["sellable"] = False
+                break
+        self._save_state()
+
+    def _wait_knower_sold(self, before_count, before_money, expected_price):
+        """点出售后轮询核对：知情者数量必须减 1，若已知售价则余额需对应增加。"""
+        size = self._vine_frame_size()
+        last = None
+        for attempt in range(VINE_SHOP_BALANCE_RETRIES):
+            self._safe_sleep(0.9 if attempt == 0 else 0.7)
+            _frame, boxes, _texts = self._read_screen()
+            view = vine_rules.parse_shop_view(boxes, size)
+            if view is None:
+                continue
+            last = view
+            count_ok = view.knower_count == before_count - 1
+            money_ok = True
+            if expected_price is not None and view.money is not None and before_money is not None:
+                money_ok = view.money >= before_money + int(expected_price)
+            elif expected_price is not None and view.money is None:
+                money_ok = False
+            if count_ok and money_ok:
+                return view
+        return last
+
+    def _try_sell_knower(self, boxes, view, decision):
+        """E_s 出售知情者核对流程：唯一卡框 → 弹窗核对非宿命/可卖 → 出售 → 核对槽位-1与余额。"""
+        size = self._vine_frame_size()
+        victim_name = decision.offer
+        if not view.count_known or view.knower_count is None or view.knower_count <= 0:
+            self.log_info("桌边服务：知情者计数不可见/为 0，放弃出售「%s」", victim_name)
+            self._sell_aborted = True
+            return False
+        card_box = self._find_knower_card_box(boxes, victim_name, size)
+        if card_box is None:
+            self.log_info("桌边服务：未唯一识别到已持有知情者「%s」卡框，不点击出售", victim_name)
+            self._sell_aborted = True
+            return False
+        before_count = int(view.knower_count)
+        before_money = int(view.money) if view.money is not None else None
+        self._click_box(card_box, f"知情者「{victim_name}」详情", 0.9)
+        _frame, detail_boxes, _detail_texts = self._read_screen()
+        info = vine_rules.parse_sell_dialog(detail_boxes, victim_name)
+        if info.sellable is not True:
+            self.log_info("桌边服务：出售核对未通过（%s），绝不点击出售", info.reason)
+            if info.sellable is False and info.name_matched:
+                self._mark_knower_unsellable(victim_name)
+            if info.cancel_button_text:
+                cancel_box = self._find_exact_box(detail_boxes, info.cancel_button_text)
+                if cancel_box is not None:
+                    self._click_box(cancel_box, "取消出售弹窗", 0.6)
+            self._sell_aborted = True
+            return False
+        sell_box = self._find_exact_box(detail_boxes, info.sell_button_text)
+        if sell_box is None:
+            self.log_info("桌边服务：出售弹窗未唯一定位到「%s」按钮，放弃出售", info.sell_button_text)
+            if info.cancel_button_text:
+                cancel_box = self._find_exact_box(detail_boxes, info.cancel_button_text)
+                if cancel_box is not None:
+                    self._click_box(cancel_box, "取消出售弹窗", 0.6)
+            self._sell_aborted = True
+            return False
+        self.log_info(
+            "桌边服务：核对通过，出售知情者「%s」（售价=%s）以换取「%s」",
+            victim_name, info.price if info.price is not None else "未知",
+            (decision.effects or {}).get("replace_with", "?"),
+        )
+        self._click_box(sell_box, f"出售「{victim_name}」", 1.0)
+        # 若弹出二次确认框（含卡名 + 确认/确定，且无宿命/禁卖），核对后再确认一次
+        _frame, confirm_boxes, confirm_texts = self._read_screen()
+        confirm_joined = "".join(confirm_texts)
+        if any(word in confirm_joined for word in CONFIRM_TEXTS):
+            if (self._compact(victim_name) not in confirm_joined
+                    or any(bad in confirm_joined for bad in ("宿命", "无法卖出", "不可出售", "禁止卖出"))):
+                self.log_info("桌边服务：二次确认框核对不通过，取消出售「%s」", victim_name)
+                cancel_box = self._find_exact_box(confirm_boxes, CANCEL_TEXT)
+                if cancel_box is not None:
+                    self._click_box(cancel_box, "取消出售确认", 0.6)
+                self._sell_aborted = True
+                return False
+            confirm_box = None
+            for word in CONFIRM_TEXTS:
+                confirm_box = self._find_exact_box(confirm_boxes, word)
+                if confirm_box is not None:
+                    break
+            if confirm_box is None:
+                self.log_info("桌边服务：二次确认框未唯一定位到确认按钮，放弃出售")
+                self._sell_aborted = True
+                return False
+            self._click_box(confirm_box, f"确认出售「{victim_name}」", 1.0)
+        after = self._wait_knower_sold(before_count, before_money, info.price)
+        after_count = getattr(after, "knower_count", None) if after is not None else None
+        after_money = getattr(after, "money", None) if after is not None else None
+        count_ok = after_count == before_count - 1
+        money_ok = True
+        if info.price is not None and before_money is not None:
+            money_ok = after_money is not None and after_money >= before_money + int(info.price)
+        if not (count_ok and money_ok):
+            self.log_info(
+                "桌边服务：出售「%s」后未核实回执（知情者 %s→%s，线索 %s→%s，售价 %s）；"
+                "不重复点击出售、本局不再卖卡",
+                victim_name, before_count, after_count, before_money, after_money, info.price)
+            self._sell_aborted = True
+            return False
+        state = self._state
+        knowers = state.get("knowers") or []
+        removed = False
+        new_knowers = []
+        for card in knowers:
+            if not removed and isinstance(card, dict) and card.get("name") == victim_name:
+                removed = True
+                continue
+            new_knowers.append(card)
+        state["knowers"] = new_knowers
+        state.setdefault("sold", []).append(victim_name)
+        self._sells_done = int(getattr(self, "_sells_done", 0)) + 1
+        state["sells_done"] = self._sells_done
+        self._save_state()
+        self.log_info("桌边服务：已核实出售「%s」，知情者 %s→%s，线索 %s→%s",
+                      victim_name, before_count, after_count, before_money, after_money)
+        return True
+
     def _wait_shop_balance(self, expected):
         """点购买后轮询余额是否恰好变成 expected（拉格动画会短暂遮住商店；不重复点击）。"""
         size = self._vine_frame_size()
@@ -1168,18 +1354,24 @@ class VineFlowMixin:
                 "vine_shop_view_missing")
         state = self._state
         self._sync_known_list(state, "knowers", view.knower_count, view.knower_max,
-                              {"id": "named", "name": "未知知情者"})
+                              {"id": "named", "name": vine_rules.UNKNOWN_KNOWER_PLACEHOLDER})
         self._sync_known_list(state, "seals", view.seal_count, view.seal_max, "未知印章")
+        allow_sell = (self._cfg_bool("Allow Sell Knower", False)
+                      and not bool(getattr(self, "_sell_aborted", False)))
+        sell_min_gain = max(1, self._cfg_int("Sell Knower Min Gain", vine_rules.E_S_MIN_SELL_GAIN))
+        max_sells = max(0, self._cfg_int("Max Sells Per Run", vine_rules.E_S_MAX_SELLS_PER_RUN))
         if only_advise:
             decision = vine_rules.decide_shop(
                 state, role_id=self._role_id or None, offers=view.offers, money=view.money,
-                strategy=self._strategy_name(), allow_reroll=False, count_known=view.count_known)
+                strategy=self._strategy_name(), allow_reroll=False, count_known=view.count_known,
+                allow_sell=allow_sell, sell_min_gain=sell_min_gain,
+                sells_done=int(getattr(self, "_sells_done", 0)), max_sells=max_sells)
             self.log_info(
                 "只看建议：桌边服务 线索=%s 知情者=%s/%s 印章=%s/%s 商品=%s → 建议 %s %s",
                 view.money, view.knower_count, view.knower_max, view.seal_count,
                 view.seal_max, [(o.name, o.cost) for o in view.offers],
                 decision.action, decision.offer or decision.reason)
-            raise VineStop("只看建议：商店未购买、未刷新")
+            raise VineStop("只看建议：商店未购买、未出售、未刷新")
         for _step in range(VINE_SHOP_MAX_STEPS):
             _frame, boxes, _texts = self._read_screen()
             view = vine_rules.parse_shop_view(boxes, size)
@@ -1188,14 +1380,22 @@ class VineFlowMixin:
                     "购买过程中桌边服务页读数消失（可能已离开商店），停止购买",
                     "vine_shop_view_lost")
             self._sync_known_list(state, "knowers", view.knower_count, view.knower_max,
-                                  {"id": "named", "name": "未知知情者"})
+                                  {"id": "named", "name": vine_rules.UNKNOWN_KNOWER_PLACEHOLDER})
             self._sync_known_list(state, "seals", view.seal_count, view.seal_max, "未知印章")
             if view.money is None:
                 self.log_info("桌边服务：秘密线索余额未识别，本轮不购买（不猜余额）")
                 break
+            allow_sell_now = (allow_sell and not bool(getattr(self, "_sell_aborted", False)))
             decision = vine_rules.decide_shop(
                 state, role_id=self._role_id or None, offers=view.offers, money=view.money,
-                strategy=self._strategy_name(), allow_reroll=False, count_known=view.count_known)
+                strategy=self._strategy_name(), allow_reroll=False, count_known=view.count_known,
+                allow_sell=allow_sell_now, sell_min_gain=sell_min_gain,
+                sells_done=int(getattr(self, "_sells_done", 0)), max_sells=max_sells)
+            if decision.action == "sell":
+                sold = self._try_sell_knower(boxes, view, decision)
+                if not sold:
+                    break
+                continue
             if decision.action == "refresh":
                 self.log_info("桌边服务：策略建议刷新商品，但流程固定不刷新商店，跳过")
                 break
@@ -1258,25 +1458,53 @@ class VineFlowMixin:
             if time.time() >= deadline:
                 return None
 
-    def _claim_reward(self, boxes, decision, stamina_pair):
+    def _claim_reward(self, boxes, decision, stamina_pair, mult_boxes=None):
         claim_box = self._find_exact_box(boxes, decision.target_text)
         if claim_box is None:
             self._fail_with_evidence("结算页未唯一识别到「领取奖励」按钮，未点击",
                                      "vine_claim_button_missing")
         self._assert_claim_journal_clear()
         stamina_before = stamina_pair[0] if stamina_pair else None
-        cost = int(decision.stamina_cost or vine_rules.STAMINA_PER_REWARD)
-        if stamina_before is None or int(stamina_before) < cost:
+        claim_count = max(1, int(decision.claim_count or 1))
+        cost = int(decision.stamina_cost or (claim_count * vine_rules.STAMINA_PER_REWARD))
+        reserve = max(0, self._cfg_int("Claim Reserve Stamina", 0))
+        if stamina_before is None or int(stamina_before) < cost + reserve:
             self._fail_with_evidence(
-                f"领奖前行程不足/未识别（行程={stamina_before}，需要 {cost}），未点击",
+                f"领奖前行程不足/未识别（行程={stamina_before}，需要 {cost}，预留 {reserve}），未点击",
                 "vine_claim_stamina_unverified")
+        if claim_count > 1:
+            mult_box = (mult_boxes or {}).get(claim_count)
+            if mult_box is None:
+                self._fail_with_evidence(
+                    f"目标领奖倍数 x{claim_count} 未在结算页识别到唯一按钮，拒绝盲点",
+                    "vine_claim_multiplier_missing")
+            self._click_box(mult_box, f"领奖倍数 x{claim_count}", 0.7)
+            _frame, boxes, after_texts = self._read_screen()
+            claim_box = self._find_exact_box(boxes, decision.target_text)
+            if claim_box is None:
+                self._fail_with_evidence(
+                    f"切换倍数 x{claim_count} 后未唯一识别到「领取奖励」按钮，未点击",
+                    "vine_claim_button_missing")
+            shown_cost = vine_rules.parse_reward_cost(after_texts)
+            if shown_cost is not None and shown_cost != cost:
+                self._fail_with_evidence(
+                    f"切换倍数 x{claim_count} 后页面显示消耗 {shown_cost} ≠ 预期 {cost}，拒绝点击",
+                    "vine_claim_cost_mismatch")
+        else:
+            all_texts = [self._compact(self._vine_box_text(b)) for b in boxes]
+            shown_cost = vine_rules.parse_reward_cost(all_texts)
+            if shown_cost is not None and shown_cost != cost:
+                self._fail_with_evidence(
+                    f"领奖页显示消耗 {shown_cost} ≠ 预期 {cost}，拒绝点击",
+                    "vine_claim_cost_mismatch")
         token = self._begin_claim(
             module_id="vine",
             action_id="claim_vine_reward",
             expected_page="红藤秘弈结算奖励页",
             target_key="领取奖励",
             expected_effect=(
-                f"领取 1 份奖励消耗 {cost} 行程（回执：已获得浮层/行程减少 {cost}/进入下一步）"),
+                f"领取 {claim_count} 份奖励消耗 {cost} 行程"
+                f"（x{claim_count}，回执：已获得浮层/行程减少 {cost}/进入下一步）"),
         )
         try:
             self._ensure_foreground()
@@ -1293,8 +1521,10 @@ class VineFlowMixin:
                 "红藤秘弈领奖后未核实回执（未见「已获得」/行程减少/页面跳转），待核验记录保留，不重复点击",
                 "vine_claim_unverified")
         self._confirm_claim(token, receipt)
-        self._claims_done += 1
-        self.log_info("红藤秘弈领奖核验通过：%s（本次运行已领 %s 份）", receipt, self._claims_done)
+        self._claims_done += claim_count
+        self._stamina_spent = int(getattr(self, "_stamina_spent", 0)) + cost
+        self.log_info("红藤秘弈领奖核验通过：%s（x%s，消耗 %s，本次运行已领 %s 份）",
+                      receipt, claim_count, cost, self._claims_done)
 
     def _handle_result_page(self, boxes, texts, only_advise):
         joined = "".join(texts)
@@ -1308,6 +1538,12 @@ class VineFlowMixin:
             raise VineStop("只看建议：保留当前结算页")
         stamina_pair = vine_rules.parse_stamina(texts)
         stamina = stamina_pair[0] if stamina_pair else None
+        mult_boxes = vine_rules.parse_reward_multipliers(boxes, self._vine_frame_size())
+        available_mults = sorted({1, *mult_boxes.keys()})
+        mult_mode = vine_rules.normalize_multiplier_mode(
+            self.config.get("Claim Reward Multiplier", "1"))
+        auto_downgrade = self._cfg_bool("Adjust Multiplier By Balance", True)
+        reserve = max(0, self._cfg_int("Claim Reserve Stamina", 0))
         decision = vine_rules.decide_result(
             texts, won=won_flag,
             auto_retry=self._cfg_bool("Auto Retry On Fail", True),
@@ -1317,6 +1553,10 @@ class VineFlowMixin:
             max_claim=max(0, self._cfg_int("Max Claim Count", 0)),
             claims_done=self._claims_done,
             stamina=stamina,
+            multiplier=mult_mode,
+            auto_downgrade=auto_downgrade,
+            reserve_stamina=reserve,
+            available_multipliers=available_mults,
         )
         self.log_info("结算页：%s → %s「%s」（%s）", " | ".join(texts)[:140],
                       decision.action, decision.target_text, decision.reason)
@@ -1332,19 +1572,24 @@ class VineFlowMixin:
                     f"失败页未唯一识别到「{decision.target_text}」按钮，未重试",
                     "vine_retry_button_missing")
             self._retries += 1
+            self._total_retries = int(getattr(self, "_total_retries", 0)) + 1
             self._state = vine_rules.new_run_state(
                 self._state, role_id=self._role_id or None, strategy=self._strategy_name())
             self._state["in_progress"] = True
             self._save_state()
+            self._won_wait = 0
+            self._sells_done = 0
+            self._sell_aborted = False
             self._last_action_sig = None
             self._settled_sig = None
             self._click_box(box, "重新挑战", 1.2)
             self._wait_for(
-                lambda page, b, t: page in ("table", "round_start", "final_round", "shop"),
+                lambda page, b, t: page in ("table", "round_start", "final_round", "shop",
+                                            "tutorial", "refill"),
                 self._ui_timeout(), "点击「重新挑战」后未进入牌桌", "vine_retry_not_started")
             return "retry"
         if decision.action == "claim":
-            self._claim_reward(boxes, decision, stamina_pair)
+            self._claim_reward(boxes, decision, stamina_pair, mult_boxes=mult_boxes)
             self._games_finished += 1
             self._retries = 0
             self._mark_match_finished()
@@ -1464,8 +1709,15 @@ class VineFlowMixin:
                 self._return_to_character_page()
                 self._select_character_page()
             self._play_one_match(only_advise=False)
-        self.log_info("红藤秘弈完成：结束 %s 局（上限 %s），本次领奖 %s 份",
-                      self._games_finished, max_games, self._claims_done)
+        self.log_info(
+            "红藤秘弈完成：结束 %s 局（上限 %s），切角色 %s 次，失败重试 %s 次，"
+            "本次领奖 %s 份（消耗行程 %s）",
+            self._games_finished, max_games,
+            int(getattr(self, "_roles_switched", 0)),
+            int(getattr(self, "_total_retries", 0)),
+            self._claims_done,
+            int(getattr(self, "_stamina_spent", 0)),
+        )
 
     def run(self):
         if not is_admin():
@@ -1497,12 +1749,11 @@ class VineFlowMixin:
 
 
 class ScarletGambitFlowTask(VineFlowMixin, GameTaskBase):
-    """红藤秘弈自动任务入口（未实机验证，默认关闭、任务页隐藏；由 lead 决定接线/注册）。
+    """红藤秘弈自动任务入口（默认关闭、任务页隐藏，已注册于 config.py 并接入一条龙）。
 
-    - `Run Vine Gambit` 默认 False；`Claim Rewards` 默认 False、`Max Claim Count` 默认 0；
-    - `evidence=OFFLINE_VERIFIED` 只表示离线合成帧/假 OCR 回归通过，不代表实机验证；
-    - 接线建议：在 config.py 的 onetime_tasks 中注册 `["tasks.vine_flow", "ScarletGambitFlowTask"]`
-      （visible=False 即可；若放任务页可见需同步 tests/test_task_ui.py 的隐藏清单）。
+    - UI 面板精简为 10 个中文配置键（`启用红藤秘弈=False`、`领取奖励=False`、`最多领取份数=0` 等），
+      经 `tasks/ui_config.py::vine_config_to_runtime` 映射内部英文键；
+    - 导航/选角/选关已于 2026-12-24 实机取证，牌桌对局/商店/领奖仍仅离线验证（`live_verified=False`）。
     """
 
     evidence = EvidenceLevel.OFFLINE_VERIFIED
@@ -1515,11 +1766,53 @@ class ScarletGambitFlowTask(VineFlowMixin, GameTaskBase):
             name="红藤秘弈",
             description="红藤秘弈自动闯关（未实机）",
             icon="layers",
-            group="骨架",
+            group="活动",
         )
-        self.default_config.update(VINE_DEFAULT_CONFIG)
-        self.config_description.update(VINE_CONFIG_DESCRIPTION)
+        self.default_config.update({
+            "启用红藤秘弈": False,
+            "打牌策略": "经典策略",
+            "关卡模式": "逐关推进",
+            "最多局数": 1,
+            "仅输出建议（不操作）": False,
+            "失败自动重开": True,
+            "领取奖励": False,
+            "最多领取份数": 0,
+            "领奖倍率": "单倍",
+            "预留行程": 0,
+        })
+        self.config_description.update({
+            "启用红藤秘弈": "独立运行开关（未实机校准，默认关闭）",
+            "打牌策略": "局内出牌与商店策略",
+            "关卡模式": "逐关推进打满切下一角色，或重复当前关卡",
+            "最多局数": "单次最多结束几局游戏",
+            "仅输出建议（不操作）": "只读取当前牌桌并在日志输出策略建议，不点击任何按钮",
+            "失败自动重开": "失败结算页自动点「重新挑战」重试",
+            "领取奖励": "通关结算时是否消耗行程领取奖励（默认关闭，只点跳过退出）",
+            "最多领取份数": "本次运行最多领取几份奖励（每份 5 行程）",
+            "领奖倍率": "领奖时选择的倍率档位",
+            "预留行程": "领奖时至少保留的行程余额",
+        })
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({
+            "打牌策略": {"type": "drop_down", "options": ["经典策略", "增强推演", "同色优先", "E_s 策略"]},
+            "关卡模式": {"type": "drop_down", "options": ["逐关推进", "重复当前关"]},
+            "最多局数": {"min": 1, "max": 20, "step": 1},
+            "领取奖励": {
+                "sub_configs": {
+                    True: ["最多领取份数", "领奖倍率", "预留行程"],
+                },
+            },
+            "最多领取份数": {"min": 0, "max": 50, "step": 1},
+            "领奖倍率": {"type": "drop_down", "options": ["单倍", "双倍", "三倍", "自动选最高"]},
+            "预留行程": {"min": 0, "max": 300, "step": 5},
+        })
         self.visible = False
+
+    def run(self):
+        enabled = self._cfg_bool("启用红藤秘弈", False) or self._cfg_bool("Run Vine Gambit", False)
+        with merged_task_config(self, vine_config_to_runtime(self.config), {"Run Vine Gambit": enabled}):
+            return super().run()
 
 
 

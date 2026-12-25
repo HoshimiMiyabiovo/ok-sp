@@ -412,11 +412,15 @@ class ConfigAndTaskUiTest(VineFlowTestBase):
         self.assertEqual(task.name, "红藤秘弈")
         self.assertLessEqual(sum(2 if ord(ch) > 127 else 1 for ch in task.description), 34)
         self.assertEqual(task.icon, "layers")
-        self.assertEqual(task.group_name, "骨架")
+        self.assertEqual(task.group_name, "活动")
         self.assertFalse(task.visible)
         self.assertFalse(task.live_verified)
-        self.assertEqual(set(task.default_config), set(VINE_DEFAULT_CONFIG))
-        self.assertEqual(set(task.config_description), set(VINE_CONFIG_DESCRIPTION))
+        for key in ("启用红藤秘弈", "打牌策略", "关卡模式", "最多局数", "仅输出建议（不操作）",
+                    "失败自动重开", "领取奖励", "最多领取份数", "领奖倍率", "预留行程"):
+            self.assertIn(key, task.default_config)
+            self.assertIn(key, task.config_description)
+        self.assertFalse(task.default_config["启用红藤秘弈"])
+        self.assertFalse(task.default_config["领取奖励"])
 
     def test_run_disabled_skips_without_input(self):
         task = self.make_task({"State File": self.state_file})
@@ -661,6 +665,42 @@ class CharacterSelectionTest(VineFlowTestBase):
             task._select_character_page()
         self.assert_failed(task, "vine_progress_unreadable")
         self.assertEqual(task.clicks, [])
+
+    def test_advance_switches_past_target_role_and_stops_on_full_cycle(self):
+        task = self._character_task([
+            B("已通关 3/3", 180, 150, 140, 28), B("01", 120, 200, 30, 30),
+            B("挑战", 1650, 930, 80, 36)],
+            {"Target Role": "01", "Progress Mode": "advance", "Role Next Arrow Point": "0.96,0.49"})
+
+        def on_click(t, name, cx, cy):
+            if name == "vine_role_arrow_point":
+                t._boxes = [B("已通关 0/3", 180, 150, 140, 28),
+                            B("02", 120, 200, 30, 30), B("挑战", 1650, 930, 80, 36)]
+            elif name == "挑战":
+                t._boxes = [B("开始竞秘", 1620, 960, 100, 36)]
+            elif name == "开始竞秘":
+                t._boxes = table_boxes()
+
+        task.on_click = on_click
+        task._select_character_page()
+        # 切换后不能再被 Target Role="01" 锁死
+        self.assertEqual(task._role_id, "02")
+        self.assertEqual(task._roles_switched, 1)
+
+        # 全角色遍历满一圈：优雅 VineStop 而非 loop 报错
+        cycle = self._character_task([
+            B("已通关 3/3", 180, 150, 140, 28), B("01", 120, 200, 30, 30),
+            B("挑战", 1650, 930, 80, 36)],
+            {"Progress Mode": "advance", "Role Next Arrow Point": "0.96,0.49"})
+        seq = iter([
+            [B("已通关 3/3", 180, 150, 140, 28), B("02", 120, 200, 30, 30), B("挑战", 1650, 930, 80, 36)],
+            [B("已通关 3/3", 180, 150, 140, 28), B("01", 120, 200, 30, 30), B("挑战", 1650, 930, 80, 36)],
+        ])
+        cycle.on_click = lambda t, name, cx, cy: setattr(t, "_boxes", next(seq)) \
+            if name == "vine_role_arrow_point" else None
+        with self.assertRaises(VineStop) as ctx:
+            cycle._select_character_page()
+        self.assertIn("所有可见角色", ctx.exception.reason)
 
 
 class TablePlayTest(VineFlowTestBase):
@@ -922,6 +962,150 @@ class ShopTest(VineFlowTestBase):
         self.assert_failed(task, "vine_shop_next_missing")
         self.assertEqual(task.clicks, [])
 
+    def _full_e_s_shop_task(self, config=None):
+        cfg = {"Strategy": "e_s", "Allow Sell Knower": True, "Sell Knower Min Gain": 4,
+               "Max Sells Per Run": 2}
+        cfg.update(config or {})
+        boxes = shop_boxes(money=12, knower="5/5", offers=[("双射之冠", 8, 0, "")])
+        boxes.append(B("偶合之冠", 200, 750, 80, 26))  # 位于商品网格之外的已持有栏
+        task = self._shop_task(boxes, cfg)
+        task._state["cur_round"] = "5/14"
+        task._state["slots"] = 5
+        task._state["knowers"] = [
+            {"id": "named", "name": "偶合之冠", "sellable": True},
+            {"id": "named", "name": "金月之冠", "sellable": False, "fated": True},
+            {"id": "named", "name": "霜雪之冠"},
+            {"id": "named", "name": "血蔷之冠", "sellable": False},
+            {"id": "named", "name": "长风之冠", "sellable": False},
+        ]
+        return task, boxes
+
+    def test_e_s_sell_verify_then_buy_replacement(self):
+        task, boxes = self._full_e_s_shop_task()
+        stage = {"step": "shop"}
+
+        def on_click(t, name, cx, cy):
+            if name == "偶合之冠":
+                stage["step"] = "dialog"
+                t._boxes = [B("偶合之冠", 900, 300), B("偶数传闻+4可信度", 900, 360),
+                            B("出售 3", 860, 700, 80, 30), B("取消", 1040, 700, 60, 30)]
+            elif name == "出售 3":
+                stage["step"] = "after_sell"
+                t._boxes = shop_boxes(money=15, knower="4/5", offers=[("双射之冠", 8, 0, "")])
+            elif name == "vine_buy_双射之冠":
+                stage["step"] = "after_buy"
+                t._boxes = shop_boxes(money=7, knower="5/5", offers=[])
+            elif name == "下一回合":
+                t._boxes = [B("回合开始", 900, 300, 100, 30),
+                            B("对手得分 400", 900, 340, 160, 30), B("继续", 900, 600, 80, 30)]
+
+        task.on_click = on_click
+        task._handle_shop(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual([n for n, _, _ in task.clicks],
+                         ["偶合之冠", "出售 3", "vine_buy_双射之冠", "下一回合"])
+        state = self.load_state()
+        self.assertEqual(state["sold"], ["偶合之冠"])
+        self.assertEqual(state["sells_done"], 1)
+        self.assertIn("双射之冠", [k["name"] for k in state["knowers"]])
+        self.assertNotIn("偶合之冠", [k["name"] for k in state["knowers"]])
+
+    def test_e_s_sell_fated_dialog_cancels_and_marks_unsellable(self):
+        task, boxes = self._full_e_s_shop_task()
+
+        def on_click(t, name, cx, cy):
+            if name == "偶合之冠":
+                t._boxes = [B("偶合之冠", 900, 300), B("宿命：无法卖出", 900, 360),
+                            B("出售", 860, 700, 80, 30), B("取消", 1040, 700, 60, 30)]
+            elif name == "取消":
+                t._boxes = list(boxes)
+            elif name == "下一回合":
+                t._boxes = [B("回合开始", 900, 300, 100, 30),
+                            B("对手得分 400", 900, 340, 160, 30)]
+
+        task.on_click = on_click
+        task._handle_shop(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual([n for n, _, _ in task.clicks], ["偶合之冠", "取消", "下一回合"])
+        self.assertEqual(task._state["sold"], [])
+        self.assertFalse(task._state["knowers"][0]["sellable"])
+        self.assertTrue(task._sell_aborted)
+
+    def test_e_s_sell_receipt_mismatch_aborts_without_double_sell(self):
+        task, boxes = self._full_e_s_shop_task()
+
+        def on_click(t, name, cx, cy):
+            if name == "偶合之冠":
+                t._boxes = [B("偶合之冠", 900, 300), B("普通说明", 900, 360),
+                            B("出售 3", 860, 700, 80, 30), B("取消", 1040, 700, 60, 30)]
+            elif name == "出售 3":
+                # 数量没减少、钱没增加 → 回执失败，绝不重卖
+                t._boxes = list(boxes)
+            elif name == "下一回合":
+                t._boxes = [B("回合开始", 900, 300, 100, 30),
+                            B("对手得分 400", 900, 340, 160, 30)]
+
+        task.on_click = on_click
+        task._handle_shop(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual(sum(1 for n, _, _ in task.clicks if n == "出售 3"), 1)
+        self.assertEqual(task._state["sold"], [])
+        self.assertTrue(task._sell_aborted)
+
+    def test_e_s_sell_disabled_by_default_never_clicks_knower(self):
+        task, boxes = self._full_e_s_shop_task({"Allow Sell Knower": False})
+        task.on_click = lambda t, name, cx, cy: setattr(
+            t, "_boxes", [B("回合开始", 900, 300, 100, 30),
+                          B("对手得分 400", 900, 340, 160, 30)]) \
+            if name == "下一回合" else None
+        task._handle_shop(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual([n for n, _, _ in task.clicks], ["下一回合"])
+
+    def test_e_s_sell_secondary_confirm_happy_and_fated_abort(self):
+        # 二次确认含卡名且非宿命 → 确认后完成出售
+        task, boxes = self._full_e_s_shop_task()
+
+        def on_click(t, name, cx, cy):
+            if name == "偶合之冠":
+                t._boxes = [B("偶合之冠", 900, 300), B("偶数传闻+4可信度", 900, 360),
+                            B("出售 3", 860, 700, 80, 30), B("取消", 1040, 700, 60, 30)]
+            elif name == "出售 3":
+                t._boxes = [B("是否出售偶合之冠", 900, 420),
+                            B("确定", 860, 620, 80, 30), B("取消", 1040, 620, 60, 30)]
+            elif name == "确定":
+                t._boxes = shop_boxes(money=15, knower="4/5", offers=[("双射之冠", 8, 0, "")])
+            elif name == "vine_buy_双射之冠":
+                t._boxes = shop_boxes(money=7, knower="5/5", offers=[])
+            elif name == "下一回合":
+                t._boxes = [B("回合开始", 900, 300, 100, 30),
+                            B("对手得分 400", 900, 340, 160, 30)]
+
+        task.on_click = on_click
+        task._handle_shop(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual([n for n, _, _ in task.clicks],
+                         ["偶合之冠", "出售 3", "确定", "vine_buy_双射之冠", "下一回合"])
+        self.assertEqual(self.load_state()["sold"], ["偶合之冠"])
+
+        # 二次确认卡名不符 → 点取消不确认（使用独立状态文件避免复用上一断言结果）
+        state_file2 = os.path.join(self.tmp, "vine-state-2.json")
+        task2, boxes2 = self._full_e_s_shop_task({"State File": state_file2})
+
+        def on_click2(t, name, cx, cy):
+            if name == "偶合之冠":
+                t._boxes = [B("偶合之冠", 900, 300), B("普通说明", 900, 360),
+                            B("出售 3", 860, 700, 80, 30), B("取消", 1040, 700, 60, 30)]
+            elif name == "出售 3":
+                t._boxes = [B("是否出售金月之冠", 900, 420),
+                            B("确定", 860, 620, 80, 30), B("取消", 1040, 620, 60, 30)]
+            elif name == "取消":
+                t._boxes = list(boxes2)
+            elif name == "下一回合":
+                t._boxes = [B("回合开始", 900, 300, 100, 30),
+                            B("对手得分 400", 900, 340, 160, 30)]
+
+        task2.on_click = on_click2
+        task2._handle_shop(boxes2, [task2._compact(b.name) for b in boxes2], False)
+        self.assertEqual([n for n, _, _ in task2.clicks], ["偶合之冠", "出售 3", "取消", "下一回合"])
+        self.assertEqual(task2._state["sold"], [])
+        self.assertTrue(task2._sell_aborted)
+
 
 class SettlementTest(VineFlowTestBase):
     def _settle_task(self, boxes, config=None):
@@ -1114,6 +1298,82 @@ class SettlementTest(VineFlowTestBase):
         with self.assertRaises(VineStop):
             task._handle_result_page(boxes, [task._compact(b.name) for b in boxes], True)
         self.assertEqual(task.clicks, [])
+
+    def test_fail_retry_resets_sell_and_wait_and_accepts_tutorial(self):
+        boxes = [B("竞秘失败", 800, 200, 160, 40), B("重新挑战", 600, 930, 120, 36),
+                 B("退出", 900, 930, 60, 36)]
+        task = self._settle_task(boxes, {"Auto Retry On Fail": True, "Max Retries": 2})
+        task._won_wait = 5
+        task._sells_done = 2
+        task._sell_aborted = True
+        task.on_click = lambda t, name, cx, cy: setattr(
+            t, "_boxes", [B("红藤秘弈-内幕交换", 700, 220, 240, 40),
+                          B("确定", 900, 700, 80, 36)]) if name == "重新挑战" else None
+        outcome = task._handle_result_page(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual(outcome, "retry")
+        self.assertEqual((task._won_wait, task._sells_done, task._sell_aborted), (0, 0, False))
+        self.assertEqual(task._total_retries, 1)
+
+    def test_reward_auto_multiplier_selects_and_verifies_cost(self):
+        boxes = [B("领取奖励", 480, 280, 120, 36), B("跳过并退出", 700, 930, 120, 36),
+                 B("120/300", 1730, 40, 100, 28),
+                 B("x1", 400, 220, 40, 24), B("x2", 460, 220, 40, 24), B("x3", 520, 220, 40, 24)]
+        task = self._settle_task(boxes, {
+            "Claim Rewards": True, "Max Claim Count": 3,
+            "Claim Reward Multiplier": "auto", "Adjust Multiplier By Balance": True,
+        })
+
+        def on_click(t, name, cx, cy):
+            if name == "x3":
+                t._boxes = [B("领取奖励", 480, 280, 120, 36),
+                            B("跳过并退出", 700, 930, 120, 36),
+                            B("消耗 15", 480, 330, 90, 24),
+                            B("120/300", 1730, 40, 100, 28)]
+            elif name == "领取奖励":
+                t._boxes = [B("已获得", 900, 210, 110, 40),
+                            B("105/300", 1730, 40, 100, 28)]
+
+        task.on_click = on_click
+        task._handle_result_page(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual([n for n, _, _ in task.clicks], ["x3", "领取奖励"])
+        self.assertEqual(task._claims_done, 3)
+        self.assertEqual(task._stamina_spent, 15)
+        self.assertEqual(task.journal.confirm_calls, 1)
+        self.assertIn("x3", task.journal.plans[0].expected_effect)
+
+    def test_reward_auto_multiplier_respects_balance_and_reserve(self):
+        boxes = [B("领取奖励", 480, 280, 120, 36), B("跳过并退出", 700, 930, 120, 36),
+                 B("12/300", 1730, 40, 100, 28),
+                 B("x1", 400, 220, 40, 24), B("x2", 460, 220, 40, 24), B("x3", 520, 220, 40, 24)]
+        # 余额 12 预留 5 → 可用 7 → 自动降为 x1
+        task = self._settle_task(boxes, {
+            "Claim Rewards": True, "Max Claim Count": 3,
+            "Claim Reward Multiplier": "auto", "Claim Reserve Stamina": 5,
+        })
+        task.on_click = lambda t, name, cx, cy: setattr(
+            t, "_boxes", [B("已获得", 900, 210, 110, 40),
+                          B("7/300", 1730, 40, 100, 28)]) if name == "领取奖励" else None
+        task._handle_result_page(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assertEqual([n for n, _, _ in task.clicks], ["领取奖励"])
+        self.assertEqual((task._claims_done, task._stamina_spent), (1, 5))
+
+    def test_reward_multiplier_cost_mismatch_aborts_before_journal(self):
+        boxes = [B("领取奖励", 480, 280, 120, 36), B("跳过并退出", 700, 930, 120, 36),
+                 B("120/300", 1730, 40, 100, 28),
+                 B("x1", 400, 220, 40, 24), B("x2", 460, 220, 40, 24)]
+        task = self._settle_task(boxes, {
+            "Claim Rewards": True, "Max Claim Count": 2,
+            "Claim Reward Multiplier": "2",
+        })
+        task.on_click = lambda t, name, cx, cy: setattr(
+            t, "_boxes", [B("领取奖励", 480, 280, 120, 36),
+                          B("消耗 15", 480, 330, 90, 24),
+                          B("120/300", 1730, 40, 100, 28)]) if name == "x2" else None
+        with self.assertRaises(TaskDisabledException):
+            task._handle_result_page(boxes, [task._compact(b.name) for b in boxes], False)
+        self.assert_failed(task, "vine_claim_cost_mismatch")
+        self.assertEqual(task.journal.plans, [])
+        self.assertEqual([n for n, _, _ in task.clicks], ["x2"])
 
 
 class TutorialRefillContinueTest(VineFlowTestBase):

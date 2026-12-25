@@ -2,7 +2,7 @@
     "Auto Start Game When App Starts": false,
     "Exit App when Game Exits": false,
     "Auto Resize Game Window": true,
-    "Mute Game while in Background": false,
+    "Mute Game while in Background": true,
     "Launch with DX11": false,
     "Start/Stop": "F9",
     "Trigger Interval": 1,
@@ -10,5 +10,5 @@
     "Kill Launcher After Start": true,
     "Create Start Menu Shortcut": true,
     "Create Desktop Shortcut": true,
-    "Enable MCP Server": false
+    "Enable MCP Server": true
 }

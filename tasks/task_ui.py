@@ -14,6 +14,7 @@ ICON_DIR = ROOT / "assets" / "icons"
 # 分组名 → 分组页签/标题图标（ok-script 内置图标名，自动跟随明暗主题）
 GROUP_ICONS = {
     "日常": "calendar",
+    "活动": "grid",
     "月度": "calendar",
     "只读巡检": "scan",
     "骨架": "layers",

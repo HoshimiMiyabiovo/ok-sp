@@ -37,15 +37,23 @@ DEFAULT_PROCESS = "SilverPalaceClient-Win64-Shipping.exe"
 
 
 def _configured_install_root() -> str:
-    """读取全局设置页「Game Install」里配置的 Install Root（没有/损坏返回空串）。"""
-    path = ROOT / "configs" / "Game Install.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(data, dict):
-        return ""
-    return str(data.get("Install Root") or "").strip()
+    """读取全局设置页「游戏安装」（兼容旧「Game Install」）里的安装目录（没有/损坏返回空串）。"""
+    for filename, keys in (
+        ("游戏安装.json", ("游戏安装目录", "Install Root")),
+        ("Game Install.json", ("Install Root", "游戏安装目录")),
+    ):
+        path = ROOT / "configs" / filename
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key in keys:
+            val = str(data.get(key) or "").strip()
+            if val:
+                return val
+    return ""
 
 
 def _parse_args(argv=None):
@@ -56,7 +64,7 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--install-root",
         default=None,
-        help="只匹配该安装根目录下的同名进程（默认读取 configs/Game Install.json 的 Install Root；留空不做路径消歧）",
+        help="只匹配该安装根目录下的同名进程（默认读取 configs/游戏安装.json 的游戏安装目录，兼容旧 Game Install.json；留空不做路径消歧）",
     )
     parser.add_argument("--seconds", type=float, default=120.0, help="录制时长秒（默认 120）")
     parser.add_argument("--out", required=True, help="输出 WAV 路径（建议 .temp/ 下）")

@@ -1,34 +1,36 @@
 """战斗任务基类：角色加载、切人投票、freeze 计时、热键与读屏扩展点。
 
-仿照 ok-ww 的 BaseCombatTask，但把「游戏特定读屏」收敛成显式扩展点：
-- in_combat()          默认读配置 Combat Features（模板名任一命中即战斗中）；留空 = 不触发
+仿照 ok-ww 的 BaseCombatTask，把「游戏特定读屏」收敛成显式扩展点：
+- in_combat()          读配置 Combat Features（模板名任一命中即战斗中；显式留空 = 不触发，
+                       键缺省时回退 DEFAULT_COMBAT_CONFIG["Combat Features"]）
 - get_team_state()     按 1080p 队伍轮盘比例识别四槽位已注册角色头像，返回 (in_team, current_index, count)；
-                       当前位按「已命中且无数字键角标」判断（顶部当前位已取证，切换后需实机复核）
+                       当前位按槽位专属数字键角标 party_slot_badge_1..4（未命中或最低置信度）判断
+                       （2026-12-19 已实机复核非 1 号位在场）
 - char_box(index)      第 index 个槽位（顶部/左/底/右）的模板搜索框，按画面尺寸比例缩放
-- is_player_ammo_full() 主角弹药（子弹）是否满（HUD 六格全亮）；默认按模板判定
-- is_player_energy_full() 主角能量条（重力势能）是否满（HUD 能量条全亮 + E 上方 HOLD）；默认按模板判定
+- is_player_ammo_full() / get_player_ammo_count() 主角弹药（HUD 六格全亮 / 剩余发数）；已实机定标
+- is_player_energy_full() 主角能量条（重力势能）是否满（HUD 能量条全亮 + E 上方 HOLD）；已实机定标
 - find_execute_prompt()/is_execute_prompt_visible() 处决提示读屏（F 键帽 + 红白圆环，整帧只读；
-                        2026-12-19 实机校准；execute 按此门控，不再盲发）
- - action_available()   技能/大招是否可用：读屏未校准，按配置 Assumed Actions
+                       2026-12-19 实机校准；execute 按此门控，不再盲发）
+- action_available()   技能/大招是否可用：读屏未校准，按配置 Assumed Actions
                        （默认 skill,ultimate）盲发——发键后进入 Assumed Action Cooldown
                        冷却，冷却期内返回 False 防连按；execute 仅在处决提示可见且冷却结束时可用；
                        不在名单内的动作（parry/extra 等）返回 False
 - get_switch_gauge()   当前角色切换槽 0~1；默认 0.0
-- send_action_key()    默认按 Combat Hotkey 全局配置发键（F 处决/右键化解/dodge 走鼠标键）
-- hold_action_key()    默认按 Combat Hotkey 配置按住动作键（长按 E 等）
-- press_switch(index)  默认按 Switch Keys 配置发切换键（4 人队 1,2,3,4）
+- send_action_key()    默认按全局设置页「战斗按键」（兼容旧 Combat Hotkey）发键
+                       （F 处决/E 战技/Q 终结技/Shift 闪避走键盘键，右键化解/中键锁定走鼠标键）
+- hold_action_key()    默认按「战斗按键」配置长按动作键（键盘键走 down→combat_sleep 轮询闪光→up）
+- press_switch(index)  默认按「切人按键」（兼容旧 Switch Keys）配置发切换键（4 人队 1,2,3,4）
 - react_to_flash()     逐帧红黄闪光检测 → 黄光右键化解、红光 Shift 闪避
-- poll_flash()         取最新帧（next_frame）做一次闪光检测并按键；角色轴等待/主循环已默认调用
-                       （配置 React to Flash 默认开，~30fps 轮询）
+- poll_flash()         取最新帧（next_frame）做视觉闪光检测并消费音频提示音事件；角色轴等待/主循环已默认调用
+                       （配置「红黄闪光化解/闪避」/「闪光提示音辅助」默认开，~30fps 轮询）
 
-2026-12-18：使用者要求把 E/Q/F 与闪光判定实际接入自动战斗。默认 Assumed Actions 含
-skill(E)/ultimate(Q)/execute(F)，动作键按 Combat Hotkey 盲发；parry/dodge 不在盲发名单，
+2026-12-18：使用者要求把 E/Q/F 与闪光判定实际接入自动战斗；parry/dodge 不在盲发名单，
 只由红黄闪光检测触发（黄光右键化解、红光 Shift 闪避）。
 
- 2026-12-19：处决提示读屏（F 键帽 + 红白圆环）实机校准后，使用者要求「识别到处决提示才按 F /
- 取消 execute 盲发」：DEFAULT_ASSUMED_ACTIONS 改为 skill,ultimate，_assumed_actions() 丢弃
- execute（旧配置残留 execute 也不盲发）；action_available('execute') 必须当前帧命中处决提示
- 且不在 Assumed Action Cooldown 内才返回 True，角色轴 try_execute() 随之为「看到提示才按 F」。
+2026-12-19：处决提示读屏（F 键帽 + 红白圆环）实机校准后，使用者要求「识别到处决提示才按 F /
+取消 execute 盲发」：DEFAULT_ASSUMED_ACTIONS 改为 skill,ultimate，_assumed_actions() 丢弃
+execute（旧配置残留 execute 也不盲发）；action_available('execute') 必须当前帧命中处决提示
+且不在 Assumed Action Cooldown 内才返回 True，角色轴 try_execute() 随之为「看到提示才按 F」。
 """
 
 from __future__ import annotations
@@ -50,14 +52,20 @@ from tasks.combat.char_registry import (
 )
 from tasks import game_env
 from tasks.game_base import GameTaskBase
+from tasks.ui_config import cfg_bool, cfg_float
 from tasks.combat.character import (
     GAUGE_FULL_EPSILON,
     BaseChar,
+    CharType,
     SwitchPriority,
 )
 from tasks.combat.flash_detector import KIND_RED, KIND_YELLOW, CombatFlashDetector
-from tasks.combat.hotkeys import COMBAT_HOTKEY_NAME, DEFAULT_HOTKEYS
-from tasks.combat.party_state import slot_is_exhausted
+from tasks.combat.hotkeys import (
+    COMBAT_HOTKEY_NAME,
+    DEFAULT_HOTKEYS,
+    HOTKEY_UI_TO_INTERNAL,
+    LEGACY_COMBAT_HOTKEY_NAME,
+)
 from tasks.combat.execute_prompt import EXECUTE_PROMPT_FEATURE, execute_prompt_ring_present
 from tasks.combat.ammo_state import count_bullets
 
@@ -83,7 +91,7 @@ DEFAULT_ASSUMED_ACTIONS = "skill,ultimate"
 DEFAULT_ASSUMED_ACTION_COOLDOWN = 0.5
 # 入战检测滞回（2026-12-18 实机：掉血/状态变化时 4 个视频模板同时掉到阈值以下）：
 # 已判定战斗中时，连续缺失这么多帧才判定退出战斗；单帧未命中先取新帧复核，不再一刀切。
-DEFAULT_COMBAT_EXIT_FRAMES = 3
+DEFAULT_COMBAT_EXIT_FRAMES = 12
 # 闪光检测轮询间隔（秒）：取证口径是 30fps 逐帧，黄光约 0.10s / 红光约 0.13s。
 FLASH_POLL_INTERVAL = 0.033
 # 实机闪光轮询诊断日志间隔（秒）：定期输出轮询帧数/命中数/颜色峰值，0 关闭。
@@ -117,7 +125,7 @@ DEFAULT_COMBAT_CONFIG = {
     "Execute Prompt Feature": EXECUTE_PROMPT_FEATURE,
     "Max Combat Seconds": 600,
     "Use Ultimate": True,
-    "Switch to Healer before and after Combat": True,
+    "Switch to Healer before and after Combat": False,
     "Switch Retry Cooldown": 2.0,
     "Assumed Actions": DEFAULT_ASSUMED_ACTIONS,
     "Assumed Action Cooldown": DEFAULT_ASSUMED_ACTION_COOLDOWN,
@@ -166,12 +174,10 @@ PARTY_SLOT_BADGE_FEATURES = (
     "party_slot_badge_4",
 )
 PARTY_SLOT_BADGE_DIGIT_THRESHOLD = 0.68
-# 2026-12-19 实机：力竭角色切不过去（游戏提示「角色已经力竭，无法继续战斗」）。
-# 切人超时后先屏蔽该目标一段时间（避免每轮只盯着同一个切不进去的角色反复按切换键）；
-# 若 OCR 看到力竭提示，则本轮战斗不再尝试切到该目标。
+# 切人超时后先屏蔽该目标一段时间（避免每轮只盯着同一个切不进去的角色反复按切换键）。
+# 2026-12-21 使用者拍板：去掉力竭判定（红弧跳过目标 / 「角色已经力竭」提示延长屏蔽），
+# 切人失败一律只按本超时屏蔽，不再区分是否力竭。
 SWITCH_TARGET_FAILURE_BLOCK_SECONDS = 8.0
-SWITCH_TARGET_EXHAUSTED_BLOCK_SECONDS = 300.0
-EXHAUSTED_TOAST_TEXT = "角色已经力竭"
 
 
 class NotInCombatException(Exception):
@@ -186,8 +192,8 @@ class BaseCombatTask(GameTaskBase):
     """自动战斗通用逻辑：角色列表、切人投票、切换槽/buff、freeze 计时与动作输入。
 
     继承 GameTaskBase（而非裸 BaseTask）：普攻/技能/重击/化解/闪避等所有输入与游戏内任务
-    共用同一套输入守卫（_authorize_input：未停止、窗口前台、窗口身份未变、用户未按修饰键）；
-    同时复用前台取帧/失败取证/日志工具。单测里的 FakeTaskMixin 仍可覆盖输入方法干跑。
+    共用同一套输入守卫（_authorize_input：未停止、窗口前台、窗口身份未变；2026-12-20 已取消
+    user_busy 用户按键检查）；同时复用前台取帧/失败取证/日志工具。单测里的 FakeTaskMixin 仍可覆盖输入方法干跑。
     """
 
     # 10s 上限在实机里几乎整段空转：切人确认最多给 3s，失败后进入冷却保持当前角色输出
@@ -220,16 +226,17 @@ class BaseCombatTask(GameTaskBase):
         self._combat_miss_streak = 0
         self._switch_failures = 0
         self._next_switch_allowed_at = 0.0
-        # 目标槽位 index -> 解禁时间戳（切人超时/OCR 力竭提示）；reset/战斗结束清空
+        # 目标槽位 index -> 解禁时间戳（切人超时）；reset/战斗结束清空
         self._switch_target_block_until: dict[int, float] = {}
-        # 已上报过「识别到力竭红弧」的槽位：只在状态变化时写一次 info 日志
-        self._exhausted_reported: set[int] = set()
         # 槽位 → 上次成功识别的头像模板名：战斗中头像变暗/高亮变化识别失败时按槽位沿用
         # （2026-12-18 实机：劳伦战斗中最高 0.48~0.59 不命中、回主世界才 0.87 恢复）
         self._slot_char_memory: list[str | None] = [None] * TEAM_SIZE
         # 成功切入历史（char_name -> timestamp）：触发任务会因脱战/输入守卫重置而重建
         # char 对象，保留 last_switch_in_time 才能让轮换继续往后走而不是每次从 1 号位重来
         self._char_switch_in_history: dict[str, float] = {}
+        # 增益/技能轴完成历史（char_name -> timestamp）：无切人槽读数时按完成轮次记 buff，
+        # 并跨脱战重置保留，避免辅助/奶妈永远被判 unbuffed 抢占主 C 站场
+        self._char_buff_history: dict[str, float] = {}
         # 闪光轮询诊断计数（仅日志/排查用）
         self._flash_poll_count = 0
         self._flash_poll_window = 0
@@ -311,20 +318,24 @@ class BaseCombatTask(GameTaskBase):
     # ---------------- 读屏扩展点（实机校准后覆盖） ----------------
 
     def _combat_features(self) -> list[str]:
-        raw = str(self._cfg("Combat Features", "") or "")
+        # 显式设为空串 "" 表示不触发；键缺省（如精简中文 UI 任务配置）时回退默认取证特征
+        if "Combat Features" in self.config:
+            raw = str(self._cfg("Combat Features", "") or "")
+        else:
+            raw = str(DEFAULT_COMBAT_CONFIG["Combat Features"])
         return [part.strip() for part in re.split(r"[,，\n]", raw) if part.strip()]
 
     def _raw_combat_hit(self, features, threshold) -> bool:
         return any(self.find_one(name, threshold=threshold) for name in features)
 
     def in_combat(self) -> bool:
-        """默认：配置的 Combat Features 任一模板命中即战斗中；清空配置则不触发。
+        """默认：配置的 Combat Features 任一模板命中即战斗中；显式清空配置则不触发。
 
         入战带滞回（2026-12-18 实机掉帧修复）：
         - 任一模板命中 → 立即视为战斗中（进入不延迟）；
         - 已判定战斗中但当前帧全部未命中 → 不直接判离战：继续取新帧复核，连续
-          `Combat Exit Frames`（默认 3）帧都未命中才判定退出战斗；单帧掉帧
-          （掉血/状态变化导致 4 个视频模板同时低于阈值）不再打断整轮自动战斗；
+          `Combat Exit Frames`（默认 12，见 DEFAULT_COMBAT_EXIT_FRAMES）帧都未命中才判定退出战斗；
+          单帧/短暂掉帧（掉血、大招动画等导致 4 个模板同时低于阈值）不再打断整轮自动战斗；
         - 没有真实画面帧（离线 FakeTask）时退化为连续调用计数，语义一致。
         """
         features = self._combat_features()
@@ -462,9 +473,9 @@ class BaseCombatTask(GameTaskBase):
         - 尚未记住的槽位才按 1080p 轮盘比例（PARTY_SLOT_BOXES）做已注册角色头像模板匹配；
           至少有一个已知/命中槽位才认为队伍轮盘可见；
         - count = 最远已知槽位 + 1（四个头像都在时 4；main_world.png 只有 3 个头像时 3）；
-        - current_index：各槽位优先读自己的数字角标模板（party_slot_badge_1..4），取「未力竭且
-          未检测到角标」的槽位；2026-12-19 实机当前位可以在左侧 2 号位（无角标），
-          力竭槽位的角标可能被红弧/灰暗遮住，不参与当前位候选；
+        - current_index：各槽位优先读自己的数字角标模板（party_slot_badge_1..4），取「未检测到
+          角标」的槽位；2026-12-19 实机当前位可以在左侧 2 号位（无角标）。
+          2026-12-21 起不再做力竭（红弧）判定，不再按力竭跳过槽位；
         - 头像模板缺失/未注册时保守返回 False（不进入 load_chars，不发任何输入）。
         """
         # 注册表里可能先注册角色、后补模板（模板未导出前不在 FeatureSet 里）；FeatureSet 对缺失特征会抛
@@ -475,12 +486,12 @@ class BaseCombatTask(GameTaskBase):
             return False, -1, 0
         matched: list[int] = []
         badge_hit: dict[int, bool] = {}
-        exhausted_hit: dict[int, bool] = {}
-        frame = self._current_frame()
+        slot_boxes: dict[int, object] = {}
         for index in range(TEAM_SIZE):
             box = self.char_box(index)
             if box is None:
                 continue
+            slot_boxes[index] = box
             remembered = (
                 self._slot_char_memory[index]
                 if index < len(self._slot_char_memory) else None
@@ -494,21 +505,33 @@ class BaseCombatTask(GameTaskBase):
                     self._slot_char_memory[index] = info.canonical_name
             matched.append(index)
             badge_hit[index] = self._slot_badge_visible_for(index, box)
-            exhausted_hit[index] = self._slot_exhausted(index, frame=frame)
         if not matched:
             return False, -1, 0
-        # 当前位：未力竭且没有数字键角标；力竭槽位的角标可能被红弧/灰暗遮住，
-        # 必须先排除力竭槽位，否则会把 1 号位误当当前位（2026-12-19 实机）。
-        candidates = [
-            i for i in matched
-            if not exhausted_hit.get(i, False) and not badge_hit.get(i, False)
-        ]
+        count = max(matched) + 1
+        # 队伍槽位从 0..count-1 连续排布：中间槽位（如战斗中变暗的劳伦）即使尚未记住且当帧
+        # 头像未命中，也必须纳入角标判定，否则切到该槽位后永远无法确认 current_index == index。
+        active_slots = [i for i in range(count) if i in slot_boxes]
+        for index in active_slots:
+            if index not in badge_hit:
+                badge_hit[index] = self._slot_badge_visible_for(index, slot_boxes[index])
+        # 当前位：优先取没有数字键角标的槽位；若多槽位均低于阈值（或均命中），按角标匹配置信度
+        # 最低者判为当前位（录像实测在场槽位稳定最低，消除原 candidates[0] 永远偏置 0 号位的问题）。
+        candidates = [i for i in active_slots if not badge_hit.get(i, False)]
         if not candidates:
-            candidates = [i for i in matched if not badge_hit.get(i, False)]
-        if not candidates:
-            candidates = matched
-        current_index = candidates[0]
-        return True, current_index, max(matched) + 1
+            candidates = active_slots
+        if len(candidates) == 1:
+            current_index = candidates[0]
+        else:
+            scored = []
+            for index in candidates:
+                score = self._slot_badge_score_for(index, slot_boxes[index])
+                if score is not None:
+                    scored.append((score, index))
+            if len(scored) == len(candidates):
+                current_index = min(scored)[1]
+            else:
+                current_index = candidates[0]
+        return True, current_index, count
 
     def _slot_badge_visible(self, box) -> bool:
         """该槽位左下数字键角标是否可见；角标模板缺失/读取失败时保守返回 False。"""
@@ -537,6 +560,39 @@ class BaseCombatTask(GameTaskBase):
         except Exception:
             return False
 
+    def _slot_badge_feature_for(self, index: int) -> str | None:
+        feature = (
+            PARTY_SLOT_BADGE_FEATURES[index]
+            if 0 <= index < len(PARTY_SLOT_BADGE_FEATURES) else None
+        )
+        if feature and self._feature_available(feature):
+            return feature
+        if self._feature_available(PARTY_SLOT_BADGE_FEATURE):
+            return PARTY_SLOT_BADGE_FEATURE
+        return None
+
+    def _slot_badge_score_for(self, index: int, box) -> float | None:
+        """读取该槽位角标模板的原始最高置信度（不走稳健兜底），用于多候选消歧。"""
+        feature = self._slot_badge_feature_for(index)
+        if not feature:
+            return None
+        finder = getattr(self, "find_feature", None)
+        if not callable(finder):
+            return None
+        try:
+            boxes = finder(feature, box=box, threshold=0.01, limit=1, robust_fallback=False)
+        except TypeError:
+            try:
+                boxes = finder(feature, box=box, threshold=0.01, limit=1)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if not boxes:
+            return None
+        best = max(boxes, key=lambda b: float(getattr(b, "confidence", 0.0) or 0.0))
+        return float(getattr(best, "confidence", 0.0) or 0.0)
+
     def _slot_badge_visible_for(self, index: int, box) -> bool:
         """优先用该槽位自己的数字角标模板（1/2/3/4），模板缺失时退回通用角标模板。"""
         feature = (
@@ -555,28 +611,8 @@ class BaseCombatTask(GameTaskBase):
                 return False
         return self._slot_badge_visible(box)
 
-    def _slot_exhausted(self, index: int, frame=None) -> bool:
-        """槽位 index 是否力竭（红弧标记）。只读画面；无帧/异常返回 False。"""
-        try:
-            box = self.char_box(index)
-            if frame is None:
-                frame = self._current_frame()
-            exhausted = slot_is_exhausted(frame, box)
-        except Exception as exc:
-            self._log_debug(f"读取槽位 {index} 力竭红弧失败: {exc}")
-            return False
-        if exhausted:
-            if index not in self._exhausted_reported:
-                self._exhausted_reported.add(index)
-                self._log_info(
-                    f"槽位 {index} 识别到力竭红弧标记：不会切换到这个角色"
-                )
-        else:
-            self._exhausted_reported.discard(index)
-        return exhausted
-
     def _switch_target_blocked(self, char: BaseChar) -> bool:
-        """目标是否在切人失败/力竭提示后的屏蔽期内。"""
+        """目标是否在切人失败后的屏蔽期内。"""
         until = self._switch_target_block_until.get(char.index, 0.0)
         if until <= 0:
             return False
@@ -584,22 +620,6 @@ class BaseCombatTask(GameTaskBase):
             self._switch_target_block_until.pop(char.index, None)
             return False
         return True
-
-    def _switch_exhausted_toast(self, frame=None) -> bool:
-        """当前帧是否出现「角色已经力竭」提示（OCR 只读；离线桩/异常返回 False）。"""
-        ocr = getattr(self, "ocr", None)
-        if not callable(ocr):
-            return False
-        try:
-            if frame is None:
-                frame = self._current_frame()
-            kwargs = {"match": self._contains_pattern(EXHAUSTED_TOAST_TEXT), "log": False}
-            if frame is not None:
-                kwargs["frame"] = frame
-            return bool(ocr(**kwargs))
-        except Exception as exc:
-            self._log_debug(f"读取力竭提示 OCR 失败: {exc}")
-            return False
 
     def in_team(self) -> tuple[bool, int, int]:
         try:
@@ -669,7 +689,7 @@ class BaseCombatTask(GameTaskBase):
         return self._action_cooldown_elapsed(name)
 
     def use_ultimate(self) -> bool:
-        return self._cfg_bool("Use Ultimate", True)
+        return cfg_bool(self.config, "释放终结技（大招）", "Use Ultimate", True)
 
     # ---------------- 热键 ----------------
 
@@ -679,15 +699,26 @@ class BaseCombatTask(GameTaskBase):
         raw = None
         getter = getattr(self, "get_global_config", None)
         if callable(getter):
-            try:
-                raw = getter(COMBAT_HOTKEY_NAME)
-            except Exception:
-                raw = None
+            for option_name in (COMBAT_HOTKEY_NAME, LEGACY_COMBAT_HOTKEY_NAME):
+                try:
+                    raw = getter(option_name)
+                except Exception:
+                    raw = None
+                if raw:
+                    break
         merged = dict(DEFAULT_HOTKEYS)
         if raw:
-            for key, value in dict(raw).items():
-                if key in merged and value is not None and str(value).strip():
-                    merged[key] = value
+            raw_dict = dict(raw)
+            for ui_key, internal_key in HOTKEY_UI_TO_INTERNAL:
+                val = raw_dict.get(ui_key)
+                if val is None or not str(val).strip():
+                    val = raw_dict.get(internal_key)
+                if val is not None and str(val).strip():
+                    merged[internal_key] = val
+            for key in ("Extra Key", "Lock Key"):
+                val = raw_dict.get(key)
+                if val is not None and str(val).strip():
+                    merged[key] = val
         self.key_config = merged
         return self.key_config
 
@@ -734,7 +765,8 @@ class BaseCombatTask(GameTaskBase):
     def hold_action_key(self, action: str, duration: float, char: BaseChar | None = None) -> bool:
         """按住一个动作键 duration 秒（用于长按 E 战技等）。
 
-        键盘键走 send_key(down_time=...)，鼠标键不支持长按，退回点按 send_hotkey()。
+        键盘键走 send_key_down → combat_sleep(duration)（~30fps 轮询闪光）→ finally send_key_up
+        （离线桩缺少 down/up 时回退 send_key(down_time=...)）；鼠标键不支持长按，退回点按 send_hotkey()。
         缺按键配置时不发键并返回 False（与 send_action_key 一致）。
         """
         key = self.get_action_key(action)
@@ -775,10 +807,10 @@ class BaseCombatTask(GameTaskBase):
     # ---------------- 红黄闪光反应 ----------------
 
     def flash_reaction_enabled(self) -> bool:
-        return self._cfg_bool("React to Flash", True)
+        return cfg_bool(self.config, "红黄闪光化解/闪避", "React to Flash", True)
 
     def flash_audio_enabled(self) -> bool:
-        return self._cfg_bool("React to Flash Audio", True)
+        return cfg_bool(self.config, "闪光提示音辅助", "React to Flash Audio", True)
 
     def _flash_audio_templates(self) -> dict[str, str]:
         """解析黄/红提示音参考 WAV：支持绝对路径与相对项目根目录/当前目录路径；缺失则跳过。"""
@@ -809,7 +841,7 @@ class BaseCombatTask(GameTaskBase):
         return templates
 
     def _flash_audio_process_name(self) -> str:
-        # 进程名归全局设置页「Game Install」；任务配置不再持有（同 tasks/launcher.py 的口径）
+        # 进程名归全局设置页「游戏安装」（兼容旧 Game Install）；任务配置不再持有（同 tasks/launcher.py 口径）
         return game_env.game_exe(self)
 
     def _flash_polling_enabled(self) -> bool:
@@ -1176,12 +1208,24 @@ class BaseCombatTask(GameTaskBase):
                 recorded = self._char_switch_in_history.get(name) if name else None
                 if recorded is not None and recorded > char.last_switch_in_time:
                     char.last_switch_in_time = recorded
+                buff_recorded = self._char_buff_history.get(name) if name else None
+                if buff_recorded is not None and buff_recorded > char.last_buff_time:
+                    char.last_buff_time = buff_recorded
             new_chars[index] = char
         self.chars = new_chars
         apply_team_char_classes(self, self.chars, root=self.custom_team_root)
+        # 队伍已有已知主 C（如侦探）时，未识别出的槽位兜底 BaseChar 不得冒充第二主 C 抢占站场
+        # （2026-12-23 实机：劳伦头像未命中变成 BaseChar(MainDps)，辅助每次回主 C 都切给劳伦硬站 6s）。
+        has_known_main_dps = any(
+            char is not None and char.char_name is not None and char.is_main_dps
+            for char in self.chars
+        )
         for char in self.chars:
             if char is not None:
                 char.reset_state()
+                if has_known_main_dps and type(char) is BaseChar and char.char_name is None:
+                    char.set_char_type(CharType.SUB_DPS)
+                    char.perform_window = min(char.perform_window, 2.5)
                 char.is_current_char = char.index == current_index
                 info = get_character_info(char.char_name)
                 if info is not None and 0 <= char.index < len(self._slot_char_memory):
@@ -1331,9 +1375,6 @@ class BaseCombatTask(GameTaskBase):
             if self._switch_target_blocked(char):
                 self._log_debug(f"switch skip blocked target index={char.index} name={char}")
                 continue
-            if self._slot_exhausted(char.index):
-                self._log_debug(f"switch skip exhausted target index={char.index} name={char}")
-                continue
             candidates.append(char)
         if not candidates:
             return current_char
@@ -1447,9 +1488,7 @@ class BaseCombatTask(GameTaskBase):
     def _backoff_switch(self, message: str, switch_to: BaseChar | None = None) -> bool:
         """切人未确认/队伍暂失识别时退避：记冷却并保持当前角色输出，不结束整轮战斗。
 
-        2026-12-19 实机：目标角色已力竭时游戏拒绝切换并弹「角色已经力竭，无法继续战斗」，
-        旧实现每轮都重新选中同一个力竭角色反复按切换键。现在按目标记屏蔽：
-        超时先屏蔽该目标；OCR 看到力竭提示则本轮战斗都不再尝试它。
+        超时后按目标短暂屏蔽（SWITCH_TARGET_FAILURE_BLOCK_SECONDS），下次切人换其它目标。
         """
         self._log_warning(message)
         self._switch_failures = getattr(self, "_switch_failures", 0) + 1
@@ -1457,14 +1496,7 @@ class BaseCombatTask(GameTaskBase):
         cooldown = max(0.2, self._cfg_float("Switch Retry Cooldown", self.SWITCH_FAILURE_COOLDOWN))
         self._next_switch_allowed_at = now + cooldown
         if switch_to is not None:
-            block_seconds = SWITCH_TARGET_FAILURE_BLOCK_SECONDS
-            if self._switch_exhausted_toast():
-                block_seconds = SWITCH_TARGET_EXHAUSTED_BLOCK_SECONDS
-                self._log_warning(
-                    f"检测到「{EXHAUSTED_TOAST_TEXT}」提示：目标 {switch_to} 已力竭，"
-                    f"本轮战斗不再切到该角色（屏蔽 {SWITCH_TARGET_EXHAUSTED_BLOCK_SECONDS:.0f}s）"
-                )
-            until = now + block_seconds
+            until = now + SWITCH_TARGET_FAILURE_BLOCK_SECONDS
             self._switch_target_block_until[switch_to.index] = max(
                 self._switch_target_block_until.get(switch_to.index, 0.0), until
             )
@@ -1553,7 +1585,9 @@ class BaseCombatTask(GameTaskBase):
         return True
 
     def switch_healer_enabled(self) -> bool:
-        return self._cfg_bool("Switch to Healer before and after Combat", True)
+        return cfg_bool(
+            self.config, "战前战后切治疗", "Switch to Healer before and after Combat", False
+        )
 
     def switch_healer(self) -> bool:
         if not self.switch_healer_enabled():
@@ -1593,7 +1627,11 @@ class BaseCombatTask(GameTaskBase):
             self._warn_once("team_unready", "战斗中未能识别队伍或读取角色，跳过本轮自动战斗")
             return False
 
-        limit = self._cfg_float("Max Combat Seconds", 600.0) if max_seconds is None else float(max_seconds)
+        limit = (
+            cfg_float(self.config, "单轮最长战斗（秒）", "Max Combat Seconds", 600.0)
+            if max_seconds is None
+            else float(max_seconds)
+        )
         combat_start = time.time()
         switched_to_healer = False
         ran = False
@@ -1663,7 +1701,6 @@ class BaseCombatTask(GameTaskBase):
         if current is not None:
             current.on_combat_end(self.chars)
         self._switch_target_block_until = {}
-        self._exhausted_reported = set()
         for char in self.chars:
             if char is not None:
                 char.reset_state()
@@ -1685,7 +1722,6 @@ class BaseCombatTask(GameTaskBase):
         self._switch_failures = 0
         self._next_switch_allowed_at = 0.0
         self._switch_target_block_until = {}
-        self._exhausted_reported = set()
         self._flash_poll_count = 0
         self._flash_poll_window = 0
         self._flash_hit_count = 0

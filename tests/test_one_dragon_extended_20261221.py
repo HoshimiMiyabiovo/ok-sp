@@ -91,26 +91,24 @@ class OneDragonDefaultsTest(unittest.TestCase):
 
         with mock.patch.object(BaseTask, "__init__", fake_base_init):
             task = OneDragonTask()
-        for key in NEW_SWITCHES:
-            self.assertIn(key, task.default_config, key)
-            self.assertFalse(task.default_config[key], key)
-            self.assertIn(key, task.config_description, key)
-        # 既有前 6 个开关位置/默认值不变，新开关排在后面
+        # 前 6 个已实机日常步骤排最前、默认开；未实机扩展项收进两个多选组、默认空
         self.assertEqual(
-            list(task.default_config)[:6],
-            ["Run Mall Monthly", "Run Todo Daily", "Claim Mail", "Run Estate", "Run Stamina",
-             "Run Detective Pass"],
+            list(task.default_config),
+            ["商城月度采购", "待办事项", "邮箱领取", "城市地产收益", "历练清体力", "侦探行令",
+             "实验性日常项目", "实验性活动项目"],
         )
-        for key in ("Training Category", "Training Dungeon", "Training Difficulty",
-                    "Training Multiplier", "Training Max Runs", "Training Stamina Budget",
-                    "Training Reserve Stamina", "Training Queue",
-                    "Verify Mail Button State", "Pass Weekly Cap Guard",
-                    "Sign Page Title Texts", "Roam Page Title Texts",
-                    "Stage Plan Claim Texts", "Dispatch Assist Entry Text",
-                    "Boost With Coffee", "Retry Delay Seconds", "Max Consecutive Failures",
-                    "Coffee Mode", "Vine Strategy" if "Vine Strategy" in task.default_config else "Strategy",
-                    "Hotel Level", "Hotel Claim Incentive"):
-            self.assertIn(key, task.default_config, key)
+        self.assertEqual(task.default_config["实验性日常项目"], [])
+        self.assertEqual(task.default_config["实验性活动项目"], [])
+        self.assertEqual(
+            task.config_type["实验性日常项目"]["options"],
+            ["漫游足迹礼盒", "活动签到", "一键派遣", "阶段计划", "补活跃"],
+        )
+        self.assertEqual(
+            task.config_type["实验性活动项目"]["options"],
+            ["咖啡工坊", "红藤秘弈", "希尔伯特旅馆"],
+        )
+        for key in task.default_config:
+            self.assertIn(key, task.config_description, key)
         # 咖啡补活跃回调已注入
         self.assertTrue(callable(getattr(task, "coffee_runner", None)))
 

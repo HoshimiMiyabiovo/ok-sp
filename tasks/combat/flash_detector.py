@@ -28,7 +28,7 @@
   当前像素数没有明显突增就抑制（同一段 3-4 帧闪光只按键一次、常驻红/黄色场景不重复触发）。
 
 本模块只做纯读帧识别（输入 BGR ndarray，输出检测结果/指标），不发按键；
-按键反应由 BaseCombatTask.react_to_flash / 角色轴负责。阈值与排除区在 1080p 上标定，
+按键反应由 BaseCombatTask.poll_flash() / react_to_flash() 统一负责。阈值与排除区在 1080p 上标定，
 其它分辨率按面积/高度缩放；视频二压后的实机阈值仍需实机校准。
 """
 
@@ -80,7 +80,6 @@ class FlashThresholds:
     yellow_col_cov_min: float = 0.09
     yellow_row_frac_min: float = 0.07
     yellow_col_frac_min: float = 0.015
-    yellow_col_frac_strong_min: float = 0.035
     yellow_col_cov_strong_min: float = 0.25
     yellow_arm_guard_row_cov_min: float = 0.45
     yellow_arm_guard_row_frac_min: float = 0.15

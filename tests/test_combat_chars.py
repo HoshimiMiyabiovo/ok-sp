@@ -48,7 +48,8 @@ BUILTIN_TYPES = (
 ALL_ACTIONS = ("skill", "ultimate", "execute", "extra", "parry")
 TIMING_ATTRS = (
     "ULTIMATE_TIMEOUT", "SKILL_TIMEOUT", "CHARGED_SKILL_DURATION",
-    "HEAVY_ATTACK_DURATION", "ATTACK_BURST", "ATTACK_INTERVAL", "NORMAL_ATTACK_INTERVAL",
+    "HEAVY_ATTACK_DURATION", "SKILL_CHAIN_INTERVAL", "SKILL_COOLDOWN_WAIT_CAP",
+    "ATTACK_BURST", "ATTACK_INTERVAL", "NORMAL_ATTACK_INTERVAL",
     "LEAP_INTERVAL",
 )
 CLASS_TEMPLATES = dict(zip(BUILTIN_CLASSES, BUILTIN_TEMPLATES))
@@ -265,8 +266,65 @@ class BuiltinRotationTest(unittest.TestCase):
         self.assertIn("e", task.key_downs)
         self.assertIn("e", task.key_ups)
         self.assertTrue(task.key_hold_log)
-        self.assertEqual(energy_checks["count"], 2)
+        self.assertGreaterEqual(energy_checks["count"], 2)
         self.assertEqual(task.key_downs.count("e"), 1)
+
+    def test_detective_fires_hold_e_when_energy_fills_after_heavy_attack(self):
+        # 2026-12-21 实机 t=71s 回归：能量在重击后才满 100%（HOLD E 亮起），
+        # 旧实现只在短 E 链后检查一次就切人，直接把满能量浪费给下一位队友。
+        task = self._make_task(Detective, current_index=0)
+        task.action_state = {action: True for action in ALL_ACTIONS}
+        char = task.chars[0]
+        self.assertEqual(char.perform_window, 10.0)
+        self.assertEqual(char.HEAVY_ATTACK_DURATION, 0.9)
+        self._shorten_rotation(char)
+        char.perform_window = 0.8
+        energy_state = {"seen_heavy": False, "fired": False}
+        orig_heavy = char.heavy_attack
+
+        def track_heavy(*args, **kwargs):
+            energy_state["seen_heavy"] = True
+            return orig_heavy(*args, **kwargs)
+
+        char.heavy_attack = track_heavy
+        task.is_player_energy_full = lambda: energy_state["seen_heavy"] and not energy_state["fired"]
+        orig_hold = char.hold_skill
+
+        def track_hold(*args, **kwargs):
+            energy_state["fired"] = True
+            return orig_hold(*args, **kwargs)
+
+        char.hold_skill = track_hold
+        char.perform()
+        self.assertTrue(energy_state["seen_heavy"], "侦探应执行重击")
+        self.assertTrue(energy_state["fired"], "重击后能量满应立刻释放强化长按 E")
+        self.assertIn("e", task.key_downs)
+        self.assertIn("e", task.key_ups)
+
+    def test_support_rotation_marks_buff_and_avoids_healer_bounce(self):
+        # 2026-12-21 实机回归：无切人槽读数时，辅助/治疗完成技能轴后必须记 last_buff_time，
+        # 避免 Firtho -> CynthiaII -> Firtho 鬼畜回切抢占侦探站场。
+        task = self._make_task(Firtho, current_index=3)
+        task.chars[0] = Detective(task, 0, char_name="char_detective", char_type=CharType.MAIN_DPS)
+        task.chars[1] = Lorin(task, 1, char_name="char_lorin", char_type=CharType.SUB_DPS)
+        task.chars[2] = CynthiaII(task, 2, char_name="char_cynthia_ii", char_type=CharType.SUB_DPS)
+        for char in task.chars:
+            char.is_current_char = char.index == 3
+            self._shorten_rotation(char)
+            char.perform_window = 0.8
+        task.action_state = {"skill": True, "ultimate": True, "execute": False, "parry": False}
+        firtho = task.chars[3]
+        firtho.perform()
+        self.assertGreater(firtho.last_buff_time, 0)
+        self.assertTrue(firtho.has_buff())
+        self.assertIn("char_firtho", task._char_buff_history)
+        # 模拟 CynthiaII 也完成轮次并切回主 C：此时不能再因 unbuffed_healer 弹回法索
+        cynthia = task.chars[2]
+        task.action_state = {"skill": True, "ultimate": True, "execute": False, "parry": False}
+        cynthia.is_current_char = True
+        task.team_index = 2
+        next_target = task._choose_switch_target(cynthia, has_intro=False)
+        self.assertIsNot(next_target, firtho)
 
     def test_detective_short_e_gated_by_bullet_count_long_e_ignores_bullets(self):
         # 2026-12-19 使用者口径：短按 E 只受子弹数量限制（0 发时不空按），
@@ -367,6 +425,104 @@ class BuiltinRotationTest(unittest.TestCase):
                 self.assertTrue(char.is_current_char)
                 self.assertGreater(task._next_switch_allowed_at, 0)
                 self.assertTrue(task.clicks or "mouse_down" in task.events)
+
+    def test_detective_fires_hold_e_before_ultimate_when_already_full(self):
+        # 2026-12-23 回归：进场时能量条已满，应先打强化长按 E 再开 Q 取消后摇，
+        # 避免先按 Q 进 ~1.8s 动画直接把紧随其后的长按 E 吞掉。
+        task = self._make_task(Detective, current_index=0)
+        task.action_state = {"skill": True, "ultimate": True, "execute": False, "parry": False}
+        order: list[str] = []
+        energy_ready = {"value": True}
+        task.is_player_energy_full = lambda: energy_ready["value"]
+        char = task.chars[0]
+        self._shorten_rotation(char)
+        char.perform_window = 0.5
+        orig_hold = char.hold_skill
+        orig_ult = char.click_ultimate
+
+        def track_hold(*args, **kwargs):
+            order.append("hold_e")
+            energy_ready["value"] = False
+            return orig_hold(*args, **kwargs)
+
+        def track_ult(*args, **kwargs):
+            order.append("q")
+            return orig_ult(*args, **kwargs)
+
+        char.hold_skill = track_hold
+        char.click_ultimate = track_ult
+        char.perform()
+        self.assertGreaterEqual(len(order), 2)
+        self.assertEqual(order[:2], ["hold_e", "q"])
+
+    def test_detective_short_e_chain_waits_cooldown_without_normal_attack_interrupt(self):
+        # 2026-12-23 实机录像回归：E1→E2→E3 段间只能等盲发冷却，不能插普攻打断三段连招；
+        # 并在连招中途能量刚满时立刻释放强化长按 E，而不是拖到第二个大招。
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Assumed Action Cooldown": 0.06,
+            },
+            team_index=0,
+        )
+        task.chars = [
+            cls(task, index, char_name=CLASS_TEMPLATES[cls], char_type=CLASS_TYPES[cls])
+            for index, cls in enumerate(BUILTIN_CLASSES[:4])
+        ]
+        for char in task.chars:
+            char.is_current_char = char.index == 0
+        det = task.chars[0]
+        det.SKILL_CHAIN_INTERVAL = 0.02
+        det.SKILL_COOLDOWN_WAIT_CAP = 0.15
+        det.ULTIMATE_TIMEOUT = 0.02
+        det.SKILL_TIMEOUT = 0.02
+        det.HEAVY_ATTACK_DURATION = 0.02
+        det.CHARGED_SKILL_DURATION = 0.02
+        det.ATTACK_BURST = 0.02
+        det.ATTACK_INTERVAL = 0.01
+        det.perform_window = 0.6
+        # 记录从第 1 段 E 到第 3 段 E 期间的所有事件：中间不得穿插普攻 click
+        seq: list[str] = []
+        skill_hits = {"n": 0}
+        energy_full = {"val": False}
+        orig_send = task.send_action_key
+        orig_click = task.click
+        orig_hold = det.hold_skill
+
+        def track_send(action, char=None):
+            res = orig_send(action, char)
+            if action == "skill" and res:
+                skill_hits["n"] += 1
+                seq.append(f"E{skill_hits['n']}")
+                if skill_hits["n"] == 3:
+                    energy_full["val"] = True
+            return res
+
+        def track_click(*args, **kwargs):
+            seq.append("LMB")
+            return orig_click(*args, **kwargs)
+
+        def track_hold(*args, **kwargs):
+            seq.append("HOLD_E")
+            energy_full["val"] = False
+            return orig_hold(*args, **kwargs)
+
+        task.send_action_key = track_send
+        task.click = track_click
+        det.hold_skill = track_hold
+        task.is_player_energy_full = lambda: energy_full["val"]
+        det.perform()
+        # 必须干净打出 E1 → E2 → E3 → HOLD_E，且 E1..E3 之间零普攻打断
+        self.assertIn("E1", seq)
+        self.assertIn("E2", seq)
+        self.assertIn("E3", seq)
+        self.assertIn("HOLD_E", seq)
+        i1, i2, i3 = seq.index("E1"), seq.index("E2"), seq.index("E3")
+        self.assertLess(i1, i2)
+        self.assertLess(i2, i3)
+        self.assertNotIn("LMB", seq[i1:i3], f"E1~E3 之间不应穿插普攻打断连招: {seq}")
+        self.assertEqual(seq[i3 + 1], "HOLD_E", f"第 3 段 E 满能量后应立刻强化长按 E: {seq}")
 
     def test_combat_detection_failure_stops_rotation(self):
         for cls in BUILTIN_CLASSES:

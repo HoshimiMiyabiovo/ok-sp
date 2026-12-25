@@ -30,7 +30,6 @@ from tasks.combat.auto_combat import AutoCombatTask  # noqa: E402
 from tasks.combat.base_task import (  # noqa: E402
     DEFAULT_COMBAT_CONFIG,
     DEFAULT_COMBAT_FEATURE_NAMES,
-    EXHAUSTED_TOAST_TEXT,
     PARTY_SLOT_BOXES,
     PLAYER_AMMO_FULL_FEATURE,
     PLAYER_ENERGY_FULL_FEATURE,
@@ -298,30 +297,28 @@ class DefaultsTest(unittest.TestCase):
         self.assertFalse(task.default_config["_enabled"])
         # 配置直接带 _enabled=true 启动（不走 disable()）时 run() 也必须能读到该标志
         self.assertFalse(task._reset_combat_on_run)
-        for key in ("Combat Features", "Combat Feature Threshold", "Combat Exit Frames",
-                    "Ammo Full Feature", "Energy Full Feature", "Execute Prompt Feature",
-                    "Max Combat Seconds",
-                    "Use Ultimate", "Switch to Healer before and after Combat",
-                    "Switch Retry Cooldown",
-                    "Assumed Actions", "Assumed Action Cooldown", "React to Flash",
-                    "Flash Diagnostic Seconds"):
+        for key in ("释放终结技（大招）", "红黄闪光化解/闪避", "闪光提示音辅助",
+                    "战前战后切治疗", "单轮最长战斗（秒）"):
             self.assertIn(key, task.default_config)
             self.assertIn(key, task.config_description)
         for key in task.default_config:
             if not key.startswith("_"):
                 self.assertIn(key, task.config_description, f"{key} 缺少 config_description")
-        self.assertEqual(task.default_config["Combat Exit Frames"], 3)
-        self.assertEqual(task.default_config["Assumed Actions"], "skill,ultimate")
-        self.assertEqual(task.default_config["Assumed Action Cooldown"], 0.5)
-        self.assertTrue(task.default_config["React to Flash"])
+        self.assertTrue(task.default_config["释放终结技（大招）"])
+        self.assertTrue(task.default_config["红黄闪光化解/闪避"])
+        self.assertTrue(task.default_config["闪光提示音辅助"])
+        self.assertFalse(task.default_config["战前战后切治疗"])
+        self.assertEqual(task.default_config["单轮最长战斗（秒）"], 600)
+        # 底层特征名/阈值保留在 DEFAULT_COMBAT_CONFIG 常量中，不暴露在 GUI 面板
+        self.assertEqual(DEFAULT_COMBAT_CONFIG["Combat Exit Frames"], 12)
+        self.assertEqual(DEFAULT_COMBAT_CONFIG["Assumed Actions"], "skill,ultimate")
+        self.assertEqual(DEFAULT_COMBAT_CONFIG["Assumed Action Cooldown"], 0.5)
         self.assertEqual(
-            task.default_config["Combat Features"], ",".join(DEFAULT_COMBAT_FEATURE_NAMES)
+            DEFAULT_COMBAT_CONFIG["Combat Features"], ",".join(DEFAULT_COMBAT_FEATURE_NAMES)
         )
-        self.assertEqual(task.default_config["Ammo Full Feature"], PLAYER_AMMO_FULL_FEATURE)
-        self.assertEqual(task.default_config["Energy Full Feature"], PLAYER_ENERGY_FULL_FEATURE)
-        self.assertEqual(task.default_config["Execute Prompt Feature"], EXECUTE_PROMPT_FEATURE)
-        self.assertTrue(task.default_config["Combat Features"])
-        self.assertEqual(task.default_config["Max Combat Seconds"], 600)
+        self.assertEqual(DEFAULT_COMBAT_CONFIG["Ammo Full Feature"], PLAYER_AMMO_FULL_FEATURE)
+        self.assertEqual(DEFAULT_COMBAT_CONFIG["Energy Full Feature"], PLAYER_ENERGY_FULL_FEATURE)
+        self.assertEqual(DEFAULT_COMBAT_CONFIG["Execute Prompt Feature"], EXECUTE_PROMPT_FEATURE)
 
     def test_config_registers_trigger_and_hotkeys(self):
         source = (ROOT / "config.py").read_text(encoding="utf-8")
@@ -503,10 +500,26 @@ class SwitchVotingTest(unittest.TestCase):
         ]
         task.chars = chars
         task._char_switch_in_history["char_b"] = time.time()
+        buff_ts = time.time()
+        task._char_buff_history["char_c"] = buff_ts
         task.support_chain_without_intro = 2
         task.reset_combat_state("test reset")
         self.assertEqual(task.support_chain_without_intro, 2)
         self.assertIn("char_b", task._char_switch_in_history)
+        self.assertEqual(task._char_buff_history["char_c"], buff_ts)
+        # 重加载队伍后 buff 历史应恢复到新角色实例上（假脱战不丢 buff 计时）
+        char_registry.clear_characters()
+        char_registry.register_character(CharA, "char_a", CharType.MAIN_DPS)
+        char_registry.register_character(CharB, "char_b", CharType.SUB_DPS)
+        char_registry.register_character(CharC, "char_c", CharType.HEALER)
+        char_registry.register_character(CharD, "char_d", CharType.MAIN_DPS)
+        try:
+            task.templates = {f"box{i}": f"char_{chr(ord('a') + i)}" for i in range(4)}
+            self.assertTrue(task.load_chars())
+            self.assertEqual(task.chars[2].last_buff_time, buff_ts)
+            self.assertTrue(task.chars[2].has_buff())
+        finally:
+            char_registry.clear_characters()
 
 
 class SwitchExecutionTest(unittest.TestCase):
@@ -584,15 +597,15 @@ class SwitchExecutionTest(unittest.TestCase):
         self.assertEqual([e for e in task.events if isinstance(e, tuple)], [])
 
     def test_switch_healer(self):
-        task = FakeCombatTask()
+        task = FakeCombatTask(config={"Switch to Healer before and after Combat": True})
         main, sub, healer = build_team(task, current_index=0)
         self.assertTrue(task.switch_healer())
         self.assertIs(task.get_current_char(), healer)
-        task2 = FakeCombatTask(config={"Switch to Healer before and after Combat": False})
+        task2 = FakeCombatTask()
         main2, sub2, healer2 = build_team(task2, current_index=0)
-        self.assertFalse(task2.switch_healer())
+        self.assertFalse(task2.switch_healer())  # 默认关闭，避免假脱战频繁强切治疗
         self.assertIs(task2.get_current_char(), main2)
-        task3 = FakeCombatTask()
+        task3 = FakeCombatTask(config={"Switch to Healer before and after Combat": True})
         _, _, healer3 = build_team(task3, current_index=2)
         self.assertFalse(task3.switch_healer())
 
@@ -1060,6 +1073,12 @@ class CombatLoopTest(unittest.TestCase):
         self.assertFalse(BaseCombatTask.in_combat(task))
         self.assertFalse(task.has_log("warning", "Combat Features"))
 
+        # 键缺省（精简中文 UI 配置）时回退默认取证模板，不告警
+        task.config.pop("Combat Features", None)
+        self.assertEqual(task._combat_features(), list(DEFAULT_COMBAT_FEATURE_NAMES))
+        self.assertFalse(BaseCombatTask.in_combat(task))
+        self.assertFalse(task.has_log("warning", "Combat Features"))
+
         task.config["Combat Features"] = ""
         self.assertFalse(BaseCombatTask.in_combat(task))
         self.assertTrue(task.has_log("warning", "Combat Features"))
@@ -1270,6 +1289,68 @@ class CombatRobustnessTest(unittest.TestCase):
         self.assertEqual(char.char_name, "char_b")
         self.assertEqual(char.index, 1)
 
+    def test_unrecognized_basechar_demoted_when_known_main_dps_exists(self):
+        # 2026-12-23 实机回归：劳伦（槽位 1）战斗中头像未识别回落 BaseChar 时，
+        # 队伍已有已知主 C（CharA），绝不能把未知 BaseChar 当成第二主 C 抢占站场。
+        task = FakeCombatTask(team_index=0)
+        task.templates = {"box0": "char_a", "box2": "char_c", "box3": "char_d"}
+        self.assertTrue(task.load_chars())
+        self.assertIsInstance(task.chars[0], CharA)
+        self.assertIs(type(task.chars[1]), BaseChar)
+        self.assertEqual(task.chars[1].char_type, CharType.SUB_DPS)
+        self.assertLessEqual(task.chars[1].perform_window, 2.5)
+        # 模拟常见 1 主 C + 3 非主 C 阵容：辅助 buff 均齐时，切回主 C 必须选已知主 C（CharA）
+        task.chars[3].set_char_type(CharType.SUB_DPS)
+        for idx in (1, 2, 3):
+            task.chars[idx].mark_buff_applied()
+        task.chars[0].last_switch_in_time = time.time() - 5.0
+        target = task._choose_switch_target(task.chars[2], has_intro=False)
+        self.assertIs(target, task.chars[0])
+
+    def test_team_state_checks_unmatched_middle_slot_and_breaks_ties_by_badge_score(self):
+        # 2026-12-23 实机回归：
+        # 1) 槽位 1 头像未命中且未记住，但 0/2/3 已命中（count=4）：槽位 1 仍须纳入角标判定，
+        #    切到槽位 1 后能准确返回 current_index=1，不再切人 3s 超时。
+        task = FakeCombatTask()
+        task.templates = {"box0": "char_a", "box2": "char_c", "box3": "char_d"}
+        task._slot_badge_visible = lambda box: box != "box1"
+        in_team, current_index, count = BaseCombatTask.get_team_state(task)
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 1)
+        self.assertEqual(count, 4)
+
+        # 2) 多槽位角标均低于阈值时（如录像中槽位 2=0.60、真正在场的槽位 3=0.48），
+        #    按角标最低置信度选当前位，消除原 candidates[0] 永远偏置下标小的槽位。
+        task2 = FakeCombatTask()
+        task2._slot_char_memory = ["char_a", "char_b", "char_c", "char_d"]
+        task2._slot_badge_visible = lambda box: box in ("box0", "box1")
+        scores = {"box2": 0.60, "box3": 0.48}
+        task2._slot_badge_score_for = lambda idx, box: scores.get(box)
+        in_team2, current_index2, count2 = BaseCombatTask.get_team_state(task2)
+        self.assertTrue(in_team2)
+        self.assertEqual(current_index2, 3)
+        self.assertEqual(count2, 4)
+
+    def test_auto_combat_seeds_team_memory_out_of_combat_throttled(self):
+        # 2026-12-23 回归：AutoCombatTask 脱战主世界期间应顺手预热头像记忆（带节流），
+        # 避免进战后劳伦等头像变暗漏认。
+        task = FakeCombatTask()
+        task.combat = False
+        task._current_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        task.templates = {
+            "box0": "char_a", "box1": "char_b", "box2": "char_c", "box3": "char_d",
+        }
+        task.TEAM_MEMORY_SEED_INTERVAL = 1.5
+        task._last_team_seed_at = 0.0
+        task._maybe_seed_team_memory_out_of_combat = (
+            AutoCombatTask._maybe_seed_team_memory_out_of_combat.__get__(task, type(task))
+        )
+        self.assertFalse(AutoCombatTask.run_auto_combat(task))
+        self.assertEqual(task._slot_char_memory[:4], ["char_a", "char_b", "char_c", "char_d"])
+        # 4 个槽位全部记住后，不再重复调 seed_team_memory
+        task.seed_team_memory = mock.Mock(side_effect=AssertionError("全部记住后不应再预热"))
+        self.assertFalse(AutoCombatTask.run_auto_combat(task))
+
 
 class BlindActionTest(unittest.TestCase):
     """2026-12-19：E/Q 按 Assumed Actions 盲发 + 发键冷却；F 处决必须识别到提示才按
@@ -1356,8 +1437,8 @@ class BlindActionTest(unittest.TestCase):
             char = task.chars[0]
             for attr in (
                 "ULTIMATE_TIMEOUT", "SKILL_TIMEOUT", "CHARGED_SKILL_DURATION",
-                "HEAVY_ATTACK_DURATION", "ATTACK_BURST", "ATTACK_INTERVAL",
-                "NORMAL_ATTACK_INTERVAL",
+                "HEAVY_ATTACK_DURATION", "SKILL_CHAIN_INTERVAL", "SKILL_COOLDOWN_WAIT_CAP",
+                "ATTACK_BURST", "ATTACK_INTERVAL", "NORMAL_ATTACK_INTERVAL",
             ):
                 if hasattr(char, attr):
                     setattr(char, attr, 0.02)
@@ -1716,26 +1797,6 @@ class ExhaustedTargetTest(unittest.TestCase):
         self.assertFalse(slot_is_exhausted(None, boxes[0]))
         self.assertFalse(slot_is_exhausted(frame, None))
 
-    def test_team_state_current_ignores_exhausted_badge_gap(self):
-        task = FakeCombatTask()
-        task._slot_char_memory = ["char_a", "char_b", "char_c", "char_d"]
-        # 实机：只有 3 号位角标可读；1 号位被力竭红弧压住角标、4 号位力竭看不到角标，
-        # 当前位实际是 2 号位（旧逻辑会误判成 1 号位）
-        task._slot_badge_visible = lambda box: box == "box2"
-        task._slot_exhausted = lambda index, frame=None: index in (0, 3)
-        in_team, current_index, count = BaseCombatTask.get_team_state(task)
-        self.assertTrue(in_team)
-        self.assertEqual(current_index, 1)
-        self.assertEqual(count, 4)
-
-    def test_switch_selection_skips_exhausted_chars(self):
-        task = FakeCombatTask()
-        main, sub, healer, extra = build_team(
-            task, classes=(CharA, CharB, CharC, CharD), current_index=1
-        )
-        task._slot_exhausted = lambda index, frame=None: index in (0, 3)
-        self.assertIs(task._choose_switch_target(sub, has_intro=False), healer)
-
     def test_switch_selection_skips_blocked_targets(self):
         task = FakeCombatTask()
         main, sub, healer, extra = build_team(
@@ -1743,17 +1804,6 @@ class ExhaustedTargetTest(unittest.TestCase):
         )
         task._switch_target_block_until = {1: time.time() + 60}
         self.assertIs(task._choose_switch_target(main, has_intro=False), healer)
-
-    def test_all_others_exhausted_stays_current_without_pressing_switch(self):
-        task = FakeCombatTask()
-        main, sub, healer, extra = build_team(
-            task, classes=(CharA, CharB, CharC, CharD), current_index=0
-        )
-        task._slot_exhausted = lambda index, frame=None: index != 0
-        self.assertFalse(task.switch_next_char(main))
-        self.assertEqual([e for e in task.events if isinstance(e, tuple)], [])
-        self.assertTrue(task.clicks)
-        self.assertTrue(task.has_log("warning", "找不到可切换角色"))
 
     def test_switch_timeout_blocks_target_and_next_attempt_picks_other(self):
         task = FakeCombatTask()
@@ -1773,21 +1823,6 @@ class ExhaustedTargetTest(unittest.TestCase):
         self.assertTrue(task.switch_next_char(main))
         switches = [e for e in task.events if isinstance(e, tuple) and e[0] == "switch"]
         self.assertEqual(switches[-1], ("switch", 2))
-
-    def test_exhausted_toast_blocks_target_for_combat_round(self):
-        task = FakeCombatTask()
-        main, sub, healer, extra = build_team(
-            task, classes=(CharA, CharB, CharC, CharD), current_index=0
-        )
-        task.press_switch_effect = False
-        task.switch_time_out = 0.05
-        task.switch_char_time_out = 0.05
-        task._switch_exhausted_toast = lambda frame=None: True
-        self.assertFalse(task.switch_next_char(main))
-        self.assertTrue(task.has_log("warning", EXHAUSTED_TOAST_TEXT))
-        self.assertIn(1, task._switch_target_block_until)
-        self.assertGreaterEqual(task._switch_target_block_until[1] - time.time(), 100.0)
-        self.assertIs(task._choose_switch_target(main, has_intro=False), healer)
 
     def test_reset_and_combat_end_clear_switch_blocks(self):
         task = FakeCombatTask()

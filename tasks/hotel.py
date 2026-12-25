@@ -9,18 +9,18 @@
   商店 / 随机事件 / 教学停下交还手动；住宿激励独立预算默认 60 点（可设 120），
   优先双倍且余额与预算均够 120 点时领双倍，可指定两种掉落（入住前核对两项与
   2/2）；通关后「退房离店」→ 结算页「退出」回主世界。
-- 当前工程没有任何旅馆/骑术的实机截图与模板夹具：本模块只做 OCR 文案识别 +
-  配置坐标，未配置/读不清/冲突一律调用 _fail_with_evidence 停下，不猜坐标、
-  不放宽判定。所有 UI 文案与坐标需实机取证后再校准。
+- 证据状态：2026-12-24 实机核查待办「前往」弹出「功能暂未解锁」（夹具 `ok_templates/hotel_locked_toast.png`），
+  目前尚无旅馆局内与入口实机夹具；本模块只做 OCR 文案识别 + 配置坐标，未配置/读不清/冲突
+  一律调用 _fail_with_evidence 停下，不猜坐标、不放宽判定。待账号解锁后实机取证再校准。
 - 战斗复用宿主（BaseCombatTask）的 run_combat_round：红黄闪光轮询与化解/闪避
   沿用现有 flash detector（poll_flash 在 run_combat_round 内按约 30fps 执行）；
   也可注入 self._hotel_combat_runner 回调（离线测试用）。
 
-接线：
-- 独立壳 HilbertHotelFlowTask（visible=False、默认关闭）；或把 HotelFlowMixin 混入
-  OneDragonTask 并在配置页加「Run Hilbert Hotel」（默认 False），主世界确认后调用
-  _run_hilbert_hotel()（需要宿主已 attach 且继承 BaseCombatTask 或注入战斗回调）。
-- 默认配置键见 HOTEL_DEFAULT_CONFIG；开关为「启用希尔伯特旅馆」默认 False。
+接线现状：
+- 独立壳 `HilbertHotelFlowTask` 已注册在 `config.py`（`visible=False`、默认关闭），UI 面板精简为
+  8 个中文配置键（`启用希尔伯特旅馆=False`、`关卡`、`难度`、`选卡策略`、`自动领取住宿激励`、`激励预算`、
+  `优先双倍激励`、`指定掉落`），经 `tasks/ui_config.py::hotel_config_to_runtime` 映射内部键；
+- `HotelFlowMixin` 已混入 `OneDragonTask`，由「实验性活动项目」多选框勾选「希尔伯特旅馆」启用（默认不勾选）。
 """
 
 import re
@@ -35,6 +35,7 @@ from tasks.combat.base_task import DEFAULT_COMBAT_CONFIG, BaseCombatTask
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES
 from tasks.task_ui import apply_task_ui
+from tasks.ui_config import HOTEL_KEEP_LABEL, hotel_config_to_runtime, merged_task_config
 
 HOTEL_ENABLE_KEY = "启用希尔伯特旅馆"
 ESC_SETTLE_SEC = 1.5
@@ -44,11 +45,16 @@ VIEW_POLL_SEC = 0.4
 DEFAULT_CARD_POINT_TEXT = "0.5, 0.3083"
 DEFAULT_WAIT_TIMEOUT = 15
 DEFAULT_EXIT_TIMEOUT = 45
-DEFAULT_RUN_TIMEOUT = 1800
+DEFAULT_RUN_TIMEOUT = hotel_rules.DEFAULT_RUN_TIMEOUT
 DEFAULT_DOOR_MAX_STEPS = 24
 DEFAULT_DOOR_MAX_RETRIES = hotel_rules.DEFAULT_DOOR_MAX_RETRIES
 DEFAULT_DOOR_TURN_PIXELS = 260
 DEFAULT_DOOR_STEP_SECONDS = 0.18
+DEFAULT_DOOR_REACQUIRE_TURNS = hotel_rules.DOOR_REACQUIRE_MAX_TURNS
+DEFAULT_NO_DOOR_TIMEOUT = hotel_rules.DEFAULT_NO_DOOR_TIMEOUT
+DEFAULT_MAX_POST_COMBAT_RENEWS = hotel_rules.DEFAULT_MAX_POST_COMBAT_RENEWS
+DEFAULT_CHECKOUT_SCAN_MAX_TURNS = hotel_rules.DEFAULT_CHECKOUT_SCAN_MAX_TURNS
+DEFAULT_CHECKOUT_MAX_WALK_STEPS = hotel_rules.DEFAULT_CHECKOUT_MAX_WALK_STEPS
 DEFAULT_APPROACH_STEP_SECONDS = 0.18
 DEFAULT_APPROACH_MAX_STEPS = 12
 DEFAULT_COMBAT_MAX_SECONDS = 300
@@ -61,14 +67,29 @@ HOTEL_DEFAULT_CONFIG = {
     "Hotel Difficulty": "",
     "Hotel Team": "keep",
     "Hotel Team Option Text": "",
+    "Hotel Recommended Team Text": "",
+    "Hotel Recommended Team Roster": "",
     "Hotel Entry Preference": "",
+    "Hotel Card Strategy": hotel_rules.DEFAULT_CARD_STRATEGY,
     "Hotel Card Point": DEFAULT_CARD_POINT_TEXT,
+    "Hotel Card Slots": "",
+    "Hotel Card Roster": "",
+    "Hotel Card Preferred Keywords": "",
+    "Hotel Card Blocked Keywords": "",
+    "Hotel Card Fallback Middle": False,
     "Hotel Card Pick Delay": hotel_rules.CARD_PICK_DELAY_SEC,
     "Hotel Card Confirm Wait": hotel_rules.CARD_CONFIRM_WAIT_SEC,
     "Hotel Door Max Steps": DEFAULT_DOOR_MAX_STEPS,
     "Hotel Door Max Retries": DEFAULT_DOOR_MAX_RETRIES,
     "Hotel Door Turn Pixels": DEFAULT_DOOR_TURN_PIXELS,
     "Hotel Door Step Seconds": DEFAULT_DOOR_STEP_SECONDS,
+    "Hotel Door Reacquire Turns": DEFAULT_DOOR_REACQUIRE_TURNS,
+    "Hotel Allow Post Combat Renew": False,
+    "Hotel Max Post Combat Renews": DEFAULT_MAX_POST_COMBAT_RENEWS,
+    "Hotel No Door Timeout": DEFAULT_NO_DOOR_TIMEOUT,
+    "Hotel Checkout Scan Max Turns": DEFAULT_CHECKOUT_SCAN_MAX_TURNS,
+    "Hotel Checkout Max Walk Steps": DEFAULT_CHECKOUT_MAX_WALK_STEPS,
+    "Hotel Final Reward Texts": "",
     "Hotel Approach Max Steps": DEFAULT_APPROACH_MAX_STEPS,
     "Hotel Approach Step Seconds": DEFAULT_APPROACH_STEP_SECONDS,
     "Hotel Combat Max Seconds": DEFAULT_COMBAT_MAX_SECONDS,
@@ -90,18 +111,46 @@ HOTEL_DEFAULT_CONFIG = {
 HOTEL_CONFIG_DESCRIPTION = {
     "Hotel Level": "指定旅馆关卡：辉煌岁月/窃语与秘辛/摩登时代；留空=沿用当前（指定时入住前 OCR 必须核对到关卡名）",
     "Hotel Difficulty": "指定难度 I-V（可填 1-5 或 I-V）；留空=沿用当前（入住前核对独立罗马数字难度）",
-    "Hotel Team": "队伍策略：keep=沿用当前队伍（默认）；1/2/3=指定队伍（需同时配置 Hotel Team Option Text）",
+    "Hotel Team": (
+        "队伍策略：keep=沿用当前队伍（默认）；recommended=推荐编队（需配置 Hotel Recommended Team Text）；"
+        "1/2/3=指定队伍（需同时配置 Hotel Team Option Text）"),
     "Hotel Team Option Text": "指定队伍时点击的选项 OCR 文案（未实机取证；留空则指定队伍时拒绝点击）",
+    "Hotel Recommended Team Text": (
+        "推荐编队按钮 OCR 文案（如「%s」；未实机取证，默认留空则在 recommended 模式下拒绝点击）"
+        % hotel_rules.RECOMMENDED_TEAM_TEXT),
+    "Hotel Recommended Team Roster": (
+        "推荐编队点击后的可选成员名校验（逗号/顿号分隔；留空=只记录不拦，非空=OCR 须全部命中才入住）"),
     "Hotel Entry Preference": "入口偏好：留空自动（仅一个入口时点击，双入口并存则停止）；或「登记入住」/「续订客房」",
+    "Hotel Card Strategy": (
+        "选卡策略：middle=固定点击中间卡片（默认）；keyword=按偏好/屏蔽关键词打分选卡；"
+        "roster=按阵容+增益关键词综合打分选卡（未实机校准）"),
     "Hotel Card Point": (
         "选卡页点击中间卡片的归一化坐标 x,y（默认 0.5,0.3083 参考 Els00Qan 1280x720 的 "
         "(640,222)，当前工程未实机校准；留空/非法时遇到选卡页直接失败不点击）"),
-    "Hotel Card Pick Delay": "点中间卡片后等待约 0.5s 再按 F 的秒数（默认 0.5）",
+    "Hotel Card Slots": (
+        "三张卡片槽位的归一化坐标（可选，格式 'x1,y1; x2,y2; x3,y3'；留空则 keyword/roster 策略直接点"
+        "获胜列 OCR 框中心，不猜坐标）"),
+    "Hotel Card Roster": (
+        "roster 策略使用的阵容角色名（逗号/顿号分隔，如 侦探,劳伦；留空则自动读取宿主已记住的队伍槽位）"),
+    "Hotel Card Preferred Keywords": "keyword/roster 策略加分关键词（逗号/顿号分隔；每命中 +10 分）",
+    "Hotel Card Blocked Keywords": "keyword/roster 策略屏蔽关键词（逗号/顿号分隔；命中 -100 分避免选择）",
+    "Hotel Card Fallback Middle": (
+        "keyword/roster 策略无法唯一判定（无文字/全 0 分/并列）时是否退回中间卡（默认 False=失败取证不盲点）"),
+    "Hotel Card Pick Delay": "点选卡片后等待约 0.5s 再按 F 的秒数（默认 0.5）",
     "Hotel Card Confirm Wait": "按 F 确认选卡后等待页面变化再取帧的秒数（默认 3.0）",
     "Hotel Door Max Steps": "过门尝试中最多走/转多少步（默认 24；用尽后执行后退+侧移重试）",
     "Hotel Door Max Retries": "被门挡住时后退+侧移重试次数（默认 2，左右交替；耗尽失败取证）",
-    "Hotel Door Turn Pixels": "过门转向的相对鼠标位移像素（默认 260，未实机校准）",
+    "Hotel Door Turn Pixels": "过门转向的最大相对鼠标位移像素（默认 260，比例对齐+震荡阻尼，未实机校准）",
     "Hotel Door Step Seconds": "过门/后退/侧移每步按住秒数（默认 0.18）",
+    "Hotel Door Reacquire Turns": "过门漂移导致门标短暂出画时，朝上次方向重新搜门的最大步数（默认 3）",
+    "Hotel Allow Post Combat Renew": (
+        "战后找不到门且回到入口页时是否允许点「续订客房」继续（默认 False=不自动续订，只停下取证）"),
+    "Hotel Max Post Combat Renews": "战后允许自动续订的最大次数（默认 1，仅精确匹配「续订客房」）",
+    "Hotel No Door Timeout": "战后未见门标/选卡/退房提示时开始转镜头寻门或寻退房的等待秒数（默认 20）",
+    "Hotel Checkout Scan Max Turns": "终局奖励/退房寻路时原地转镜头扫描的最大步数（默认 12）",
+    "Hotel Checkout Max Walk Steps": "定位到终局奖励/退房标记后最多靠近 W 步数（默认 12）",
+    "Hotel Final Reward Texts": (
+        "终局奖励交互提示 OCR 文案（逗号/顿号分隔，默认留空=不自动领未取证终局奖励，仅寻退房）"),
     "Hotel Approach Max Steps": "主世界/房间内靠近沙漏的最多前进步数（默认 12）",
     "Hotel Approach Step Seconds": "靠近沙漏每步按住 W 的秒数（默认 0.18）",
     "Hotel Combat Max Seconds": "单轮 run_combat_round 的最长秒数（默认 300）",
@@ -112,7 +161,7 @@ HOTEL_CONFIG_DESCRIPTION = {
     "Hotel Incentive Claim Text": "住宿激励领取按钮 OCR 文案（未实机取证，留空则领取前失败不点击）",
     "Hotel Incentive Receipt Text": "住宿激励领取回执 OCR 文案（未实机取证，留空则领取前失败不点击）",
     "Hotel Manual Stop Texts": "额外让流程停下交还手动的 OCR 文案（逗号/顿号分隔；商店/随机事件/教学已内置）",
-    "Hotel Run Timeout": "旅馆单局流程总超时秒数（默认 1800）",
+    "Hotel Run Timeout": "旅馆单局流程总超时秒数（默认 900）",
     "Hotel Exit Timeout": "退房离店/退出后等待确认回到主世界的秒数（默认 45）",
     "Hotel Wait Timeout": "等待页面文案/回执出现的通用秒数（默认 15）",
 }
@@ -157,6 +206,7 @@ class HotelFlowMixin:
             self.log_info("希尔伯特旅馆：已在旅馆页面（%s），从当前页面接手" % initial.kind)
 
         deadline = time.time() + float(settings["run_timeout"])
+        self._hotel_deadline = deadline
         while time.time() < deadline:
             snap = self._hotel_observe()
             kind = snap.kind
@@ -164,6 +214,8 @@ class HotelFlowMixin:
                 self._hotel_card_rounds = 0
             if kind not in ("combat", "unknown"):
                 self._hotel_combat_reset_prompt()
+            if kind in ("cards", "doors", "incentive", "checkout", "result"):
+                self._hotel_clear_post_combat_wait()
             if kind == "notice":
                 self._hotel_dismiss_notice(snap)
                 continue
@@ -191,8 +243,16 @@ class HotelFlowMixin:
                     continue
                 self._hotel_approach_once(snap, settings)
                 continue
-            # unknown：可能仍在加载、主世界传送后靠近沙漏、或房间过场
+            # unknown：可能仍在加载、战后寻门/寻退房/续订、主世界靠近沙漏、或房间过场
             if kind == "unknown":
+                if getattr(self, "_hotel_awaiting_post_combat", False):
+                    handled = self._hotel_handle_post_combat_no_door(snap, settings)
+                    if handled == "checkout":
+                        checkout_result = self._hotel_checkout(settings, snap)
+                        summary = self._hotel_summary(checkout_result)
+                        self.log_info("%s" % summary)
+                        return summary
+                    continue
                 if self._hotel_on_main_world():
                     self._hotel_approach_once(snap, settings)
                 else:
@@ -217,26 +277,45 @@ class HotelFlowMixin:
                 "Hotel Difficulty=%s 非法（可选 I-V 或 1-5，或留空沿用）"
                 % self.config.get("Hotel Difficulty"), "hotel_config_invalid")
         team_raw = self.config.get("Hotel Team", "keep")
-        # 先校验取值合法性（选项文案是否存在交给入住时判定）
-        team_norm = hotel_rules.normalize_text(team_raw).lower()
-        if team_norm not in ("", "keep", "沿用", "沿用当前", "1", "2", "3"):
+        team_mode = hotel_rules.parse_team_mode(team_raw)
+        if team_mode is None:
             self._fail_with_evidence(
-                "Hotel Team=%s 非法（keep 或 1/2/3）" % team_raw, "hotel_config_invalid")
-        if team_norm in ("1", "2", "3") and not hotel_rules.normalize_text(
-                self.config.get("Hotel Team Option Text", "")):
+                "Hotel Team=%s 非法（keep / recommended / 1/2/3）" % team_raw, "hotel_config_invalid")
+        team_option_text = str(self.config.get("Hotel Team Option Text") or "").strip()
+        recommended_team_text = str(self.config.get("Hotel Recommended Team Text") or "").strip()
+        if team_mode in ("1", "2", "3") and not hotel_rules.normalize_text(team_option_text):
             self._fail_with_evidence(
                 "指定队伍 %s 需要配置 Hotel Team Option Text（选项文案未实机取证，未发送输入）"
-                % team_norm, "hotel_config_invalid")
+                % team_mode, "hotel_config_invalid")
+        if team_mode == "recommended" and not (
+                hotel_rules.normalize_text(recommended_team_text)
+                or hotel_rules.normalize_text(team_option_text)):
+            self._fail_with_evidence(
+                "推荐编队模式需要配置 Hotel Recommended Team Text（如「%s」，文案未实机取证，未发送输入）"
+                % hotel_rules.RECOMMENDED_TEAM_TEXT, "hotel_config_invalid")
+        recommended_roster = hotel_rules.parse_keyword_list(
+            self.config.get("Hotel Recommended Team Roster", ""))
         entry_pref = hotel_rules.normalize_text(self.config.get("Hotel Entry Preference", ""))
         if entry_pref and entry_pref not in hotel_rules.ENTRY_TEXTS:
             self._fail_with_evidence(
                 "Hotel Entry Preference=%s 非法（留空/登记入住/续订客房）"
                 % self.config.get("Hotel Entry Preference"), "hotel_config_invalid")
+        card_strategy = hotel_rules.normalize_card_strategy(
+            self.config.get("Hotel Card Strategy", hotel_rules.DEFAULT_CARD_STRATEGY))
+        if card_strategy is None:
+            self._fail_with_evidence(
+                "Hotel Card Strategy=%s 非法（middle / keyword / roster）"
+                % self.config.get("Hotel Card Strategy"), "hotel_config_invalid")
         card_point = self._hotel_parse_point(self.config.get("Hotel Card Point", DEFAULT_CARD_POINT_TEXT))
         if card_point is None:
             self._fail_with_evidence(
                 "Hotel Card Point=%s 非法或留空（需要归一化 x,y，未实机校准不能猜卡片坐标）"
                 % self.config.get("Hotel Card Point"), "hotel_config_invalid")
+        card_slots = hotel_rules.parse_card_slots(self.config.get("Hotel Card Slots", ""))
+        if card_slots is None:
+            self._fail_with_evidence(
+                "Hotel Card Slots=%s 非法（留空或恰好 3 组归一化 x,y，以分号分隔）"
+                % self.config.get("Hotel Card Slots"), "hotel_config_invalid")
         incentive_enabled = self._cfg_bool("Hotel Claim Incentive", False)
         budget = hotel_rules.validate_incentive_budget(
             self.config.get("Hotel Incentive Budget", DEFAULT_INCENTIVE_BUDGET))
@@ -254,8 +333,20 @@ class HotelFlowMixin:
         return {
             "level": level,
             "difficulty": difficulty,
+            "team_mode": team_mode,
+            "team_option_text": team_option_text,
+            "recommended_team_text": recommended_team_text,
+            "recommended_roster": recommended_roster,
             "entry_preference": entry_pref,
+            "card_strategy": card_strategy,
             "card_point": card_point,
+            "card_slots": card_slots,
+            "card_roster": hotel_rules.parse_keyword_list(self.config.get("Hotel Card Roster", "")),
+            "card_preferred": hotel_rules.parse_keyword_list(
+                self.config.get("Hotel Card Preferred Keywords", "")),
+            "card_blocked": hotel_rules.parse_keyword_list(
+                self.config.get("Hotel Card Blocked Keywords", "")),
+            "card_fallback_middle": self._cfg_bool("Hotel Card Fallback Middle", False),
             "card_pick_delay": max(0.0, self._cfg_float("Hotel Card Pick Delay", hotel_rules.CARD_PICK_DELAY_SEC)),
             "card_confirm_wait": max(0.0, self._cfg_float(
                 "Hotel Card Confirm Wait", hotel_rules.CARD_CONFIRM_WAIT_SEC)),
@@ -263,6 +354,18 @@ class HotelFlowMixin:
             "door_max_retries": max(0, self._cfg_int("Hotel Door Max Retries", DEFAULT_DOOR_MAX_RETRIES)),
             "door_turn_pixels": max(1, self._cfg_int("Hotel Door Turn Pixels", DEFAULT_DOOR_TURN_PIXELS)),
             "door_step": max(0.01, self._cfg_float("Hotel Door Step Seconds", DEFAULT_DOOR_STEP_SECONDS)),
+            "door_reacquire_turns": max(
+                0, self._cfg_int("Hotel Door Reacquire Turns", DEFAULT_DOOR_REACQUIRE_TURNS)),
+            "allow_post_combat_renew": self._cfg_bool("Hotel Allow Post Combat Renew", False),
+            "max_post_combat_renews": max(
+                0, self._cfg_int("Hotel Max Post Combat Renews", DEFAULT_MAX_POST_COMBAT_RENEWS)),
+            "no_door_timeout": max(0.0, self._cfg_float("Hotel No Door Timeout", DEFAULT_NO_DOOR_TIMEOUT)),
+            "checkout_scan_max_turns": max(
+                0, self._cfg_int("Hotel Checkout Scan Max Turns", DEFAULT_CHECKOUT_SCAN_MAX_TURNS)),
+            "checkout_max_walk_steps": max(
+                0, self._cfg_int("Hotel Checkout Max Walk Steps", DEFAULT_CHECKOUT_MAX_WALK_STEPS)),
+            "final_reward_texts": hotel_rules.parse_keyword_list(
+                self.config.get("Hotel Final Reward Texts", "")),
             "approach_max_steps": max(1, self._cfg_int("Hotel Approach Max Steps", DEFAULT_APPROACH_MAX_STEPS)),
             "approach_step": max(0.01, self._cfg_float(
                 "Hotel Approach Step Seconds", DEFAULT_APPROACH_STEP_SECONDS)),
@@ -290,14 +393,35 @@ class HotelFlowMixin:
         self._hotel_doors_passed = 0
         self._hotel_incentive_spent = 0
         self._hotel_incentive_claims = 0
+        self._hotel_renew_count = 0
+        self._hotel_awaiting_post_combat = False
+        self._hotel_no_door_since = None
+        self._hotel_post_combat_scans = 0
+        self._hotel_final_reward_claims = 0
+        self._hotel_deadline = None
         self._hotel_approach_left = int(settings["approach_max_steps"])
 
+    def _hotel_check_deadline(self, phase=""):
+        deadline = getattr(self, "_hotel_deadline", None)
+        if deadline is not None and time.time() >= float(deadline):
+            label = ("（%s）" % phase) if phase else ""
+            self._fail_with_evidence(
+                "希尔伯特旅馆超过总超时预算%s，未完成通关/退房，交还手动" % label,
+                "hotel_run_timeout")
+
+    def _hotel_clear_post_combat_wait(self):
+        self._hotel_awaiting_post_combat = False
+        self._hotel_no_door_since = None
+        self._hotel_post_combat_scans = 0
+
     def _hotel_summary(self, checkout_result):
+        renew_count = int(getattr(self, "_hotel_renew_count", 0))
+        renew_note = ("、续订 %d 次" % renew_count) if renew_count > 0 else ""
         return (
-            "希尔伯特旅馆完成（%s）：选卡 %d 次、战斗 %d 次、过门 %d 次、"
+            "希尔伯特旅馆完成（%s）：选卡 %d 次、战斗 %d 次、过门 %d 次%s、"
             "住宿激励 %d 次（预算消耗 %d/%d 点）；未实机验证（offline/planned）"
             % (checkout_result, getattr(self, "_hotel_card_confirms", 0), self._hotel_combat_count,
-               self._hotel_doors_passed, self._hotel_incentive_claims,
+               self._hotel_doors_passed, renew_note, self._hotel_incentive_claims,
                self._hotel_incentive_spent, self._hotel_validate_budget_total()))
 
     def _hotel_validate_budget_total(self):
@@ -391,12 +515,27 @@ class HotelFlowMixin:
             self.send_key_up(key)
         self._safe_sleep(0.2)
 
-    def _hotel_turn(self, direction, settings):
-        pixels = int(settings["door_turn_pixels"])
-        dx = -pixels if direction == "left" else pixels
-        self.log_info("旅馆转镜头: %s %d px" % (direction, pixels))
-        self.move_mouse_relative(dx, 0)
+    def _hotel_turn(self, direction, settings, pixels=None):
+        amount = abs(int(pixels)) if pixels is not None else int(settings["door_turn_pixels"])
+        dx = -amount if direction == "left" else amount
+        self.log_info("旅馆转镜头: %s %d px" % (direction, amount))
+        turn = getattr(self, "turn_camera_horizontal", None)
+        if callable(turn):
+            turn(dx)
+        else:
+            self.move_mouse_relative(dx, 0)
         self._safe_sleep(0.25)
+
+    def _hotel_active_roster_names(self, settings):
+        configured = tuple(settings.get("card_roster") or ())
+        if configured:
+            return configured
+        memory = getattr(self, "_slot_char_memory", None)
+        if isinstance(memory, dict):
+            return tuple(str(v) for v in memory.values() if v)
+        if isinstance(memory, (list, tuple)):
+            return tuple(str(v) for v in memory if v)
+        return ()
 
     def _hotel_on_main_world(self):
         try:
@@ -556,12 +695,27 @@ class HotelFlowMixin:
             "识别到覆盖层页面但未找到关闭提示文案，未点击", "hotel_notice_unrecognized")
 
     def _hotel_handle_entry(self, snap, settings):
+        is_post_combat_renew = False
         if self._hotel_entry_clicked:
-            self._fail_with_evidence(
-                "本轮已点击过一次「登记入住/续订客房」，页面仍停在入口，不重复入住，交还手动",
-                "hotel_entry_stuck")
-        choice, reason = hotel_rules.decide_entry(
-            snap.texts, settings["entry_preference"])
+            can_renew = (
+                bool(getattr(self, "_hotel_awaiting_post_combat", False))
+                and bool(settings.get("allow_post_combat_renew", False))
+                and int(getattr(self, "_hotel_renew_count", 0)) < int(settings.get("max_post_combat_renews", 0))
+                and "续订客房" in hotel_rules.entry_choices(snap.texts)
+            )
+            if not can_renew:
+                self._fail_with_evidence(
+                    "本轮已点击过一次「登记入住/续订客房」，页面仍停在入口，不重复入住，交还手动",
+                    "hotel_entry_stuck")
+            is_post_combat_renew = True
+            choice, reason = "续订客房", ""
+            self.log_info(
+                "战后回到入口页且允许续订（第 %d/%d 次），精确选择「续订客房」"
+                % (int(getattr(self, "_hotel_renew_count", 0)) + 1,
+                   int(settings.get("max_post_combat_renews", 0))))
+        else:
+            choice, reason = hotel_rules.decide_entry(
+                snap.texts, settings["entry_preference"])
         if choice is None:
             self._fail_with_evidence(
                 "希尔伯特旅馆入口无法确定：%s" % reason, "hotel_entry_ambiguous")
@@ -580,8 +734,11 @@ class HotelFlowMixin:
                     "指定掉落 %s 未在入口页同时核对到两项与 2/2，未点击入住"
                     % ("+".join(settings["incentive_drops"])), "hotel_drops_unverified")
         team_raw = self.config.get("Hotel Team", "keep")
+        team_option = settings.get("team_option_text", self.config.get("Hotel Team Option Text", ""))
+        recommended_text = settings.get(
+            "recommended_team_text", self.config.get("Hotel Recommended Team Text", ""))
         team_action, team_reason = hotel_rules.team_decision(
-            team_raw, snap.texts, self.config.get("Hotel Team Option Text", ""))
+            team_raw, snap.texts, option_text=team_option, recommended_text=recommended_text)
         if team_action is None:
             self._fail_with_evidence(
                 "队伍配置核对失败：%s；未点击入住" % team_reason, "hotel_team_unverified")
@@ -590,8 +747,31 @@ class HotelFlowMixin:
             self._fail_with_evidence(
                 "入口页判定可点「%s」但未找到对应整词 OCR 框，未点击" % choice,
                 "hotel_entry_box_missing")
-        if team_action == "select":
-            option_text = str(self.config.get("Hotel Team Option Text") or "")
+        if team_action == "recommended" and not is_post_combat_renew:
+            rec_label = recommended_text or team_option
+            rec_box = self._hotel_find_box(snap.boxes, rec_label, exact=False)
+            if rec_box is None:
+                self._fail_with_evidence(
+                    "未定位到推荐编队按钮「%s」的 OCR 框，未点击" % rec_label,
+                    "hotel_team_box_missing")
+            self.log_info("点击推荐编队「%s」（选中态回执未实机取证）" % rec_label)
+            self._ensure_foreground()
+            self.click(rec_box, after_sleep=1.0)
+            expected_members = tuple(settings.get("recommended_roster") or ())
+            if expected_members:
+                after_team = self._hotel_observe()
+                if not hotel_rules.recommended_team_ready(after_team.texts, expected_members):
+                    self._fail_with_evidence(
+                        "点击推荐编队后未核对到预期成员（%s），拒绝入住"
+                        % ",".join(expected_members), "hotel_team_unverified")
+                snap = after_team
+                entry_box = self._hotel_find_box(snap.boxes, choice, exact=True)
+                if entry_box is None:
+                    self._fail_with_evidence(
+                        "推荐编队后未重新定位到入口「%s」整词 OCR 框，未点击" % choice,
+                        "hotel_entry_box_missing")
+        elif team_action == "select" and not is_post_combat_renew:
+            option_text = str(team_option or "")
             option_box = self._hotel_find_box(snap.boxes, option_text, exact=False)
             if option_box is None:
                 self._fail_with_evidence(
@@ -600,10 +780,11 @@ class HotelFlowMixin:
             self._ensure_foreground()
             self.click(option_box, after_sleep=1.0)
         self._assert_claim_journal_clear()
+        action_id = "renew_hotel" if is_post_combat_renew else "enter_hotel"
         cx, cy = self._hotel_box_center(entry_box)
         token = self._begin_claim(
             module_id="hotel",
-            action_id="enter_hotel",
+            action_id=action_id,
             expected_page="希尔伯特旅馆入口",
             target_key="%s@%d,%d" % (choice, round(cx), round(cy)),
             expected_effect="点击「%s」后离开入口页并进入旅馆房间/出现开启战斗" % choice,
@@ -614,8 +795,13 @@ class HotelFlowMixin:
             self._mark_claim_uncertain(token, "点击「%s」过程中抛出异常，结果未知" % choice)
             raise
         self._hotel_entry_clicked = True
+        if is_post_combat_renew:
+            self._hotel_renew_count = int(getattr(self, "_hotel_renew_count", 0)) + 1
+            self._hotel_card_rounds = 0
+            self._hotel_clear_post_combat_wait()
         deadline = time.time() + float(settings["wait_timeout"])
         while time.time() < deadline:
+            self._hotel_check_deadline("等待进入旅馆")
             next_snap = self._hotel_observe()
             if next_snap.kind != "entry" and next_snap.kind != "unknown":
                 self._confirm_claim(
@@ -629,6 +815,59 @@ class HotelFlowMixin:
             "点击「%s」后未确认进入旅馆房间（仍停在入口页/未知页），不重复点击"
             % choice, "hotel_entry_unconfirmed")
 
+    def _hotel_pick_card_target(self, snap, settings, title):
+        strategy = settings.get("card_strategy", hotel_rules.DEFAULT_CARD_STRATEGY)
+        if strategy == "middle":
+            px, py = settings["card_point"]
+            box = self.box_of_screen(
+                px - 0.005, py - 0.005, width=0.01, height=0.01, name="hotel_card_middle")
+            return box, 1, "middle (%.4f, %.4f)" % (px, py)
+        width, height = self._hotel_frame_size()
+        columns = hotel_rules.partition_card_columns(
+            snap.boxes, width, frame_height=height)
+        roster_names = self._hotel_active_roster_names(settings) if strategy == "roster" else ()
+        chosen, candidates, reason = hotel_rules.select_card_column(
+            columns,
+            strategy=strategy,
+            preferred=settings.get("card_preferred", ()),
+            blocked=settings.get("card_blocked", ()),
+            roster_names=roster_names,
+            category=title,
+            combat_count=int(getattr(self, "_hotel_combat_count", 0)),
+            fallback_middle=bool(settings.get("card_fallback_middle", False)),
+        )
+        score_summary = " / ".join(
+            "槽%d:%d分" % (c.slot_index, c.score) for c in candidates)
+        if chosen is None:
+            self._fail_with_evidence(
+                "选卡策略 %s 无法确定卡片（%s；%s），拒绝盲点"
+                % (strategy, reason, score_summary), "hotel_card_choice_unverified")
+        if reason:
+            self.log_info("选卡策略 %s 提示：%s（%s）" % (strategy, reason, score_summary))
+        slot_idx = int(chosen.slot_index)
+        card_slots = settings.get("card_slots") or ()
+        if len(card_slots) == 3:
+            px, py = card_slots[slot_idx]
+            target_box = self.box_of_screen(
+                px - 0.005, py - 0.005, width=0.01, height=0.01,
+                name="hotel_card_slot_%d" % slot_idx)
+            desc = "slot=%d (%.4f, %.4f) %s" % (slot_idx, px, py, score_summary)
+            return target_box, slot_idx, desc
+        if chosen.boxes:
+            target_box = chosen.boxes[0]
+            cx, cy = self._hotel_box_center(target_box)
+            desc = "slot=%d ocr_box@(%.0f,%.0f) %s" % (slot_idx, cx, cy, score_summary)
+            return target_box, slot_idx, desc
+        if slot_idx == 1:
+            px, py = settings["card_point"]
+            target_box = self.box_of_screen(
+                px - 0.005, py - 0.005, width=0.01, height=0.01, name="hotel_card_middle")
+            desc = "slot=1 fallback_point (%.4f, %.4f) %s" % (px, py, score_summary)
+            return target_box, slot_idx, desc
+        self._fail_with_evidence(
+            "选卡命中槽位 %d 但未配置 Hotel Card Slots 且该列无 OCR 框，拒绝猜坐标" % slot_idx,
+            "hotel_card_box_missing")
+
     def _hotel_handle_cards(self, snap, settings):
         rounds = self._hotel_card_rounds
         if not hotel_rules.card_rounds_open(rounds, hotel_rules.MAX_CARD_ROUNDS):
@@ -640,12 +879,11 @@ class HotelFlowMixin:
             self._fail_with_evidence(
                 "选卡页未识别到「纪念品选择/催化剂选择/礼宾卡选择」标题整词",
                 "hotel_card_title_missing")
-        px, py = settings["card_point"]
-        card_box = self.box_of_screen(
-            px - 0.005, py - 0.005, width=0.01, height=0.01, name="hotel_card_middle")
+        card_box, slot_idx, desc = self._hotel_pick_card_target(snap, settings, title)
         self.log_info(
-            "选卡第 %d/%d 次（%s）：点击中间卡片 (%.4f, %.4f)"
-            % (rounds + 1, hotel_rules.MAX_CARD_ROUNDS, title, px, py))
+            "选卡第 %d/%d 次（%s，策略=%s）：点击槽位 %d（%s）"
+            % (rounds + 1, hotel_rules.MAX_CARD_ROUNDS, title,
+               settings.get("card_strategy", "middle"), slot_idx, desc))
         self._ensure_foreground()
         self.click(card_box, after_sleep=0)
         self._safe_sleep(float(settings["card_pick_delay"]))
@@ -667,9 +905,15 @@ class HotelFlowMixin:
     def _hotel_walk_door(self, settings):
         max_steps = int(settings["door_max_steps"])
         max_retries = int(settings["door_max_retries"])
+        reacquire_limit = int(settings.get("door_reacquire_turns", DEFAULT_DOOR_REACQUIRE_TURNS))
         for retry_index in range(0, max_retries + 1):
             steps = 0
+            prev_error = None
+            recent_turns = []
+            last_side = None
+            reacquire_used = 0
             while steps < max_steps:
+                self._hotel_check_deadline("过门对齐")
                 snap = self._hotel_observe()
                 if snap.kind != "doors":
                     if snap.kind in ("cards", "combat", "entry", "checkout",
@@ -681,8 +925,23 @@ class HotelFlowMixin:
                         return
                     if snap.kind == "manual":
                         return
-                    # unknown/过场：交给主循环等待
+                    # 门标因漂移短暂出画时，按上次方向有界重捕获
+                    if last_side is not None and reacquire_used < reacquire_limit:
+                        reacquire_used += 1
+                        turn_px = max(
+                            hotel_rules.DOOR_MIN_TURN_PIXELS,
+                            int(round(int(settings["door_turn_pixels"]) * 0.5)),
+                        )
+                        self.log_info(
+                            "门标短暂出画，朝「%s」重捕获（%d/%d，%dpx）"
+                            % (last_side, reacquire_used, reacquire_limit, turn_px))
+                        self._hotel_turn(last_side, settings, pixels=turn_px)
+                        recent_turns.append(last_side)
+                        steps += 1
+                        continue
+                    # unknown/过场且无法重捕获：交给主循环等待
                     return
+                reacquire_used = 0
                 caption_boxes = [
                     box for box in snap.boxes
                     if hotel_rules.door_caption_kind(self._hotel_box_text(box)) is not None
@@ -702,12 +961,23 @@ class HotelFlowMixin:
                         "未定位到优先门标「%s」的 OCR 框，未过门" % choice,
                         "hotel_door_box_missing")
                 width, _ = self._hotel_frame_size()
-                cx, cy = self._hotel_box_center(target)
-                action = hotel_rules.approach_action(cx, width, deadzone_ratio=0.05)
+                cx, _ = self._hotel_box_center(target)
+                action, dx, err_ratio, damped = hotel_rules.door_alignment_plan(
+                    cx, width, settings["door_turn_pixels"],
+                    prev_error_ratio=prev_error,
+                    recent_turns=recent_turns,
+                )
+                prev_error = err_ratio
                 if action == "forward":
                     self._hotel_step_key("w", settings["door_step"])
                 elif action in ("turn_left", "turn_right"):
-                    self._hotel_turn("left" if action == "turn_left" else "right", settings)
+                    direction = "left" if action == "turn_left" else "right"
+                    last_side = direction
+                    recent_turns.append(direction)
+                    if damped:
+                        self.log_info(
+                            "检测到门漂移震荡/过冲，阻尼微调转向 %s %dpx" % (direction, abs(dx)))
+                    self._hotel_turn(direction, settings, pixels=abs(dx))
                 else:
                     self._fail_with_evidence(
                         "门标位置无法换算转向（目标 x=%s）" % cx, "hotel_door_approach_unknown")
@@ -722,6 +992,57 @@ class HotelFlowMixin:
                 % (retry_index + 1, max_retries, "/".join(recovery)))
             for key in recovery:
                 self._hotel_step_key(key, settings["door_step"])
+
+    def _hotel_handle_post_combat_no_door(self, snap, settings):
+        """战后未见到门标/选卡/退房时的处理：等待 → 转镜头寻门/寻退房/续订入口。"""
+
+        now = time.time()
+        if getattr(self, "_hotel_no_door_since", None) is None:
+            self._hotel_no_door_since = now
+        elapsed = now - float(self._hotel_no_door_since)
+        end_kind, _ = hotel_rules.classify_end_marker(
+            snap.texts, reward_texts=settings.get("final_reward_texts", ()))
+        if end_kind in ("checkout", "result"):
+            self._hotel_clear_post_combat_wait()
+            return "checkout"
+        if end_kind == "reward":
+            self._hotel_clear_post_combat_wait()
+            self._hotel_handle_final_reward(snap, settings)
+            return "reward"
+        has_renew = "续订客房" in hotel_rules.entry_choices(snap.texts)
+        scan_limit = int(settings.get("checkout_scan_max_turns", DEFAULT_CHECKOUT_SCAN_MAX_TURNS))
+        scans_used = int(getattr(self, "_hotel_post_combat_scans", 0))
+        decision = hotel_rules.post_combat_decision(
+            elapsed_no_door=elapsed,
+            no_door_timeout=settings.get("no_door_timeout", DEFAULT_NO_DOOR_TIMEOUT),
+            has_renew_entry=has_renew,
+            allow_renew=bool(settings.get("allow_post_combat_renew", False)),
+            renew_count=int(getattr(self, "_hotel_renew_count", 0)),
+            max_renews=int(settings.get("max_post_combat_renews", DEFAULT_MAX_POST_COMBAT_RENEWS)),
+            has_checkout=False,
+            scan_exhausted=scans_used >= scan_limit,
+        )
+        if decision == "wait":
+            self._safe_sleep(PAGE_POLL_SEC)
+            return "wait"
+        if decision == "renew":
+            self._hotel_handle_entry(snap, settings)
+            return "renew"
+        if decision == "stop_no_renew":
+            self._fail_with_evidence(
+                "战后回到入口页识别到「续订客房」，但未启用自动续订或已达续订上限，交还手动",
+                "hotel_post_combat_renew_stopped")
+        if decision == "scan":
+            self._hotel_post_combat_scans = scans_used + 1
+            self.log_info(
+                "战后 %.1fs 未见门标/退房，转镜头扫描（%d/%d）"
+                % (elapsed, self._hotel_post_combat_scans, scan_limit))
+            self._hotel_turn("right", settings)
+            return "scan"
+        self._fail_with_evidence(
+            "战后超过 %.0fs 且扫描 %d 步仍未找到门标、退房离店或续订客房入口，交还手动"
+            % (float(settings.get("no_door_timeout", DEFAULT_NO_DOOR_TIMEOUT)), scans_used),
+            "hotel_no_door_after_combat")
 
     def _hotel_handle_combat_prompt(self, snap):
         prompt = self._hotel_prompt_box(snap.boxes, hotel_rules.START_PROMPT_TEXT)
@@ -743,6 +1064,9 @@ class HotelFlowMixin:
         self._hotel_combat_f_pending = True
         self._hotel_combat_count += 1
         self._hotel_fight()
+        self._hotel_awaiting_post_combat = True
+        self._hotel_no_door_since = time.time()
+        self._hotel_post_combat_scans = 0
         return True
 
     def _hotel_fight(self):
@@ -856,6 +1180,128 @@ class HotelFlowMixin:
             "%s，已停下交还手动（未发送点击/按键）" % prefix,
             "hotel_manual_handover")
 
+    def _hotel_handle_final_reward(self, snap, settings):
+        """终局奖励交互（仅在 Hotel Final Reward Texts 显式配置时触发，接 ActionJournal）。"""
+
+        reward_texts = tuple(settings.get("final_reward_texts") or ())
+        kind, matched = hotel_rules.classify_end_marker(snap.texts, reward_texts=reward_texts)
+        if kind != "reward" or not matched:
+            return False
+        prompt_box = self._hotel_prompt_box(snap.boxes, matched)
+        if prompt_box is None:
+            prompt_box = self._hotel_find_box(snap.boxes, matched, exact=False)
+        if prompt_box is None:
+            self._fail_with_evidence(
+                "识别到终局奖励文案「%s」但未定位到交互框，未按 F" % matched,
+                "hotel_final_reward_box_missing")
+        self._assert_claim_journal_clear()
+        token = self._begin_claim(
+            module_id="hotel",
+            action_id="claim_final_reward",
+            expected_page="希尔伯特旅馆终局奖励",
+            target_key="%s@F" % matched,
+            expected_effect="按 F 交互终局奖励「%s」后出现覆盖层/退房/结算页面" % matched,
+        )
+        try:
+            self._hotel_press_f(settle=NAV_CLICK_SETTLE_SEC)
+        except Exception:
+            self._mark_claim_uncertain(token, "按 F 交互终局奖励「%s」时抛出异常" % matched)
+            raise
+        deadline = time.time() + float(settings["wait_timeout"])
+        while time.time() < deadline:
+            self._hotel_check_deadline("确认终局奖励")
+            after = self._hotel_observe()
+            end_kind, _ = hotel_rules.classify_end_marker(after.texts, reward_texts=())
+            if after.kind == "notice" or end_kind in ("checkout", "result", "incentive"):
+                self._confirm_claim(
+                    token, "终局奖励「%s」交互后识别到页面「%s/%s」" % (matched, after.kind, end_kind))
+                self._hotel_final_reward_claims = int(
+                    getattr(self, "_hotel_final_reward_claims", 0)) + 1
+                if after.kind == "notice":
+                    self._hotel_dismiss_notice(after)
+                return True
+            self._safe_sleep(PAGE_POLL_SEC)
+        self._mark_claim_uncertain(
+            token, "终局奖励「%s」按 F 后未确认回执或进入退房/结算页" % matched)
+        self._fail_with_evidence(
+            "终局奖励「%s」按 F 后未确认变化，保留待核验记录，不重复按键" % matched,
+            "hotel_final_reward_unverified")
+
+    def _hotel_seek_checkout_or_reward(self, settings):
+        """终局房间内寻找退房离店/已配置终局奖励标记，并比例对齐靠近。"""
+
+        max_turns = int(settings.get("checkout_scan_max_turns", DEFAULT_CHECKOUT_SCAN_MAX_TURNS))
+        max_walks = int(settings.get("checkout_max_walk_steps", DEFAULT_CHECKOUT_MAX_WALK_STEPS))
+        reward_texts = tuple(settings.get("final_reward_texts") or ())
+        turns_used = 0
+        walks_used = 0
+        prev_error = None
+        recent_turns = []
+        while True:
+            self._hotel_check_deadline("终局奖励/退房寻路")
+            if self._hotel_on_main_world():
+                return None
+            snap = self._hotel_observe()
+            if snap.kind == "notice":
+                self._hotel_dismiss_notice(snap)
+                continue
+            if snap.kind == "incentive":
+                self._hotel_handle_incentive(snap, settings)
+                continue
+            end_kind, matched = hotel_rules.classify_end_marker(
+                snap.texts, reward_texts=reward_texts)
+            if end_kind == "result":
+                return snap
+            if end_kind == "checkout":
+                prompt = self._hotel_prompt_box(snap.boxes, hotel_rules.CHECKOUT_TEXT)
+                if prompt is not None:
+                    return snap
+                target = self._hotel_find_box(snap.boxes, hotel_rules.CHECKOUT_TEXT, exact=False)
+                if target is None or walks_used >= max_walks:
+                    return snap
+                width, _ = self._hotel_frame_size()
+                cx, _ = self._hotel_box_center(target)
+                action, dx, err_ratio, _ = hotel_rules.door_alignment_plan(
+                    cx, width, settings["door_turn_pixels"],
+                    prev_error_ratio=prev_error, recent_turns=recent_turns)
+                prev_error = err_ratio
+                if action == "forward":
+                    self._hotel_step_key("w", settings["approach_step"])
+                    walks_used += 1
+                elif action in ("turn_left", "turn_right"):
+                    direction = "left" if action == "turn_left" else "right"
+                    recent_turns.append(direction)
+                    self._hotel_turn(direction, settings, pixels=abs(dx))
+                continue
+            if end_kind == "reward" and matched:
+                prompt = self._hotel_prompt_box(snap.boxes, matched)
+                if prompt is not None:
+                    self._hotel_handle_final_reward(snap, settings)
+                    continue
+                target = self._hotel_find_box(snap.boxes, matched, exact=False)
+                if target is not None and walks_used < max_walks:
+                    width, _ = self._hotel_frame_size()
+                    cx, _ = self._hotel_box_center(target)
+                    action, dx, err_ratio, _ = hotel_rules.door_alignment_plan(
+                        cx, width, settings["door_turn_pixels"],
+                        prev_error_ratio=prev_error, recent_turns=recent_turns)
+                    prev_error = err_ratio
+                    if action == "forward":
+                        self._hotel_step_key("w", settings["approach_step"])
+                        walks_used += 1
+                    elif action in ("turn_left", "turn_right"):
+                        direction = "left" if action == "turn_left" else "right"
+                        recent_turns.append(direction)
+                        self._hotel_turn(direction, settings, pixels=abs(dx))
+                    continue
+            if turns_used >= max_turns:
+                self._fail_with_evidence(
+                    "终局寻路转镜头 %d 步、前进 %d 步后仍未找到退房离店或已配置奖励提示，交还手动"
+                    % (turns_used, walks_used), "hotel_checkout_not_found")
+            turns_used += 1
+            self.log_info("终局未见退房/奖励标记，转镜头寻找（%d/%d）" % (turns_used, max_turns))
+            self._hotel_turn("right", settings)
+
     def _hotel_checkout(self, settings, initial_snap=None):
         """通关后：识别「退房离店」按 F → 结算页「退出」→ 确认回到主世界。"""
 
@@ -864,7 +1310,10 @@ class HotelFlowMixin:
         exit_clicked = False
         deadline = time.time() + float(settings["exit_timeout"])
         snap = initial_snap
+        if snap is None and not self._hotel_on_main_world():
+            snap = self._hotel_seek_checkout_or_reward(settings)
         while True:
+            self._hotel_check_deadline("退房回主世界")
             if self._hotel_on_main_world():
                 if token is not None:
                     self._confirm_claim(token, "退房离店/退出后确认回到主世界")
@@ -954,11 +1403,41 @@ class HilbertHotelFlowTask(HotelFlowMixin, BaseCombatTask):
             name="希尔伯特旅馆",
             description="旅馆战斗/选卡/过门流程",
             icon="hotel",
-            group="骨架",
+            group="活动",
         )
-        self.default_config.update(dict(DEFAULT_COMBAT_CONFIG))
-        self.default_config.update(dict(HOTEL_DEFAULT_CONFIG))
-        self.config_description.update(HOTEL_CONFIG_DESCRIPTION)
+        self.default_config.update({
+            HOTEL_ENABLE_KEY: False,
+            "关卡": HOTEL_KEEP_LABEL,
+            "难度": HOTEL_KEEP_LABEL,
+            "选卡策略": "固定选中间",
+            "自动领取住宿激励": False,
+            "激励预算": DEFAULT_INCENTIVE_BUDGET,
+            "优先双倍激励": True,
+            "指定掉落": "",
+        })
+        self.config_description.update({
+            HOTEL_ENABLE_KEY: "独立运行开关（未实机校准，默认关闭）",
+            "关卡": "指定旅馆关卡，或沿用游戏当前选择",
+            "难度": "指定难度 I-V，或沿用游戏当前选择",
+            "选卡策略": "战后选卡策略（默认固定选中间卡片）",
+            "自动领取住宿激励": "是否在通关后自动领取住宿激励（默认关闭）",
+            "激励预算": "住宿激励预算点数（60=单倍，120=双倍）",
+            "优先双倍激励": "余额与预算均够 120 点时优先领取双倍激励",
+            "指定掉落": "可选：指定两种掉落名称（逗号分隔），入住前核对 2/2",
+        })
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({
+            "关卡": {"type": "drop_down", "options": [HOTEL_KEEP_LABEL, "辉煌岁月", "窃语与秘辛", "摩登时代"]},
+            "难度": {"type": "drop_down", "options": [HOTEL_KEEP_LABEL, "I", "II", "III", "IV", "V"]},
+            "选卡策略": {"type": "drop_down", "options": ["固定选中间", "按关键词选卡", "按阵容选卡"]},
+            "自动领取住宿激励": {
+                "sub_configs": {
+                    True: ["激励预算", "优先双倍激励", "指定掉落"],
+                },
+            },
+            "激励预算": {"min": 60, "max": 120, "step": 60},
+        })
         self.visible = False
 
     def run(self):
@@ -968,8 +1447,9 @@ class HilbertHotelFlowTask(HotelFlowMixin, BaseCombatTask):
         if not is_admin():
             raise TaskDisabledException(
                 "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
-        self._assert_claim_journal_clear()
-        self._attach_game()
-        self._ensure_main_world("希尔伯特旅馆", "hotel_not_main_world")
-        summary = self._run_hilbert_hotel()
-        self.log_info("希尔伯特旅馆结束：%s" % summary)
+        with merged_task_config(self, hotel_config_to_runtime(self.config)):
+            self._assert_claim_journal_clear()
+            self._attach_game()
+            self._ensure_main_world("希尔伯特旅馆", "hotel_not_main_world")
+            summary = self._run_hilbert_hotel()
+            self.log_info("希尔伯特旅馆结束：%s" % summary)

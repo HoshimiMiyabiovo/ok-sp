@@ -22,7 +22,7 @@ logger = Logger.get_logger(__name__)
 
 SKILL_TIME_OUT = 15
 GAUGE_FULL_EPSILON = 0.99
-# 公测是 4 人队（左下轮盘 4 个头像、侧边按键 2/3/4、顶部当前位 1）。
+# 公测是 4 人队（左下轮盘 4 个固定槽位：顶/左/底/右对应 1/2/3/4，任意槽位均可成为当前位）。
 TEAM_SIZE = 4
 
 
@@ -166,6 +166,14 @@ class BaseChar:
         self.current_gauge = 0.0
         self.last_full_gauge_switch_time = -1.0
 
+    def mark_buff_applied(self, timestamp: float | None = None):
+        """记录角色已完成一轮增益/技能轴（在无切人槽读数时避免辅助/奶妈永远被判 unbuffed）。"""
+        ts = time.time() if timestamp is None else float(timestamp)
+        self.last_buff_time = ts
+        history = getattr(self.task, "_char_buff_history", None)
+        if isinstance(history, dict) and self.char_name:
+            history[self.char_name] = ts
+
     def has_buff(self) -> bool:
         return (
             self.buff_time > 0
@@ -189,7 +197,7 @@ class BaseChar:
     # ---------------- 输出轴入口 ----------------
 
     def perform(self):
-        """AutoCombatTask 在当前角色在场时调用；子类覆写 do_perform 而不是本方法。"""
+        """BaseCombatTask.run_combat_round 在当前角色在场时调用（AutoCombatTask / OneDragonTask 共用）；子类覆写 do_perform。"""
         self.last_perform = time.time()
         self.do_perform()
         self.logger.debug(f"perform done index={self.index}")
@@ -201,15 +209,20 @@ class BaseChar:
         每个 while 必须有时间上限（参考 ok-ww 的角色轴写法）。
         """
         start = time.time()
+        buff_applied = False
         while self.time_elapsed_accounting_for_freeze(start) < self.perform_window:
             if self.click_ultimate(time_out=0.5):
+                buff_applied = True
                 continue
             if self.click_skill(time_out=0.5):
+                buff_applied = True
                 continue
             if self.is_switch_gauge_full():
                 break
             self.click()
             self.sleep(0.1)
+        if buff_applied and not self.is_main_dps:
+            self.mark_buff_applied()
         self.switch_next_char()
 
     def on_combat_end(self, chars):

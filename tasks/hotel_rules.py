@@ -13,6 +13,7 @@
 """
 
 import re
+from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence, Tuple
 
 # 关卡与难度（任务要求可配置项；配置留空 = 沿用游戏当前选择）
@@ -53,6 +54,46 @@ MAX_CARD_ROUNDS = 7
 REFERENCE_CARD_POINT = (0.5, 222.0 / 720.0)
 # 过门受阻后的重试（后退 + 侧移，左右交替），默认最多 2 次
 DEFAULT_DOOR_MAX_RETRIES = 2
+# 门漂移对齐参数（比例转向 + 震荡阻尼 + 丢标重捕获）
+DOOR_DEADZONE_RATIO = 0.04
+DOOR_MIN_TURN_PIXELS = 30
+DOOR_FULL_TURN_OFFSET_RATIO = 0.25
+DOOR_REACQUIRE_MAX_TURNS = 3
+# 推荐编队（默认 keep，不猜未实机取证的选中态回执）
+RECOMMENDED_TEAM_TEXT = "推荐编队"
+RECOMMENDED_TEAM_ALIASES = ("recommended", "推荐", "推荐编队", "一键推荐")
+# 选卡策略（默认 middle 保持旧行为；keyword / roster 走按增益/阵容打分）
+CARD_STRATEGIES = ("middle", "keyword", "roster")
+DEFAULT_CARD_STRATEGY = "middle"
+CARD_NEGATIVE_PENALTY_TERMS = (
+    "降低生命", "减少生命", "扣除生命", "损失生命", "承受伤害提高",
+    "受到伤害提高", "禁用", "无法使用", "负面",
+)
+CARD_SURVIVAL_TERMS = ("生命", "护盾", "治疗", "回复", "免伤", "减伤", "防御", "生存")
+CARD_IMMEDIATE_TERMS = ("当前", "下一场", "立即", "开战", "本轮", "立刻")
+# 阵容→增益关键词映射（与本工程内置角色/公开攻略标签对齐，未实机取证仅用于离线打分）
+ROSTER_BUFF_PROFILES = {
+    "侦探": ("重力", "势能", "弹药", "子弹", "长按", "蓄力", "暴击", "攻击", "绝技"),
+    "detective": ("重力", "势能", "弹药", "子弹", "长按", "蓄力", "暴击", "攻击", "绝技"),
+    "灰姑娘": ("燃烧", "灼烧", "淬火", "火", "绝技", "爆发", "攻击", "暴击"),
+    "劳伦": ("击破", "韧性", "破韧", "战技", "连携", "攻击", "能量"),
+    "lorin": ("击破", "韧性", "破韧", "战技", "连携", "攻击", "能量"),
+    "阿芙": ("支援", "协同", "充能", "能量", "攻击", "暴击", "增伤"),
+    "afu": ("支援", "协同", "充能", "能量", "攻击", "暴击", "增伤"),
+    "考狄莱": ("护盾", "治疗", "回复", "生命", "防御", "免伤", "生存"),
+    "cordelia": ("护盾", "治疗", "回复", "生命", "防御", "免伤", "生存"),
+    "法索": ("充能", "能量", "绝技", "增伤", "支援", "冷却"),
+    "firtho": ("充能", "能量", "绝技", "增伤", "支援", "冷却"),
+    "馨西亚": ("爆发", "绝技", "暴击", "爆伤", "增伤", "攻击"),
+    "馨西亚二世": ("爆发", "绝技", "暴击", "爆伤", "增伤", "攻击"),
+    "cynthia_ii": ("爆发", "绝技", "暴击", "爆伤", "增伤", "攻击"),
+}
+# 战后找不到门续订 / 终局寻路 / 总超时（900 秒 = 15 分钟）
+DEFAULT_RUN_TIMEOUT = 900
+DEFAULT_NO_DOOR_TIMEOUT = 20
+DEFAULT_MAX_POST_COMBAT_RENEWS = 1
+DEFAULT_CHECKOUT_SCAN_MAX_TURNS = 12
+DEFAULT_CHECKOUT_MAX_WALK_STEPS = 12
 # 住宿激励（独立预算，按点计；单倍 60 点、双倍 120 点）
 INCENTIVE_COST_SINGLE = 60
 INCENTIVE_COST_DOUBLE = 120
@@ -207,24 +248,79 @@ def decide_entry(texts, preferred="") -> Tuple[Optional[str], str]:
     return None, "同时识别到「登记入住」与「续订客房」，无法确定入口，未点击"
 
 
-def team_decision(team, texts, option_text="") -> Tuple[Optional[str], str]:
-    """沿用当前队伍（keep）或指定队伍（1/2/3）。
+def parse_keyword_list(raw) -> tuple:
+    """解析逗号/顿号/分号分隔的关键词列表，去空去重并保持顺序。"""
 
-    指定队伍必须有已配置的选项文案并在页面 OCR 命中，才允许点击；
-    选中态回执未实机取证，交给调用方按失败/人工核对口径处理。
-    """
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        parts = [str(item).strip() for item in raw]
+    else:
+        parts = [part.strip() for part in re.split(r"[,，、|;；]+", str(raw))]
+    seen = set()
+    result = []
+    for part in parts:
+        key = normalize_text(part)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(part)
+    return tuple(result)
+
+
+def parse_team_mode(team) -> Optional[str]:
+    """规范化队伍模式：keep / recommended / 1 / 2 / 3；非法返回 None。"""
 
     raw = normalize_text(team).lower()
     if raw in ("", "keep", "沿用", "沿用当前"):
+        return "keep"
+    if raw in RECOMMENDED_TEAM_ALIASES:
+        return "recommended"
+    if raw in ("1", "2", "3"):
+        return raw
+    return None
+
+
+def team_decision(team, texts, option_text="", recommended_text="") -> Tuple[Optional[str], str]:
+    """沿用当前队伍（keep）、推荐编队（recommended）或指定队伍（1/2/3）。
+
+    指定队伍必须有已配置的选项文案并在页面 OCR 命中；推荐编队同样需配置
+    Hotel Recommended Team Text（或复用 Hotel Team Option Text）并在页面命中，
+    未配置/未命中一律拒绝点击；选中态回执未实机取证，交给调用方按核验口径处理。
+    """
+
+    mode = parse_team_mode(team)
+    if mode == "keep":
         return "keep", ""
-    if raw not in ("1", "2", "3"):
-        return None, "Hotel Team=%s 非法（keep 或 1/2/3）" % team
+    if mode is None:
+        return None, "Hotel Team=%s 非法（keep / recommended / 1/2/3）" % team
+    if mode == "recommended":
+        label = normalize_text(recommended_text) or normalize_text(option_text)
+        raw_label = str(recommended_text or option_text or "").strip()
+        if not label:
+            return None, (
+                "推荐编队模式需要配置 Hotel Recommended Team Text"
+                "（如「%s」，文案未实机取证）" % RECOMMENDED_TEAM_TEXT
+            )
+        if any(label in text for text in normalize_texts(texts)):
+            return "recommended", label
+        return None, "未识别到推荐编队按钮「%s」，未点击" % raw_label
     option = normalize_text(option_text)
     if not option:
-        return None, "指定队伍 %s 需要配置 Hotel Team Option Text（选项文案未实机取证）" % raw
+        return None, "指定队伍 %s 需要配置 Hotel Team Option Text（选项文案未实机取证）" % mode
     if any(option in text for text in normalize_texts(texts)):
         return "select", option
     return None, "未识别到指定队伍选项「%s」，未点击" % option_text
+
+
+def recommended_team_ready(texts, expected_members=()) -> bool:
+    """推荐编队点击后的可选核验：若配置了预期成员名，须全部在 OCR 中命中。"""
+
+    members = [normalize_text(m) for m in (expected_members or ()) if normalize_text(m)]
+    if not members:
+        return True
+    norm = normalize_texts(texts)
+    return all(any(member in text for text in norm) for member in members)
 
 
 def card_page_title(texts) -> str:
@@ -236,7 +332,7 @@ def card_page_title(texts) -> str:
 
 
 def card_rounds_open(rounds, max_rounds=MAX_CARD_ROUNDS) -> bool:
-    """是否还能再执行一轮「点中间卡片 → 约 0.5s → F」。"""
+    """是否还能再执行一轮「选卡 → 约 0.5s → F」。"""
 
     try:
         rounds = int(rounds)
@@ -244,6 +340,233 @@ def card_rounds_open(rounds, max_rounds=MAX_CARD_ROUNDS) -> bool:
     except (TypeError, ValueError):
         return False
     return 0 <= rounds < max(0, min(max_rounds, MAX_CARD_ROUNDS))
+
+
+def normalize_card_strategy(value) -> Optional[str]:
+    """规范化选卡策略：middle / keyword / roster；留空回退 middle，非法返回 None。"""
+
+    raw = normalize_text(value).lower()
+    if not raw:
+        return DEFAULT_CARD_STRATEGY
+    aliases = {
+        "middle": "middle", "mid": "middle", "默认": "middle", "中间": "middle",
+        "keyword": "keyword", "buff": "keyword", "增益": "keyword", "关键词": "keyword",
+        "roster": "roster", "team": "roster", "阵容": "roster", "编队": "roster",
+    }
+    return aliases.get(raw)
+
+
+def parse_card_slots(raw) -> Optional[tuple]:
+    """解析 3 个卡片槽位的归一化坐标（如 '0.25,0.35; 0.5,0.31; 0.75,0.35'）。
+
+    留空返回 ()；非空时必须恰好 3 组合法的 0..1 归一化坐标。
+    """
+
+    text = str(raw or "").strip()
+    if not text:
+        return ()
+    groups = [g.strip() for g in re.split(r"[;；|]+", text) if g.strip()]
+    if len(groups) != 3:
+        return None
+    slots = []
+    for group in groups:
+        parts = [p for p in re.split(r"[,，\s]+", group) if p]
+        if len(parts) != 2:
+            return None
+        try:
+            x, y = float(parts[0]), float(parts[1])
+        except (TypeError, ValueError):
+            return None
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            return None
+        slots.append((x, y))
+    return tuple(slots)
+
+
+def resolve_roster_keywords(roster_names) -> tuple:
+    """把角色名/英文标识列表展开成对应增益关键词（去重保序）。"""
+
+    seen = set()
+    keywords = []
+    for item in (roster_names or ()):
+        raw = normalize_text(item)
+        if not raw:
+            continue
+        profile = ROSTER_BUFF_PROFILES.get(raw) or ROSTER_BUFF_PROFILES.get(raw.lower())
+        if not profile:
+            for key, terms in ROSTER_BUFF_PROFILES.items():
+                if key in raw or key.lower() in raw.lower():
+                    profile = terms
+                    break
+        if profile:
+            for term in profile:
+                if term not in seen:
+                    seen.add(term)
+                    keywords.append(term)
+    return tuple(keywords)
+
+
+@dataclass(frozen=True)
+class CardCandidate:
+    """单个候选卡片槽位（0=左, 1=中, 2=右）的文本与打分结果。"""
+
+    slot_index: int
+    texts: tuple
+    boxes: tuple
+    score: int
+    matched_preferred: tuple
+    matched_roster: tuple
+    matched_bonus: tuple
+    matched_blocked: tuple
+
+
+def partition_card_columns(boxes, frame_width, top_ratio=0.14, bottom_ratio=0.86, frame_height=1080) -> tuple:
+    """按横向三等分将选卡页 OCR 框归入左/中/右三张卡片列（过滤标题与底部提示行）。"""
+
+    try:
+        width = float(frame_width)
+        height = float(frame_height)
+    except (TypeError, ValueError):
+        return ((), (), ())
+    if width <= 0 or height <= 0:
+        return ((), (), ())
+    cols = ([], [], [])
+    for box in boxes or ():
+        name = normalize_text(getattr(box, "name", box))
+        if not name or name in CARD_TITLES or any(h in name for h in CLOSE_HINT_TEXTS):
+            continue
+        try:
+            cx = float(box.x) + float(box.width) / 2.0
+            cy = float(box.y) + float(box.height) / 2.0
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if cy < height * top_ratio or cy > height * bottom_ratio:
+            continue
+        if cx < width / 3.0:
+            cols[0].append(box)
+        elif cx < width * 2.0 / 3.0:
+            cols[1].append(box)
+        else:
+            cols[2].append(box)
+    return tuple(tuple(col) for col in cols)
+
+
+def score_card_candidate(texts, preferred=(), blocked=(), roster_names=(),
+                         category="", combat_count=0) -> Tuple[int, tuple, tuple, tuple, tuple]:
+    """给单张卡片文本打分，返回 (score, preferred_hits, roster_hits, bonus_hits, blocked_hits)。
+
+    权重规则：
+    - 用户偏好关键词 +10；
+    - 阵容匹配关键词（仅 roster 策略传入）+4；
+    - 礼宾卡偏向「当前/下一场/立即」生效（+3），首战前偏向生存关键词（+3）；
+    - 纪念品/负面词与用户屏蔽关键词重罚（用户屏蔽 -100，默认负面 -12）。
+    """
+
+    norm = normalize_texts(texts)
+    joined = " ".join(norm)
+    pref_hits = []
+    for kw in parse_keyword_list(preferred):
+        token = normalize_text(kw)
+        if token and token in joined:
+            pref_hits.append(kw)
+    roster_hits = []
+    for kw in resolve_roster_keywords(roster_names):
+        if kw in joined:
+            roster_hits.append(kw)
+    bonus_hits = []
+    cat = normalize_text(category)
+    if cat == "礼宾卡选择":
+        for kw in CARD_IMMEDIATE_TERMS:
+            if kw in joined:
+                bonus_hits.append(kw)
+        if int(combat_count or 0) <= 1:
+            for kw in CARD_SURVIVAL_TERMS:
+                if kw in joined and kw not in bonus_hits:
+                    bonus_hits.append(kw)
+    blocked_hits = []
+    for kw in parse_keyword_list(blocked):
+        token = normalize_text(kw)
+        if token and token in joined:
+            blocked_hits.append(kw)
+    negative_hits = []
+    if cat in ("纪念品选择", "催化剂选择", "礼宾卡选择", ""):
+        for kw in CARD_NEGATIVE_PENALTY_TERMS:
+            if kw in joined and kw not in blocked_hits:
+                negative_hits.append(kw)
+    score = (
+        len(pref_hits) * 10
+        + len(roster_hits) * 4
+        + len(bonus_hits) * 3
+        - len(blocked_hits) * 100
+        - len(negative_hits) * 12
+    )
+    return (
+        score,
+        tuple(pref_hits),
+        tuple(roster_hits),
+        tuple(bonus_hits),
+        tuple(blocked_hits) + tuple(negative_hits),
+    )
+
+
+def select_card_column(columns, strategy=DEFAULT_CARD_STRATEGY, preferred=(), blocked=(),
+                       roster_names=(), category="", combat_count=0,
+                       fallback_middle=False) -> Tuple[Optional[CardCandidate], list, str]:
+    """从左/中/右三列卡片 OCR 框中选择最优槽位。
+
+    返回 (selected_candidate_or_None, all_candidates, reason)。
+    - strategy == 'middle'：直接返回中间列（slot_index=1）。
+    - strategy in ('keyword', 'roster')：必须有可读卡片文案且存在严格最高分（无并列、未被屏蔽）；
+      平分或全空/全负分时仅在 fallback_middle=True 时退回中间列，否则返回 None 拒绝猜点。
+    """
+
+    mode = normalize_card_strategy(strategy)
+    if mode is None:
+        return None, [], "选卡策略 %r 非法" % (strategy,)
+    cols = list(columns or ((), (), ()))
+    while len(cols) < 3:
+        cols.append(())
+    candidates = []
+    for idx in range(3):
+        col_boxes = tuple(cols[idx])
+        texts = tuple(normalize_text(getattr(b, "name", b)) for b in col_boxes)
+        if mode == "middle":
+            candidates.append(CardCandidate(idx, texts, col_boxes, 0, (), (), (), ()))
+        else:
+            use_roster = roster_names if mode == "roster" else ()
+            score, pref_hits, roster_hits, bonus_hits, blocked_hits = score_card_candidate(
+                texts, preferred=preferred, blocked=blocked,
+                roster_names=use_roster, category=category, combat_count=combat_count,
+            )
+            candidates.append(CardCandidate(
+                idx, texts, col_boxes, score, pref_hits, roster_hits, bonus_hits, blocked_hits,
+            ))
+    if mode == "middle":
+        return candidates[1], candidates, ""
+    if not any(c.texts for c in candidates):
+        if fallback_middle:
+            return candidates[1], candidates, "未读到卡片文字，按配置退回中间卡片"
+        return None, candidates, "三张卡片区域均未读到 OCR 文字，拒绝盲点"
+    best_score = max(c.score for c in candidates)
+    winners = [c for c in candidates if c.score == best_score]
+    if best_score < 0:
+        if fallback_middle and not candidates[1].matched_blocked:
+            return candidates[1], candidates, "所有卡片均为负分，按配置退回中间未屏蔽卡片"
+        return None, candidates, "所有候选卡片都命中屏蔽/负面词（最高分 %d），拒绝盲点" % best_score
+    if best_score == 0:
+        if fallback_middle:
+            return candidates[1], candidates, "未命中偏好/阵容关键词（最高分 0），按配置退回中间卡片"
+        return None, candidates, "未命中任何偏好/阵容关键词（三张卡均 0 分），拒绝盲点"
+    if len(winners) > 1:
+        if fallback_middle and candidates[1] in winners:
+            return candidates[1], candidates, "最高分并列且含中间卡，按配置退回中间卡片"
+        if fallback_middle:
+            return winners[0], candidates, "最高分并列，按配置取靠左高分卡"
+        return None, candidates, (
+            "多张卡片最高分并列（%d 分，槽位 %s），无法唯一选择"
+            % (best_score, ",".join(str(w.slot_index) for w in winners))
+        )
+    return winners[0], candidates, ""
 
 
 def door_caption_kind(text) -> Optional[str]:
@@ -287,6 +610,136 @@ def approach_action(target_x, frame_width, deadzone_ratio=0.05) -> str:
     if diff > deadzone:
         return "turn_right"
     return "forward"
+
+
+def door_turn_delta(target_x, frame_width, turn_pixels,
+                    deadzone_ratio=DOOR_DEADZONE_RATIO,
+                    min_turn_pixels=DOOR_MIN_TURN_PIXELS,
+                    full_offset_ratio=DOOR_FULL_TURN_OFFSET_RATIO) -> int:
+    """比例门漂移对齐位移（左负右正，死区内返回 0）：小偏移微调，大偏移封顶 turn_pixels。"""
+
+    try:
+        width = float(frame_width)
+        x = float(target_x)
+        max_px = abs(int(turn_pixels))
+        min_px = max(1, min(max_px, abs(int(min_turn_pixels))))
+    except (TypeError, ValueError):
+        return 0
+    if width <= 0 or max_px <= 0:
+        return 0
+    offset_ratio = (x - width / 2.0) / width
+    dz = max(0.0, float(deadzone_ratio or 0.0))
+    if abs(offset_ratio) <= dz:
+        return 0
+    full_ratio = max(dz + 0.01, float(full_offset_ratio or DOOR_FULL_TURN_OFFSET_RATIO))
+    scale = min(1.0, max(0.0, (abs(offset_ratio) - dz) / (full_ratio - dz)))
+    # 线性插值：刚出死区用 min_px 微调，达到 full_ratio 后用满 turn_pixels
+    magnitude = int(round(min_px + (max_px - min_px) * scale))
+    magnitude = max(min_px, min(max_px, magnitude))
+    return -magnitude if offset_ratio < 0 else magnitude
+
+
+def detect_door_oscillation(recent_turns, window=4) -> bool:
+    """检测门漂移来回震荡（如 L,R,L,R 或 R,L,R,L 交替转向）。"""
+
+    turns = [t for t in (recent_turns or ()) if t in ("left", "right")]
+    win = max(2, int(window or 4))
+    if len(turns) < win:
+        return False
+    tail = turns[-win:]
+    return all(tail[i] != tail[i - 1] for i in range(1, len(tail)))
+
+
+def door_alignment_plan(target_x, frame_width, turn_pixels,
+                        prev_error_ratio=None, recent_turns=(),
+                        deadzone_ratio=DOOR_DEADZONE_RATIO,
+                        min_turn_pixels=DOOR_MIN_TURN_PIXELS) -> Tuple[str, int, Optional[float], bool]:
+    """门漂移闭环对齐计划：返回 (action, signed_dx, error_ratio, damped)。
+
+    - 死区内直接 forward（dx=0）；
+    - 检测到左右交替震荡，或误差过冲翻号且幅度未明显缩小时，自动减半阻尼步长以收敛。
+    """
+
+    try:
+        width = float(frame_width)
+        x = float(target_x)
+        max_px = abs(int(turn_pixels))
+        min_px = max(1, min(max_px, abs(int(min_turn_pixels))))
+    except (TypeError, ValueError):
+        return "unknown", 0, None, False
+    if width <= 0 or max_px <= 0:
+        return "unknown", 0, None, False
+    error_ratio = (x - width / 2.0) / width
+    dx = door_turn_delta(
+        x, width, max_px, deadzone_ratio=deadzone_ratio, min_turn_pixels=min_px)
+    if dx == 0:
+        return "forward", 0, error_ratio, False
+    damped = False
+    overshot = (
+        prev_error_ratio is not None
+        and prev_error_ratio != 0
+        and (error_ratio * prev_error_ratio < 0)
+        and abs(error_ratio) >= abs(prev_error_ratio) * 0.6
+    )
+    if overshot or detect_door_oscillation(recent_turns, window=4):
+        mag = max(min_px, int(round(abs(dx) * 0.5)))
+        dx = -mag if dx < 0 else mag
+        damped = True
+    return ("turn_left" if dx < 0 else "turn_right"), dx, error_ratio, damped
+
+
+def post_combat_decision(elapsed_no_door, no_door_timeout,
+                         has_renew_entry=False, allow_renew=False,
+                         renew_count=0, max_renews=DEFAULT_MAX_POST_COMBAT_RENEWS,
+                         has_checkout=False, scan_exhausted=False) -> str:
+    """战后找不到门时的状态决策。
+
+    返回：
+    - 'checkout'：当前已识别到退房/结算提示，直接走退房流程；
+    - 'renew'：当前已在入口页且识别到「续订客房」，允许续订且未达上限；
+    - 'stop_no_renew'：已到入口页但未启用续订或续订次数已耗尽；
+    - 'wait'：尚未超过 no_door_timeout，继续等待加载/动画；
+    - 'scan'：已超过 no_door_timeout 且未扫完一圈，继续转镜头寻找门/退房；
+    - 'fail_no_door'：扫完仍找不到门/退房/续订入口，失败取证。
+    """
+
+    if has_checkout:
+        return "checkout"
+    if has_renew_entry:
+        if allow_renew and int(renew_count or 0) < max(0, int(max_renews or 0)):
+            return "renew"
+        return "stop_no_renew"
+    if float(elapsed_no_door or 0.0) < max(0.0, float(no_door_timeout or 0.0)):
+        return "wait"
+    if not scan_exhausted:
+        return "scan"
+    return "fail_no_door"
+
+
+def classify_end_marker(texts, reward_texts=()) -> Tuple[str, str]:
+    """识别终局奖励 / 退房标记，返回 (kind, matched_text)。
+
+    kind 取值：result / checkout / incentive / reward / none。
+    reward_texts 必须显式配置才会命中 'reward'，不猜未取证文案。
+    """
+
+    norm = normalize_texts(texts)
+    if not norm:
+        return "none", ""
+    if EXIT_TEXT in norm and REMATCH_TEXT in norm:
+        return "result", EXIT_TEXT
+    for text in norm:
+        if CHECKOUT_TEXT in text:
+            return "checkout", CHECKOUT_TEXT
+    for item in LODGING_TEXTS:
+        token = normalize_text(item)
+        if token and any(token in text for text in norm):
+            return "incentive", item
+    for item in parse_keyword_list(reward_texts):
+        token = normalize_text(item)
+        if token and any(token in text for text in norm):
+            return "reward", item
+    return "none", ""
 
 
 def recovery_steps(retry_index) -> tuple:

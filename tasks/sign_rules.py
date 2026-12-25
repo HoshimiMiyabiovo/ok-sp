@@ -1,8 +1,9 @@
 """活动签到（开幕签到 01–07）与漫游足迹礼盒的判定规则（纯逻辑，离线可测）。
 
 借鉴 Xicheng-Z/ok-sp 的 signin.py / roam.py / daily_plan.py：
-- 签到：7 格状态必须是「已领取→待领取→待签到」的有序单调序列；只允许唯一
-  一个「待领取」，且领后必须恰好那一格变「已领取」；非连续日期不领。
+- 签到：7 格状态必须是「已领取→待领取→待签到」的有序单调序列；默认严格模式只允许唯一
+  一个「待领取」，2026-12-24 实机「十四日推演」多格同领场景可传 `allow_multi_ready=True`；
+  非连续日期不领。
 - 漫游足迹：五档 20/40/60/80/100，只暴露最高一档可领礼盒；领取后该档从
   ready 变 checked、其余档与积分不变才算回执。
 
@@ -21,14 +22,19 @@ _PHASE = {DONE: 0, READY: 1, WAIT: 2}
 class SignView:
     page: str = ""
     states: tuple = ()           # 7 格状态，按 01..07 排列
-    claim_point: Optional[tuple] = None  # 唯一「待领取」格的可点坐标（上层给）
+    claim_point: Optional[tuple] = None  # 待领取格的可点坐标（上层给）
 
     def unknown(self):
         return self.page != "签到" or len(self.states) != 7
 
 
-def sign_decision(before):
-    """只读判定签到页下一步：claim / skip / unknown。"""
+def sign_decision(before, *, allow_multi_ready=False):
+    """只读判定签到页下一步：claim / skip / unknown。
+
+    2026-12-24 实机「十四日推演」：多日未领时会同时出现多个「待领取」（如 08–11），
+    点击其中任意一格会一次性全部领为「已领取」。`allow_multi_ready=False` 保持旧的
+    「仅唯一待领取」严格口径；实机多格场景传 `allow_multi_ready=True`。
+    """
 
     if before.unknown():
         return "unknown"
@@ -42,22 +48,28 @@ def sign_decision(before):
         if next_phase < phase:
             return "unknown"
         phase = next_phase
-    if states.count(READY) == 0:
+    ready_count = states.count(READY)
+    if ready_count == 0:
         return "skip" if DONE in states else "unknown"
-    if states.count(READY) == 1 and before.claim_point is not None:
+    if before.claim_point is None:
+        return "unknown"
+    if ready_count == 1 or allow_multi_ready:
         return "claim"
     return "unknown"
 
 
-def sign_verified(before, after):
-    """签到回执：恰好一个「待领取」变「已领取」，其余不动。"""
+def sign_verified(before, after, *, allow_multi_ready=False):
+    """签到回执：待领取格变为「已领取」，其余「已领取/待签到」不动。"""
 
-    if after.unknown() or before.states.count(READY) != 1:
+    if after.unknown():
         return False
-    index = before.states.index(READY)
-    expected = list(before.states)
-    expected[index] = DONE
-    return tuple(expected) == after.states
+    ready_count = before.states.count(READY)
+    if ready_count == 0:
+        return False
+    if not allow_multi_ready and ready_count != 1:
+        return False
+    expected = tuple(DONE if state == READY else state for state in before.states)
+    return expected == after.states
 
 
 @dataclass(frozen=True)

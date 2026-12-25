@@ -8,9 +8,10 @@
 - 导航与结算页文案（ESC 菜单「城中动向」→「万能事务」→「咖啡工坊」→「快速移动」→
   「F 咖啡工坊」→ 营业菜单「日常营业/峰值营业/理论与实践/开始制作」→ 结算页
   「营业完成/经营评分/完成订单数量/点击空白处继续/领取奖励/跳过并退出/重新挑战/退出/已获得/
-  营业失败」）来自 ok-spa / Els00Qan ok-sp 的公开说明与行为流程参考（只作行为参考，未复制代码/素材）。
-  **这些导航/菜单/结算页文案与按钮定位在本工程尚未实机取证（offline/planned）**：只用 OCR 文案
-  定位按钮（不写死猜测坐标），识别不清/多义/出现消费字样一律失败取证、不盲点。
+  营业失败」）参考公开说明与行为流程；**2026-12-24 已提权实机取证导航/F 提示/营业菜单页**
+  （夹具 ok_templates/city_trends.png、universal_affairs.png、coffee_map.png、coffee_prompt.png、
+  coffee_menu.png；spcoffee detect_entry 实测命中 103/75），**局内制作/评分/结算/领奖仍待实机验收**。
+  只用 OCR 文案定位按钮（不写死猜测坐标），识别不清/多义/出现消费字样一律失败取证、不盲点。
 - 输入全部经 GameTaskBase 的输入守卫：点击走 self.click / box_of_screen，按键走 self.send_key /
   send_key_down / send_key_up（Step3 按住 Space 时 try/finally 保证松开），不发裸 pynput。
 
@@ -38,38 +39,25 @@
    - 营业失败页（算一局、不领奖）：点「退出」回营业菜单；已领奖/失败页从结算接手时同样点「退出」；
 6. 收尾：按 ESC 逐级退回并确认主世界 HUD 特征（停在结算页的 leave_at_settlement 分支除外）。
 
-配置键（默认值/说明见 `tasks/coffee_rules.py` 的 COFFEE_DEFAULT_CONFIG / COFFEE_CONFIG_DESCRIPTION）：
-- `Run Coffee Workshop`（默认 False）：独立任务壳 CoffeeWorkshopFlowTask 的入口开关；
-  OneDragon 等宿主用自己的开关（建议默认 False）直接调用 `_run_coffee_workshop()`；
-- `Coffee Mode`=`daily`|`peak`，`Max Coffee Rounds`=1，`Claim Coffee Reward`=False，
-  `Coffee Claim Budget`=0，`Coffee Claim Cost`=0（按模式默认 日常 20 / 峰值 10），
-  `Coffee Start Timeout`=60，`Coffee Nav Timeout`=12，`Coffee Arrival Timeout`=40，
-  `Coffee Arrival Settle Seconds`=2.0，`Coffee Approach Steps`=4，
-  `Coffee Approach Step Seconds`=0.25，`Coffee Exit Timeout`=30，
-  `Coffee Poll Seconds`=0.05，`Coffee Marker Confirm Seconds`=1.0，
-  `Coffee Score Blank Point`=`0.5,0.77`，`Coffee Leave At Settlement`=False；
-- 宿主公共键：`Main World Features` / `Main World Threshold` / `UI Timeout`。
+配置与接线现状：
+- `CoffeeWorkshopFlowTask` 已注册在 `config.py:onetime_tasks`（`visible=False`），UI 面板精简为 6 个中文键
+  （`启用咖啡工坊`、`营业模式`、`最多营业局数`、`结算处理`、`领奖行程预算`、`牛奶打发模式`），
+  经 `tasks/ui_config.py::coffee_config_to_runtime` 映射到 `tasks/coffee_rules.py` 的完整内部英文键
+  （含 `Coffee Mode` / `Coffee Claim Mode` / `Coffee Score Target` / `Coffee Milk Mode` /
+  `Coffee Order Preread` / `Coffee Redo On Wrong` 等）；
+- 已混入 `OneDragonTask`，由「实验性活动项目」多选框勾选「咖啡工坊」启用（默认不勾选），
+  也供 `ActiveBoostFlowMixin` 补活跃回调调用。
 
-接线说明（由 lead/整合方完成）：
-1. 在 `config.py:onetime_tasks` 注册 `["tasks.coffee_flow", "CoffeeWorkshopFlowTask"]`（visible=False）；
-2. 接入一条龙：让任务类混入 `CoffeeFlowMixin`，`default_config` 合并 `COFFEE_DEFAULT_CONFIG`、
-   `config_description` 合并 `COFFEE_CONFIG_DESCRIPTION`，新增独立开关（如 `Run Coffee`，默认 False）
-   并在主流程里调用 `self._run_coffee_workshop()`；收尾摘要可用返回 dict 的 `summary` 字段；
-3. 本模块不改动 config.py / one_dragon.py / task_ui.py / game_base.py。
-
-未实机验证（offline/planned，已如实标注）：
-- 导航入口（ESC 菜单「城中动向」/「万能事务」/「咖啡工坊」/「快速移动」/「F 咖啡工坊」）的 OCR 定位与
-  W 小步靠近；营业模式页签切换（两张开始制作按钮模板的日常/峰值归属沿用 config.json 命名假设）；
-  日常末关「理论与实践」的可见性校验（未实现关卡切换）；
-- 评分页空白点 (0.5,0.77)、跳过并退出确认弹窗、重新挑战、退出、领取奖励的文案/布局与回执；
-- 领奖路径（预算/余额 OCR、ActionJournal 回执）完全离线实现，默认关闭；局内 SIFT 步骤/候选/火候/打发
-  依赖上游 config.json 的 2730x1536 基准与 16:9 全屏画面，在 1919x1079 等分辨率下的缩放识别效果
-  需实机复核。
+待实机验收项：
+- 日常/峰值页签切换与「理论与实践」末关校验（账号 2026-12-24 仅解锁第 1 关「入门指南」）；
+- 局内制作（SIFT 步骤/候选/火候/牛奶打发在 1080p 缩放识别）、评分页空白点 (0.5,0.77)、
+  跳过并退出确认弹窗、重新挑战、退出与领奖回执（预算/余额 OCR + ActionJournal）。
 """
 
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -81,6 +69,7 @@ from tasks import coffee_rules as rules
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
 from tasks.privacy import scrub_text
 from tasks.task_ui import apply_task_ui
+from tasks.ui_config import coffee_config_to_runtime, merged_task_config
 from third_party.spcoffee.coffee_core import (
     BotError,
     CoffeeAnalyzer,
@@ -96,6 +85,14 @@ EARLY_STEP1_WINDOW_SECONDS = 2.0
 MAX_EXIT_ESCAPES = 4
 # 靠近柜台时每次小步按 W 后的额外稳定等待（行为参考）
 APPROACH_SETTLE_SECONDS = 0.2
+# 黄区 HSV 检测默认区间（offline/planned，待实机校准）
+YELLOW_BLOCK_H_MIN = 14
+YELLOW_BLOCK_H_MAX = 48
+YELLOW_BLOCK_S_MIN = 80
+YELLOW_BLOCK_V_MIN = 150
+YELLOW_BLOCK_MIN_HEIGHT = 10
+# step4 箭头历史窗口长度（用于速度估计与延迟补偿）
+ARROW_HISTORY_MAXLEN = 12
 
 
 class CoffeeFlowMixin:
@@ -108,23 +105,56 @@ class CoffeeFlowMixin:
         max_rounds = rules.clamp_rounds(
             self.config.get("Max Coffee Rounds", rules.DEFAULT_MAX_ROUNDS))
         claim_requested = self._cfg_bool("Claim Coffee Reward", False)
+        leave_legacy = self._cfg_bool("Coffee Leave At Settlement", False)
+        claim_mode = rules.resolve_claim_mode(
+            self.config.get("Coffee Claim Mode", None),
+            claim_reward_bool=claim_requested,
+            leave_at_settlement_bool=leave_legacy,
+        )
         budget = rules.normalize_budget(
             self.config.get("Coffee Claim Budget", rules.DEFAULT_CLAIM_BUDGET))
         cost = rules.claim_cost(
             mode, self.config.get("Coffee Claim Cost", rules.DEFAULT_CLAIM_COST))
-        if claim_requested and budget <= 0:
-            self.log_info(
-                "咖啡工坊：Claim Coffee Reward=True 但 Coffee Claim Budget=%d（<=0），"
-                "本次按不领奖处理" % budget)
-        claim_enabled = bool(claim_requested and budget > 0)
-        leave_at_settlement = self._cfg_bool("Coffee Leave At Settlement", False)
+        claim_enabled = False
+        if claim_mode == rules.CLAIM_MODE_CLAIM:
+            if budget <= 0:
+                self.log_info(
+                    "咖啡工坊：领奖模式为领取奖励（claim），但 Coffee Claim Budget=%d（<=0），"
+                    "本次按不领奖处理" % budget)
+                claim_mode = rules.CLAIM_MODE_STAY if leave_legacy else rules.CLAIM_MODE_SKIP
+            else:
+                claim_enabled = True
+        leave_at_settlement = bool(claim_mode == rules.CLAIM_MODE_STAY)
+        score_target = rules.normalize_score_target(
+            self.config.get("Coffee Score Target", rules.DEFAULT_SCORE_TARGET))
+        milk_mode = rules.normalize_milk_mode(
+            self.config.get("Coffee Milk Mode", rules.DEFAULT_MILK_MODE))
+        milk_mash_interval = rules.clamp_milk_mash_interval(
+            self.config.get("Coffee Milk Mash Interval", rules.DEFAULT_MILK_MASH_INTERVAL))
+        milk_latency_seconds = rules.clamp_milk_latency_seconds(
+            self.config.get("Coffee Milk Latency Ms", rules.DEFAULT_MILK_LATENCY_MS))
+        order_preread = self._cfg_bool("Coffee Order Preread", rules.DEFAULT_ORDER_PREREAD)
+        preread_window = rules.clamp_preread_window(
+            self.config.get("Coffee Preread Window Seconds", rules.DEFAULT_PREREAD_WINDOW_SECONDS))
+        redo_on_wrong = self._cfg_bool("Coffee Redo On Wrong", rules.DEFAULT_REDO_ON_WRONG)
+        max_redo = rules.clamp_max_redo(
+            self.config.get("Coffee Max Redo", rules.DEFAULT_MAX_REDO))
         return {
             "mode": mode,
             "max_rounds": max_rounds,
+            "claim_mode": claim_mode,
             "claim_enabled": claim_enabled,
             "budget": budget,
             "cost": cost,
             "leave_at_settlement": leave_at_settlement,
+            "score_target": score_target,
+            "milk_mode": milk_mode,
+            "milk_mash_interval": milk_mash_interval,
+            "milk_latency_seconds": milk_latency_seconds,
+            "order_preread": order_preread,
+            "preread_window": preread_window,
+            "redo_on_wrong": redo_on_wrong,
+            "max_redo": max_redo,
         }
 
     def _coffee_analyzer(self):
@@ -541,21 +571,93 @@ class CoffeeFlowMixin:
                                     match.candidate.category, match.good_matches)
             for match in matches)
 
-    def _coffee_play_session(self):
+    def _coffee_prefetch_next_row(self, frame, step1_def):
+        """换单动画预读：在安全时机尝试匹配下一行排队订单，失败静默忽略。"""
+
+        if step1_def is None or step1_def.next_row_target_slots is None:
+            return ()
+        analyzer = self._coffee_analyzer()
+        try:
+            matches = analyzer.match_next_row_targets(frame, step1_def)
+        except Exception as exc:
+            self.log_info("咖啡工坊：换单预读异常（忽略）: %s" % exc)
+            return ()
+        if not matches:
+            return ()
+        matched_cats = {match.candidate.category for match in matches}
+        if any(cat not in matched_cats for cat in step1_def.required_categories):
+            return ()
+        return tuple(matches)
+
+    def _coffee_detect_step4_block(self, bar_crop, control, milk_mode):
+        """step4 目标区检测：黄区模式优先 HSV 黄带检测，未命中回退上游亮度块检测。"""
+
+        analyzer = self._coffee_analyzer()
+        if milk_mode in (rules.MILK_MODE_YELLOW_MASH, rules.MILK_MODE_YELLOW_TAP_COMP):
+            if bar_crop is not None and getattr(bar_crop, "ndim", 0) == 3 and bar_crop.size > 0:
+                hsv = cv2.cvtColor(bar_crop, cv2.COLOR_BGR2HSV)
+                mask = (
+                    (hsv[:, :, 0] >= YELLOW_BLOCK_H_MIN)
+                    & (hsv[:, :, 0] <= YELLOW_BLOCK_H_MAX)
+                    & (hsv[:, :, 1] >= YELLOW_BLOCK_S_MIN)
+                    & (hsv[:, :, 2] >= YELLOW_BLOCK_V_MIN)
+                )
+                row_frac = mask.mean(axis=1)
+                active = row_frac >= 0.25
+                groups = []
+                start = None
+                for index, is_on in enumerate(active):
+                    if is_on and start is None:
+                        start = index
+                    elif not is_on and start is not None:
+                        if index - start >= YELLOW_BLOCK_MIN_HEIGHT:
+                            groups.append((start, index - 1))
+                        start = None
+                if start is not None and len(active) - start >= YELLOW_BLOCK_MIN_HEIGHT:
+                    groups.append((start, len(active) - 1))
+                if groups:
+                    best_start, best_end = max(groups, key=lambda g: g[1] - g[0])
+                    return control.bar.y + best_start, control.bar.y + best_end
+        return analyzer.detect_step4_color_block(bar_crop, control)
+
+    def _coffee_play_session(self, settings=None):
         """局内制作状态机（移植上游 CoffeeBot._run_session；输入经守卫，读帧走 executor）。"""
 
+        if settings is None:
+            settings = self._coffee_settings()
         analyzer = self._coffee_analyzer()
         config = analyzer.config
         start_timeout = self._coffee_start_timeout()
+        order_preread = bool(settings.get("order_preread", True))
+        preread_window = float(settings.get("preread_window", EARLY_STEP1_WINDOW_SECONDS))
+        redo_on_wrong = bool(settings.get("redo_on_wrong", True))
+        max_redo = int(settings.get("max_redo", rules.DEFAULT_MAX_REDO))
         advanced_step = None
         last_seen_step = None
         clicked_step = None
         clicked_indices = set()
         deadline = self._coffee_now() + start_timeout
         round_number = 0
-        step1_name = config.steps[0].name
+        step1_def = config.steps[0]
+        step1_name = step1_def.name
         early_step1_until = 0.0
         recorded_round = -1
+        prefetched_next_row = ()
+        preread_hits = 0
+        redos = 0
+        cup_redo_count = 0
+        cups_failed = 0
+        cup_failed_marked = False
+        self._coffee_last_hold_failed = False
+
+        def _save_stats():
+            self._coffee_last_session_stats = {
+                "cups_attempted": round_number,
+                "cups_failed": cups_failed,
+                "redos": redos,
+                "preread_hits": preread_hits,
+            }
+
         while True:
             frame = self._coffee_normalized_frame()
             try:
@@ -565,12 +667,16 @@ class CoffeeFlowMixin:
                     "咖啡工坊：局内识别失败（%s）" % exc, "coffee_session_analysis_failed")
             now = self._coffee_now()
             if observation.is_end:
-                self.log_info("咖啡工坊：识别到结束特征（匹配 %d），本局制作结束"
-                              % observation.end_score)
+                _save_stats()
+                self.log_info(
+                    "咖啡工坊：识别到结束特征（匹配 %d），本局制作结束"
+                    "（杯数=%d，失败杯=%d，重做=%d，预读命中=%d）"
+                    % (observation.end_score, round_number, cups_failed, redos, preread_hits))
                 return "end"
             detected = observation.step
             if detected is None:
                 if now >= deadline:
+                    _save_stats()
                     if advanced_step is None:
                         self._fail_with_evidence(
                             "咖啡工坊：启动超时（%ds）内未识别到任何步骤（step1~step4）；"
@@ -585,11 +691,19 @@ class CoffeeFlowMixin:
                 last_seen_step = detected.name
                 if detected.name == step1_name:
                     round_number += 1
+                    cup_redo_count = 0
+                    cup_failed_marked = False
                     analyzer.clear_recorded_order_row()
                     recorded_round = -1
                     self.log_info("咖啡工坊：局内开始第 %d 轮订单" % round_number)
-                    if round_number > 1 and detected.next_row_target_slots is not None:
-                        early_step1_until = now + EARLY_STEP1_WINDOW_SECONDS
+                    if (
+                        order_preread
+                        and round_number > 1
+                        and detected.next_row_target_slots is not None
+                    ):
+                        early_step1_until = now + preread_window
+                    else:
+                        early_step1_until = 0.0
                 else:
                     early_step1_until = 0.0
                 self.log_info(
@@ -597,6 +711,7 @@ class CoffeeFlowMixin:
                     % (detected.name, detected.title, observation.step_scores))
             if detected.name == advanced_step:
                 if now >= deadline:
+                    _save_stats()
                     self._fail_with_evidence(
                         "咖啡工坊：步骤切换超时，当前仍停留在 %s（可能未进入下一步、"
                         "Space 未生效或出现未配置的新步骤）" % detected.name,
@@ -608,6 +723,16 @@ class CoffeeFlowMixin:
                 clicked_indices.clear()
             if detected.action == "hold_to_target":
                 if self._coffee_run_hold_step(detected, frame):
+                    if getattr(self, "_coffee_last_hold_failed", False) and not cup_failed_marked:
+                        cups_failed += 1
+                        cup_failed_marked = True
+                    if order_preread and not prefetched_next_row:
+                        prefetched = self._coffee_prefetch_next_row(frame, step1_def)
+                        if prefetched:
+                            prefetched_next_row = prefetched
+                            self.log_info(
+                                "咖啡工坊：换单动画预读（%s 阶段）缓存下一行目标：%s"
+                                % (detected.name, self._coffee_matches_text(prefetched)))
                     clicked_indices.clear()
                     advanced_step = detected.name
                     deadline = self._coffee_now() + detected.transition_timeout_seconds
@@ -615,7 +740,14 @@ class CoffeeFlowMixin:
                     self._coffee_sleep(self._coffee_poll())
                 continue
             if detected.action == "timed_press":
-                if self._coffee_run_timing_step(detected):
+                if self._coffee_run_timing_step(detected, settings=settings):
+                    if order_preread and not prefetched_next_row:
+                        prefetched = self._coffee_prefetch_next_row(frame, step1_def)
+                        if prefetched:
+                            prefetched_next_row = prefetched
+                            self.log_info(
+                                "咖啡工坊：换单动画预读（%s 阶段）缓存下一行目标：%s"
+                                % (detected.name, self._coffee_matches_text(prefetched)))
                     clicked_indices.clear()
                     advanced_step = detected.name
                     deadline = self._coffee_now() + detected.transition_timeout_seconds
@@ -628,22 +760,34 @@ class CoffeeFlowMixin:
                 deadline = self._coffee_now() + detected.transition_timeout_seconds
                 continue
             if detected.action != "match_and_advance":
+                _save_stats()
                 self._fail_with_evidence(
                     "咖啡工坊：未知的步骤动作 %s" % detected.action,
                     "coffee_session_unknown_action")
             if detected.name == step1_name:
                 next_row_used = False
                 normal_missing = observation.missing_required_categories()
-                if normal_missing and now <= early_step1_until:
+                if order_preread and normal_missing and now <= early_step1_until:
                     next_row_matches = analyzer.match_next_row_targets(frame, detected)
                     if next_row_matches:
                         observation = replace(observation, target_matches=next_row_matches)
                         next_row_used = True
+                        prefetched_next_row = ()
+                        preread_hits += 1
                         self.log_info(
                             "咖啡工坊：step1 行移除过渡，提前匹配下一行目标：%s"
                             % self._coffee_matches_text(next_row_matches))
+                    elif prefetched_next_row:
+                        observation = replace(observation, target_matches=prefetched_next_row)
+                        prefetched_next_row = ()
+                        next_row_used = True
+                        preread_hits += 1
+                        self.log_info(
+                            "咖啡工坊：换单动画预读命中，沿用上一杯缓存目标：%s"
+                            % self._coffee_matches_text(observation.target_matches))
                 elif not normal_missing:
                     early_step1_until = 0.0
+                    prefetched_next_row = ()
                 if (recorded_round != round_number
                         and not observation.missing_required_categories()):
                     record_slots = (
@@ -663,6 +807,38 @@ class CoffeeFlowMixin:
                 self._coffee_sleep(self._coffee_poll())
                 continue
             if observation.target_matches:
+                # 送错/误选检测：非目标候选标记点亮时先取消重选，避免按 Space 提交错单
+                if redo_on_wrong:
+                    unexpected = rules.unexpected_lit_candidates(observation)
+                    if unexpected:
+                        names = "、".join(cand.name for _, cand in unexpected)
+                        if cup_redo_count < max_redo:
+                            cup_redo_count += 1
+                            redos += 1
+                            self.log_info(
+                                "咖啡工坊：%s 检测到误选/送错候选（%s），取消重做（%d/%d）"
+                                % (detected.name, names, cup_redo_count, max_redo))
+                            for index, candidate in unexpected:
+                                clicked_indices.discard(index)
+                                rel_x, rel_y = config.relative_point(candidate.click)
+                                box = self._coffee_point_box(
+                                    rel_x, rel_y, "coffee_redo_deselect_%d_%s"
+                                    % (index, candidate.category))
+                                self._coffee_click_box(
+                                    box, "取消误选 %s" % candidate.name, after_sleep=0.08)
+                            self._coffee_sleep(self._coffee_poll())
+                            continue
+                        if not cup_failed_marked:
+                            cups_failed += 1
+                            cup_failed_marked = True
+                        self.log_info(
+                            "咖啡工坊：%s 误选/送错（%s）已达重做上限（%d/%d），计入失败杯数并推进"
+                            % (detected.name, names, cup_redo_count, max_redo))
+                        self._coffee_advance(detected)
+                        clicked_indices.clear()
+                        advanced_step = detected.name
+                        deadline = self._coffee_now() + detected.transition_timeout_seconds
+                        continue
                 unselected = tuple(
                     match for match in observation.target_matches
                     if not observation.marker_states[match.candidate_index])
@@ -783,6 +959,7 @@ class CoffeeFlowMixin:
                         and fill_top <= target_y + control.release_lead_pixels):
                     break
                 if self._coffee_now() >= deadline:
+                    self._coffee_last_hold_failed = True
                     self.log_info(
                         "咖啡工坊：%s 火候条在 %.1fs 内未到达精确火候线，按超时松开"
                         % (step.name, control.max_hold_seconds))
@@ -790,15 +967,22 @@ class CoffeeFlowMixin:
                 self._coffee_sleep(0.01)
         finally:
             self.send_key_up(step.advance_key)
+        if fill_top is not None and fill_top <= target_y + control.release_lead_pixels:
+            self._coffee_last_hold_failed = False
         self.log_info(
             "咖啡工坊：%s 松开 %s：填充顶部 y=%s，目标线 y=%d"
             % (step.name, step.advance_key,
                fill_top if fill_top is not None else "未识别", target_y))
         return True
 
-    def _coffee_run_timing_step(self, step):
-        """step4 牛奶打发：箭头进入色块时按 Space；步骤特征连续消失即结束（上游同逻辑）。"""
+    def _coffee_run_timing_step(self, step, settings=None):
+        """step4 牛奶打发：支持精准 / 黄区连打 / 黄区连点+延迟补偿三种策略。"""
 
+        if settings is None:
+            settings = self._coffee_settings()
+        milk_mode = rules.normalize_milk_mode(settings.get("milk_mode", rules.DEFAULT_MILK_MODE))
+        mash_interval = float(settings.get("milk_mash_interval", rules.DEFAULT_MILK_MASH_INTERVAL))
+        latency_seconds = float(settings.get("milk_latency_seconds", 0.0))
         analyzer = self._coffee_analyzer()
         control = step.timing_control
         if control is None:
@@ -808,6 +992,8 @@ class CoffeeFlowMixin:
         signature_misses = 0
         last_press_time = float("-inf")
         pressed_target_center = None
+        arrow_history = deque(maxlen=ARROW_HISTORY_MAXLEN)
+        press_count = 0
         started = self._coffee_now()
         while True:
             frame = self._coffee_normalized_frame()
@@ -821,14 +1007,16 @@ class CoffeeFlowMixin:
             if signature_score < step.signature.min_good_matches:
                 signature_misses += 1
                 if signature_misses >= control.signature_miss_frames:
-                    self.log_info("咖啡工坊：%s 牛奶打发结束，继续识别后续步骤" % step.name)
+                    self.log_info(
+                        "咖啡工坊：%s 牛奶打发结束（策略=%s，按键 %d 次），继续识别后续步骤"
+                        % (step.name, rules.milk_mode_label(milk_mode), press_count))
                     return True
                 self._coffee_sleep(0.01)
                 continue
             signature_misses = 0
             try:
-                target = analyzer.detect_step4_color_block(
-                    control.bar.crop(frame), control)
+                target = self._coffee_detect_step4_block(
+                    control.bar.crop(frame), control, milk_mode)
                 arrow_y = analyzer.detect_step4_arrow_y(
                     control.arrow_roi.crop(frame), control)
             except Exception as exc:
@@ -844,33 +1032,33 @@ class CoffeeFlowMixin:
                         "coffee_timing_timeout")
                 self._coffee_sleep(0.01)
                 continue
+            arrow_history.append((now, arrow_y))
+            velocity = rules.estimate_arrow_velocity(arrow_history)
             target_start, target_end = target
             target_center = (target_start + target_end) // 2
-            inside = (
-                target_start - control.arrow_hit_margin_pixels
-                <= arrow_y
-                <= target_end + control.arrow_hit_margin_pixels
+            should_press, armed, predicted_y, reason = rules.decide_milk_press(
+                mode=milk_mode,
+                arrow_y=arrow_y,
+                target_range=(target_start, target_end),
+                margin=control.arrow_hit_margin_pixels,
+                armed=armed,
+                pressed_target_center=pressed_target_center,
+                target_change_pixels=control.target_change_pixels,
+                now=now,
+                last_press_time=last_press_time,
+                min_interval=control.min_press_interval_seconds,
+                mash_interval=mash_interval,
+                velocity=velocity,
+                latency_seconds=latency_seconds,
             )
-            if not inside:
-                armed = True
-            if (
-                pressed_target_center is not None
-                and abs(target_center - pressed_target_center)
-                >= control.target_change_pixels
-            ):
-                armed = True
-            if (
-                armed
-                and inside
-                and now - last_press_time >= control.min_press_interval_seconds
-            ):
+            if should_press:
                 self._coffee_press_key(step.advance_key)
-                armed = False
                 last_press_time = self._coffee_now()
                 pressed_target_center = target_center
+                press_count += 1
                 self.log_info(
-                    "咖啡工坊：%s 命中色块：箭头 y=%d，色块 y=%d～%d"
-                    % (step.name, arrow_y, target_start, target_end))
+                    "咖啡工坊：%s 命中色块（%s）：箭头 y=%d，预测 y=%.1f，速度=%.0fpx/s，色块 y=%d～%d"
+                    % (step.name, reason, arrow_y, predicted_y, velocity, target_start, target_end))
             if self._coffee_now() - started >= control.max_step_seconds:
                 self._fail_with_evidence(
                     "咖啡工坊：%s 超时，圆形进度尚未结束（检查箭头/色块阈值或窗口焦点）"
@@ -1046,16 +1234,69 @@ class CoffeeFlowMixin:
             "咖啡工坊结束后未能确认回到主世界（主世界 HUD 特征未全部命中）",
             "coffee_return_main_world_failed")
 
-    def _coffee_summary(self, label, settings, rounds_done, failures, claimed, spent,
-                        returned_home):
-        summary = (
-            "咖啡工坊：%s（模式=%s，完成 %d/%d 局，失败 %d 局，领奖 %d 次，消耗 %d 空闲行程）"
-            % (label, rules.mode_label(settings["mode"]), rounds_done,
-               settings["max_rounds"], failures, claimed, spent))
+    def _coffee_summary(
+        self,
+        label,
+        settings,
+        rounds_done,
+        failures,
+        claimed,
+        spent,
+        returned_home,
+        *,
+        last_score=None,
+        best_score=None,
+        scores=(),
+        target_reached=False,
+        orders_completed=None,
+        cups_attempted=0,
+        cups_failed=0,
+        redos=0,
+        preread_hits=0,
+    ):
+        cup_stats = rules.summarize_cup_stats(
+            cups_attempted=cups_attempted,
+            cups_failed=cups_failed,
+            cups_redone=redos,
+            orders_completed_ocr=orders_completed,
+        )
+        parts = [
+            "模式=%s" % rules.mode_label(settings["mode"]),
+            "完成 %d/%d 局" % (rounds_done, settings["max_rounds"]),
+            "失败 %d 局" % failures,
+            "失败杯数 %d" % cup_stats["cups_failed"],
+            "领奖 %d 次" % claimed,
+            "消耗 %d 空闲行程" % spent,
+            "领奖模式=%s" % rules.claim_mode_label(settings.get("claim_mode", rules.CLAIM_MODE_SKIP)),
+            "打发=%s" % rules.milk_mode_label(settings.get("milk_mode", rules.DEFAULT_MILK_MODE)),
+        ]
+        if best_score is not None:
+            parts.append("最高分 %d（目标 %s%s）" % (
+                best_score,
+                rules.score_target_label(settings.get("score_target", rules.DEFAULT_SCORE_TARGET)),
+                "，已达标" if target_reached else ""))
+        if redos > 0:
+            parts.append("重做 %d 次" % redos)
+        if preread_hits > 0:
+            parts.append("预读命中 %d 次" % preread_hits)
+        summary = "咖啡工坊：%s（%s）" % (label, "，".join(parts))
         return {
             "mode": settings["mode"],
+            "claim_mode": settings.get("claim_mode", rules.CLAIM_MODE_SKIP),
+            "score_target": settings.get("score_target", rules.DEFAULT_SCORE_TARGET),
+            "last_score": last_score,
+            "best_score": best_score,
+            "scores": list(scores),
+            "target_reached": bool(target_reached),
+            "orders_completed": orders_completed,
+            "milk_mode": settings.get("milk_mode", rules.DEFAULT_MILK_MODE),
             "rounds": rounds_done,
             "failures": failures,
+            "cups_attempted": cup_stats["cups_attempted"],
+            "cups_failed": cup_stats["cups_failed"],
+            "cups_succeeded": cup_stats["cups_succeeded"],
+            "redos": redos,
+            "preread_hits": preread_hits,
             "claimed": claimed,
             "spent": spent,
             "returned_home": bool(returned_home),
@@ -1075,12 +1316,16 @@ class CoffeeFlowMixin:
         settings = self._coffee_settings()
         self._coffee_analyzer()  # 提前加载 config.json / 模板：缺失时带证据失败
         self.log_info(
-            "咖啡工坊：开始（模式=%s，最多 %d 局，领奖=%s，预算=%d，单局消耗=%d，"
-            "停在结算页=%s）"
+            "咖啡工坊：开始（模式=%s，最多 %d 局，分数目标=%s，领奖模式=%s，预算=%d，单局消耗=%d，"
+            "牛奶打发=%s，换单预读=%s，送错重做=%s/%d）"
             % (rules.mode_label(settings["mode"]), settings["max_rounds"],
-               "是" if settings["claim_enabled"] else "否",
+               rules.score_target_label(settings["score_target"]),
+               rules.claim_mode_label(settings["claim_mode"]),
                settings["budget"], settings["cost"],
-               "是" if settings["leave_at_settlement"] else "否"))
+               rules.milk_mode_label(settings["milk_mode"]),
+               "开" if settings["order_preread"] else "关",
+               "开" if settings["redo_on_wrong"] else "关",
+               settings["max_redo"]))
         state = self._coffee_page_state()
         self.log_info("咖啡工坊：起始页面识别为 %s" % state.page)
         if state.page in ("main_world", "esc_menu", "city", "affairs", "map", "prompt"):
@@ -1091,6 +1336,17 @@ class CoffeeFlowMixin:
         failures = 0
         claimed = 0
         spent = 0
+        scores = []
+        last_score = None
+        best_score = None
+        target_reached = False
+        orders_completed_total = None
+        cups_attempted = 0
+        cups_failed = 0
+        session_cups_failed = 0
+        redos = 0
+        preread_hits = 0
+        page_redo_count = 0
         settlement_pending = state.page in ("score", "claim", "receipt", "failed")
         while True:
             page = state.page
@@ -1099,7 +1355,14 @@ class CoffeeFlowMixin:
                     "咖啡工坊：开始局内制作（第 %d/%d 局）"
                     % (min(rounds_done + 1, settings["max_rounds"]),
                        settings["max_rounds"]))
-                self._coffee_play_session()
+                self._coffee_last_session_stats = None
+                self._coffee_play_session(settings=settings)
+                stats = getattr(self, "_coffee_last_session_stats", None) or {}
+                cups_attempted += int(stats.get("cups_attempted", 0) or 0)
+                session_cups_failed = int(stats.get("cups_failed", 0) or 0)
+                cups_failed += session_cups_failed
+                redos += int(stats.get("redos", 0) or 0)
+                preread_hits += int(stats.get("preread_hits", 0) or 0)
                 state = self._coffee_wait_settlement()
                 settlement_pending = True
                 continue
@@ -1108,6 +1371,24 @@ class CoffeeFlowMixin:
                 settlement_pending = True
                 continue
             if page == "score":
+                round_score = rules.parse_business_score(state.texts, state.boxes)
+                round_orders = rules.parse_completed_orders(state.texts, state.boxes)
+                if round_score is not None:
+                    last_score = round_score
+                    scores.append(round_score)
+                    best_score = round_score if best_score is None else max(best_score, round_score)
+                    if rules.score_reached_target(best_score, settings["score_target"]):
+                        target_reached = True
+                    self.log_info(
+                        "咖啡工坊：读取经营评分=%d（最高=%d，目标=%s，是否达标=%s）"
+                        % (round_score, best_score,
+                           rules.score_target_label(settings["score_target"]),
+                           "是" if target_reached else "否"))
+                if round_orders is not None:
+                    orders_completed_total = (
+                        round_orders if orders_completed_total is None
+                        else orders_completed_total + round_orders)
+                    self.log_info("咖啡工坊：本局完成订单数量=%d" % round_orders)
                 self._coffee_continue_score(state)
                 state = self._coffee_wait_settlement()
                 settlement_pending = True
@@ -1116,15 +1397,19 @@ class CoffeeFlowMixin:
                 if settlement_pending:
                     rounds_done += 1
                     settlement_pending = False
-                if settings["claim_enabled"]:
+                    session_cups_failed = 0
+                action = rules.plan_settlement_action(
+                    "claim", rounds_done=rounds_done,
+                    max_rounds=settings["max_rounds"],
+                    claim_enabled=settings["claim_enabled"],
+                    leave_at_settlement=settings["leave_at_settlement"],
+                    claim_mode=settings["claim_mode"],
+                    target_reached=target_reached)
+                if action == "claim":
                     state = self._coffee_claim_reward(state, settings, spent)
                     claimed += 1
                     spent += settings["cost"]
                     continue
-                action = rules.plan_settlement_action(
-                    "claim", rounds_done=rounds_done,
-                    max_rounds=settings["max_rounds"], claim_enabled=False,
-                    leave_at_settlement=settings["leave_at_settlement"])
                 if action == "replay":
                     self.log_info(
                         "咖啡工坊：第 %d/%d 局完成（不领奖），点「%s」继续下一局"
@@ -1137,23 +1422,31 @@ class CoffeeFlowMixin:
                         "coffee_replay_failed")
                     continue
                 if action == "skip_exit":
+                    reason_text = "已达分数目标" if target_reached else "完成计划局数"
                     self.log_info(
-                        "咖啡工坊：第 %d/%d 局完成（不领奖），点「%s」确认后退出"
-                        % (rounds_done, settings["max_rounds"], rules.SETTLEMENT_SKIP_EXIT))
+                        "咖啡工坊：第 %d/%d 局%s（不领奖），点「%s」确认后退出"
+                        % (rounds_done, settings["max_rounds"], reason_text,
+                           rules.SETTLEMENT_SKIP_EXIT))
                     state = self._coffee_skip_and_exit(state)
                     continue
                 if action == "stay":
                     self.log_info(
-                        "咖啡工坊：最后一局按 Coffee Leave At Settlement=True 停在结算页（未领奖）")
+                        "咖啡工坊：按领奖模式 stay（停在结算页）保留未领奖励")
                     return self._coffee_summary(
                         "停在结算页（未领奖）", settings, rounds_done, failures,
-                        claimed, spent, returned_home=False)
+                        claimed, spent, returned_home=False,
+                        last_score=last_score, best_score=best_score, scores=scores,
+                        target_reached=target_reached,
+                        orders_completed=orders_completed_total,
+                        cups_attempted=cups_attempted, cups_failed=cups_failed,
+                        redos=redos, preread_hits=preread_hits)
                 self._fail_with_evidence(
                     "咖啡工坊：结算页计划动作未知（page=claim）", "coffee_settlement_action_unknown")
             if page == "receipt":
                 if settlement_pending:
                     rounds_done += 1
                     settlement_pending = False
+                    session_cups_failed = 0
                 self._coffee_click_settlement_button(
                     state, rules.SETTLEMENT_EXIT, "退出（已领奖结算页）")
                 state = self._coffee_wait_page(
@@ -1164,9 +1457,12 @@ class CoffeeFlowMixin:
                 if settlement_pending:
                     rounds_done += 1
                     failures += 1
+                    if session_cups_failed == 0:
+                        cups_failed += 1
+                    session_cups_failed = 0
                     settlement_pending = False
-                self.log_info("咖啡工坊：第 %d 局营业失败（不领奖、不扣预算），点「退出」"
-                              % rounds_done)
+                self.log_info("咖啡工坊：第 %d 局营业失败（不领奖、不扣预算，累计失败杯数 %d），点「退出」"
+                              % (rounds_done, cups_failed))
                 self._coffee_click_settlement_button(
                     state, rules.SETTLEMENT_EXIT, "退出（营业失败结算页）")
                 state = self._coffee_wait_page(
@@ -1174,7 +1470,7 @@ class CoffeeFlowMixin:
                     "点击「退出」后未识别到营业菜单/大世界", "coffee_exit_failed_page_failed")
                 continue
             if page == "menu":
-                if rounds_done >= settings["max_rounds"]:
+                if rounds_done >= settings["max_rounds"] or target_reached:
                     break
                 if settings["claim_enabled"]:
                     ok, reason = rules.claim_allowed(
@@ -1196,10 +1492,29 @@ class CoffeeFlowMixin:
                 state = self._coffee_start_round(settings)
                 continue
             if page in ("main_world", "esc_menu", "city", "affairs", "map", "prompt"):
-                if rounds_done >= settings["max_rounds"]:
+                if rounds_done >= settings["max_rounds"] or target_reached:
                     break
                 state = self._coffee_navigate_to_menu(state)
                 continue
+            if (
+                settings["redo_on_wrong"]
+                and page_redo_count < settings["max_redo"]
+                and rules.has_wrong_order_signal(state.texts)
+            ):
+                redo_box = rules.find_redo_button(state.boxes)
+                if redo_box is not None:
+                    page_redo_count += 1
+                    redos += 1
+                    cups_failed += 1
+                    self.log_info(
+                        "咖啡工坊：检测到送错/制作错误提示，点击「%s」重做（%d/%d）"
+                        % (rules.box_text(redo_box), page_redo_count, settings["max_redo"]))
+                    self._coffee_click_box(redo_box, "送错重做", after_sleep=0.8)
+                    state = self._coffee_wait_page(
+                        {"session", "menu", "score", "claim", "failed"}, self._coffee_nav_timeout(),
+                        "点击重做按钮后未识别到制作画面/菜单/结算页",
+                        "coffee_redo_page_failed")
+                    continue
             self._fail_with_evidence(
                 "咖啡工坊：无法识别当前页面（page=%s，OCR 文案=%s），未发送输入"
                 % (page, self._coffee_texts_brief(state)), "coffee_page_unknown")
@@ -1207,17 +1522,22 @@ class CoffeeFlowMixin:
         returned_home = self._coffee_leave_to_main_world()
         result = self._coffee_summary(
             "完成并回到大世界" if returned_home else "完成（未确认主世界）",
-            settings, rounds_done, failures, claimed, spent, returned_home)
+            settings, rounds_done, failures, claimed, spent, returned_home,
+            last_score=last_score, best_score=best_score, scores=scores,
+            target_reached=target_reached,
+            orders_completed=orders_completed_total,
+            cups_attempted=cups_attempted, cups_failed=cups_failed,
+            redos=redos, preread_hits=preread_hits)
         self.log_info(result["summary"])
         return result
 
 
 class CoffeeWorkshopFlowTask(CoffeeFlowMixin, GameTaskBase):
-    """咖啡工坊独立任务壳：默认关闭（Run Coffee Workshop=False）、任务页隐藏的调试/手动入口。
+    """咖啡工坊独立任务壳：默认关闭（启用咖啡工坊=False）、任务页隐藏的调试/配置宿主。
 
-    与骨架 `tasks.flow_modules_extra.CoffeeWorkshopTask`（配置键 `启用咖啡工坊`，只做 ReadView 骨架）
-    刻意不同名/不同类，避免共用 configs/<类名>.json；本类走 MIT spcoffee 识别核心的完整流程，
-    但导航/结算页路径尚未实机取证，默认关闭且 visible=False。
+    与骨架 `tasks.flow_modules_extra.CoffeeWorkshopTask` 类名不同，各自落独立 configs/<类名>.json；
+    本类走 MIT spcoffee 识别核心的完整流程（导航/菜单页已于 2026-12-24 实机取证，局内与结算待验收），
+    UI 面板精简为 6 个中文配置键，一条龙运行时自动读取本任务配置。
 
     run() 不强制要求主世界 HUD：允许从导航页/营业菜单/局内/评分/结算页中途接手，
     由 _run_coffee_workshop 识别页面后继续；开关关闭时只记日志、不 attach、不发输入。
@@ -1228,22 +1548,38 @@ class CoffeeWorkshopFlowTask(CoffeeFlowMixin, GameTaskBase):
         apply_task_ui(
             self,
             name="咖啡工坊（流程）",
-            description="咖啡工坊自动营业（未实机取证）",
+            description="咖啡工坊自动营业（待局内验收）",
             icon="coffee",
-            group="骨架",
+            group="活动",
         )
-        defaults = {
-            "Main World Features": DEFAULT_MAIN_WORLD_FEATURES,
-            "Main World Threshold": 0.70,
-            "UI Timeout": 15,
-        }
-        defaults.update(rules.COFFEE_DEFAULT_CONFIG)
-        self.default_config.update(defaults)
+        self.default_config.update({
+            "启用咖啡工坊": False,
+            "营业模式": "日常营业",
+            "最多营业局数": 1,
+            "结算处理": "跳过不领奖",
+            "领奖行程预算": 0,
+            "牛奶打发模式": "精准节拍",
+        })
         self.config_description.update({
-            "Main World Features": "主世界 HUD 特征（必须同时命中；默认主世界 H 键/Alt 键/Tab 键模板）",
-            "Main World Threshold": "主世界特征模板匹配阈值（默认 0.70）",
-            "UI Timeout": "页面切换/退出时等待主世界与弹窗的通用超时秒数（默认 15）",
-            **rules.COFFEE_CONFIG_DESCRIPTION,
+            "启用咖啡工坊": "独立运行开关（未实机校准，默认关闭）",
+            "营业模式": "选择日常营业或峰值营业",
+            "最多营业局数": "单次最多连续营业几局",
+            "结算处理": "单局结束后跳过退出、领取奖励，或停留在结算页",
+            "领奖行程预算": "选择「领取奖励」时最多消耗多少行程点数",
+            "牛奶打发模式": "牛奶打发阶段使用精准节拍或快速连按",
+        })
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({
+            "营业模式": {"type": "drop_down", "options": ["日常营业", "峰值营业"]},
+            "最多营业局数": {"min": 1, "max": 20, "step": 1},
+            "结算处理": {
+                "type": "drop_down",
+                "options": ["跳过不领奖", "领取奖励", "停在结算页"],
+                "sub_configs": {"领取奖励": ["领奖行程预算"]},
+            },
+            "领奖行程预算": {"min": 0, "max": 300, "step": 10},
+            "牛奶打发模式": {"type": "drop_down", "options": ["精准节拍", "快速连按"]},
         })
         self.visible = False
 
@@ -1251,12 +1587,13 @@ class CoffeeWorkshopFlowTask(CoffeeFlowMixin, GameTaskBase):
         if not is_admin():
             raise TaskDisabledException(
                 "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
-        if not self._cfg_bool("Run Coffee Workshop", False):
+        if not (self._cfg_bool("启用咖啡工坊", False) or self._cfg_bool("Run Coffee Workshop", False)):
             self.log_info(
                 "咖啡工坊流程未启用（Run Coffee Workshop=False），跳过：未截图、未发送任何输入")
             return None
-        self._assert_claim_journal_clear()
-        self._attach_game()
-        result = self._run_coffee_workshop()
-        self.log_info("咖啡工坊流程结束：%s" % result.get("summary"))
-        return result
+        with merged_task_config(self, coffee_config_to_runtime(self.config)):
+            self._assert_claim_journal_clear()
+            self._attach_game()
+            result = self._run_coffee_workshop()
+            self.log_info("咖啡工坊流程结束：%s" % result.get("summary"))
+            return result

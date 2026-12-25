@@ -15,7 +15,7 @@
 - 顶部中间「计划阶段」等级环（模板 `estate_plan`，常驻红点，不参与领取）；
 - 右上两项余额（实机 14,500 / 41,000，按画面左右对应收益面板两栏顺序）。
 
-流程（`EstateFlowMixin`，一条龙 `Run Estate` 开关复用）：
+流程（`EstateFlowMixin`，一条龙 `城市地产收益` / 旧 `Run Estate` 开关复用）：
 主世界 → ESC → 点「地产」→ 等页面锚点全部命中 → 读结构化 `EstateView`
 → `tasks.estate_rules` 判定：
 - 普通收益可领（`当前可领取`/`已达上限`）→ 点击标签中心 → 点击前写 ActionJournal →
@@ -98,9 +98,10 @@ ESTATE_DEFAULT_CONFIG = {
 
 ESTATE_CONFIG_DESCRIPTION = {
     "Allow Single Column Extra": (
-        "普通收益回执是否放行「单栏恰好多 1 且该栏速率>0」的实机特例（2026-12-19 起默认开："
-        "读基线到点击之间跨过 1 个速率 tick 时余额增量会恰好多 1，其余条件仍严格校验；"
-        "按 config_description 与 estate_rules.verified_income 如实记录实际增量）"),
+        "普通收益回执是否放行「单栏余额比预览多出不超过该栏 1 分钟收益且该栏速率>0」的实机特例"
+        "（2026-12-19 起默认开：读基线到点击之间跨过 1 个速率 tick 时余额增量会多 1；"
+        "2026-12-21 实机预览 16,588 → 实际 +16,591（+3，+9/分钟），游戏端预览读数刷新滞后；"
+        "增量不小于预览、金额清零/冷却/速率/里程碑仍严格，按 estate_rules.verified_income 如实记录实际增量）"),
     "Estate Page Timeout": (
         "点击 ESC 菜单「地产」后等待城市地产页加载/锚点命中的秒数（默认 30；2026-12-19 实机加载约 10s）"),
     "Estate Claim Timeout": "点击「当前可领取/已达上限」后等待冷却回执的秒数（默认 8）",
@@ -628,7 +629,7 @@ class EstateFlowMixin:
     def _wait_estate_after_claim(self, before):
         """点击后只取新帧等回执；满足 verified_income 即返回，否则返回最后一次读数供报错。"""
         timeout = max(1.0, self._cfg_float("Estate Claim Timeout", ESTATE_CLAIM_TIMEOUT))
-        allow_extra = self._cfg_bool("Allow Single Column Extra", False)
+        allow_extra = self._cfg_bool("Allow Single Column Extra", True)
         deadline = time.time() + timeout
         last_view = None
         while time.time() < deadline:
@@ -673,7 +674,7 @@ class EstateFlowMixin:
 
 
 class EstateDailyTask(EstateFlowMixin, GameTaskBase):
-    """城市地产独立调试壳（任务页隐藏；日常入口统一走一条龙的 Run Estate 开关）。"""
+    """城市地产独立调试壳（任务页隐藏；日常入口统一走一条龙的 `城市地产收益` / 旧 `Run Estate` 开关）。"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

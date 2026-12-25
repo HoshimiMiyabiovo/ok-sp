@@ -8,18 +8,18 @@
   但判定/回执完全独立（tasks/sign_rules.py 的 roam_decision / roam_verified）。
 
 证据与安全口径（如实标注）：
-- 积分、五档档位编号与亮档/已领取标记需要 OCR 与配置；本工程没有城中漫游页礼盒的实机夹具，
-  默认不猜状态文案/模板/坐标：Roam Ready Marker Texts / Roam Checked Marker Texts 或
-  Roam Ready Feature / Roam Checked Feature 未配置时，任务在 attach/输入前返回 NOT_IMPLEMENTED；
-- evidence=OFFLINE_VERIFIED，默认关闭（启用漫游足迹=False），仅离线假帧/假 OCR 单测
-  （tests/test_roam.py）验证；不会进入 DailyOrchestrator 自动执行集合；
+- 2026-12-24 已提权实机取证（夹具 ok_templates/roam_locked/ready/checked.png，已导出模板
+  roam_gift_ready / roam_gift_checked），校准常量记在 ROAM_CALIBRATED_DEFAULTS（尚未合入
+  ROAM_EXTRA_DEFAULTS 默认配置）；未配置状态文案/模板时仍返回 NOT_IMPLEMENTED，不猜坐标；
+- evidence=OFFLINE_VERIFIED，默认关闭（启用漫游足迹=False），待接入默认模板并做 40–100 跨档
+  实机复核后再上调 evidence；
 - 只领取最高亮档：roam_decision 取 max(ready_gifts)，点击点取该档命中框中心（模板/OCR 命中）
   或配置 Roam Gift Point 覆盖；领取后要求连续两帧满足 roam_verified：该档 ready→checked、
   其余档不变、积分不变，才 confirm ActionJournal；失败 mark_uncertain 并保留 pending；
 - 页面/入口/回主世界失败走 _fail_with_evidence（截图 + 全量 OCR）。
 
-流程（页面行为参考 Xicheng-Z/ok-sp 的 docs/daily.md 与 frames.md 对足迹五档的记录，
-导航文案取自本仓库 2026-12-17 实机取证 tasks/daily.py；均未在当前版本实机复核）：
+流程（导航取自 2026-12-17 实机取证 tasks/daily.py；20 档礼盒领取已于 2026-12-24 实机验证，
+40–100 跨档待复核）：
   主世界 → ESC → ESC 菜单「待办事项」→ 待办事项页（「待办事项」+「城中漫游」）→
   点位置靠下的「城中漫游」页签 → 确认页签与五档编号 → OCR 读积分 + 标记/模板读五档状态 →
   roam_decision → 恰好最高亮档可点才点（ActionJournal begin）→ 连续两帧 roam_verified 回执
@@ -61,6 +61,23 @@ DEFAULT_ROAM_VERIFY_POLL_SECONDS = 0.6
 DEFAULT_ROAM_ESC_SETTLE_SECONDS = 1.2
 DEFAULT_ROAM_MAX_EXIT_ESCAPES = 4
 DEFAULT_ROAM_CLAIM_SETTLE_SECONDS = 0.8
+
+# 2026-12-24 实机 1920x1080 WGC 校准常量（夹具 ok_templates/roam_locked.png / roam_ready.png / roam_checked.png）：
+# - 礼盒亮起（白亮圆环+红点）与已领取（深蓝圆+白勾）无 OCR 文案，必须用模板 roam_gift_ready / roam_gift_checked；
+# - 底部总积分衬线数字（0 在全帧 OCR 中易漏检，灰度 2x 放大区域 OCR 识别 0=0.985 / 20=1.000）。
+ROAM_CALIBRATED_DEFAULTS = {
+    "Roam Ready Feature": "roam_gift_ready",
+    "Roam Checked Feature": "roam_gift_checked",
+    "Roam Feature Threshold": 0.80,
+    "Roam Points Region": "0.1563,0.6944,0.2318,0.8009",
+    "Roam Tier Cells": (
+        "0.1500,0.5972,0.2350,0.6759;"
+        "0.1500,0.5185,0.2350,0.5972;"
+        "0.1500,0.4398,0.2350,0.5185;"
+        "0.1500,0.3611,0.2350,0.4398;"
+        "0.1500,0.2824,0.2350,0.3611"
+    ),
+}
 
 ROAM_EXTRA_DEFAULTS = {
     "Roam Page Title Texts": ROAM_PAGE_TITLE_TEXT,
@@ -764,10 +781,11 @@ class RoamGiftFlowMixin:
 
 
 class RoamGiftTask(RoamGiftFlowMixin, RoamFootprintTask):
-    """漫游足迹礼盒任务（离线验证版；默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
+    """漫游足迹礼盒任务（默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
 
     继承 RoamFootprintTask 的骨架默认配置与规则映射接口；配置键「启用漫游足迹」与骨架共用，
-    但类名不同（configs/RoamGiftTask.json 独立）；实机取证前不要放开任务页或上调 evidence。
+    但类名不同（configs/RoamGiftTask.json 独立）；2026-12-24 已实机取证并导出模板
+    （见 ROAM_CALIBRATED_DEFAULTS），待接入默认配置并跨档实机复核后再上调 evidence。
     """
 
     def __init__(self, *args, **kwargs):
@@ -775,7 +793,7 @@ class RoamGiftTask(RoamGiftFlowMixin, RoamFootprintTask):
         apply_task_ui(
             self,
             name="漫游足迹礼盒",
-            description="足迹礼盒最高亮档领取（未实机）",
+            description="足迹礼盒最高亮档领取",
             icon="gift",
             group="日常",
         )

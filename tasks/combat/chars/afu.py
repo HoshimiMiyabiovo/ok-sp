@@ -29,12 +29,14 @@ class Afu(BaseChar):
     def do_perform(self):
         start = time.time()
         self.check_combat()
+        buff_applied = False
         # 普攻攒备用弹药
         self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
         # 短按 E 进「零号外壳」
         in_shell = False
         if self.time_left(start) > 0:
             in_shell = self.click_skill(time_out=self.SKILL_TIMEOUT)
+            buff_applied = buff_applied or in_shell
         if in_shell:
             # 零号外壳：长按普攻连射，穿插 Q 与处决
             for _ in range(self.SHELL_VOLLEYS):
@@ -42,7 +44,8 @@ class Afu(BaseChar):
                     break
                 self.heavy_attack(self.HEAVY_ATTACK_DURATION)
                 self.try_execute()
-                self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+                if self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT):
+                    buff_applied = True
                 self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
             # 专属弹药满后的长按普攻 Artless Strike
             for _ in range(self.ARTLESS_STRIKES):
@@ -53,11 +56,16 @@ class Afu(BaseChar):
             # E 未就绪/被吞：再攒一轮弹药后重试，Q 可用则放
             self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
             if self.time_left(start) > 0:
-                self.click_skill(time_out=self.SKILL_TIMEOUT)
+                if self.click_skill(time_out=self.SKILL_TIMEOUT):
+                    buff_applied = True
             if self.time_left(start) > 0:
-                self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+                if self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT):
+                    buff_applied = True
         # 绝技收尾（Use Ultimate 门控）
         if self.time_left(start) > 0:
-            self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
+            if self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT):
+                buff_applied = True
             self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
+        if buff_applied:
+            self.mark_buff_applied()
         self.switch_next_char()

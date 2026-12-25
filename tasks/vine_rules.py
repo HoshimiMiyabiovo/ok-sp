@@ -21,7 +21,8 @@
   05 尔阁：手牌上限 +2（10 张）、可买知情者上限 -1（4 格），主攻同族，拉格优先同心→烟熏→四彩；
   06 库拉蒂：牌组只有月牙/羽毛，霜雪/血蔷无效、不买同盟，优先同乐/金月/长风等月/羽收益。
 
-红藤秘弈是这次新增的玩法：所有页面文案/坐标/模板均为离线推导，未实机验证；流程层默认关闭。
+证据状态：导航/F 提示/主菜单/选关（进度「已通关 0/8」、模板 `vine_role_next`）已于 2026-12-24 实机取证；
+牌桌手牌、商店、结算与领奖仍为离线推导，待实机开局验证；流程层默认关闭。
 """
 
 import copy
@@ -236,6 +237,8 @@ def default_state(role_id="", strategy=None):
         "seen": [],
         "played": {},
         "owned": [],
+        "sold": [],
+        "sells_done": 0,
         "cur_round": "",
         "last_discards": 3,
         "in_progress": False,
@@ -266,7 +269,7 @@ def normalize_state(data, role_id="", strategy=None):
     rid = _normalize_role_number(data.get("role_id")) or _normalize_role_number(role_id)
     base = default_state(rid, strategy or data.get("strategy"))
     for key, value in data.items():
-        if key in ("knowers", "levels", "seals", "seen", "played", "owned", "targets"):
+        if key in ("knowers", "levels", "seals", "seen", "played", "owned", "sold", "targets"):
             if isinstance(value, (list, dict)):
                 base[key] = copy.deepcopy(value)
         else:
@@ -274,12 +277,18 @@ def normalize_state(data, role_id="", strategy=None):
     base["knowers"] = _normalize_knowers(base.get("knowers"))
     if not isinstance(base.get("seen"), list):
         base["seen"] = []
+    if not isinstance(base.get("sold"), list):
+        base["sold"] = []
     if not isinstance(base.get("played"), dict):
         base["played"] = {}
     if not isinstance(base.get("levels"), dict):
         base["levels"] = {}
     if not isinstance(base.get("seals"), list):
         base["seals"] = []
+    try:
+        base["sells_done"] = max(0, int(base.get("sells_done") or 0))
+    except (TypeError, ValueError):
+        base["sells_done"] = 0
     return base
 
 
@@ -308,7 +317,159 @@ def save_state_file(path, state):
 
 # ======================= 角色适配与策略状态 =======================
 
-STRATEGIES = {"classic": "原版估分", "enhanced": "增强推演", "flush": "同色优先"}
+STRATEGIES = {
+    "classic": "原版估分",
+    "enhanced": "增强推演",
+    "flush": "同色优先",
+    "e_s": "E_s 新策略（14 回合满槽可换知情者）",
+}
+
+E_S_SELL_ROUND_TOTAL = 14
+E_S_MIN_SELL_GAIN = 4
+E_S_MIN_TARGET_WEIGHT = 12
+E_S_MAX_SELLS_PER_RUN = 2
+ROLE_ORDER = tuple(sorted(ROLE_PROFILES))
+REWARD_MULTIPLIER_MODES = ("auto", "1", "2", "3")
+UNKNOWN_KNOWER_PLACEHOLDER = "未知知情者"
+
+
+def next_role_id(role_id):
+    """按 01..06 顺序返回下一个角色编号；到 06 或未知返回空串。"""
+    rid = _normalize_role_number(role_id)
+    if rid not in ROLE_ORDER:
+        return ""
+    idx = ROLE_ORDER.index(rid)
+    if idx + 1 < len(ROLE_ORDER):
+        return ROLE_ORDER[idx + 1]
+    return ""
+
+
+def is_14_round_stage(state):
+    """严格判定当前是否处于 14 回合关卡（非 14 回合或回合未识别一律 False）。"""
+    if not isinstance(state, dict):
+        return False
+    cur = str(state.get("cur_round") or "").strip()
+    match = re.fullmatch(r"(\d{1,2})\s*[/／]\s*(\d{1,2})", cur)
+    if match:
+        rnd, total = int(match.group(1)), int(match.group(2))
+        return total == E_S_SELL_ROUND_TOTAL and 1 <= rnd <= total
+    try:
+        total = int(state.get("round_total"))
+        rnd = int(state.get("round_index"))
+    except (TypeError, ValueError):
+        return False
+    return total == E_S_SELL_ROUND_TOTAL and 1 <= rnd <= total
+
+
+def knower_growth_bonus(card):
+    """估算知情者已积累的成长加成（避免误卖高叠层核心）。"""
+    if not isinstance(card, dict):
+        return 0
+    bonus = 0
+    try:
+        if float(card.get("blue") or 0) > 0:
+            bonus += 3
+    except (TypeError, ValueError):
+        pass
+    try:
+        red = float(card.get("red") or 0)
+        if red > 0:
+            bonus += min(10, int(red // 4))
+    except (TypeError, ValueError):
+        pass
+    try:
+        if float(card.get("joy") or 1) > 1.0:
+            bonus += 5
+    except (TypeError, ValueError):
+        pass
+    try:
+        mult = float(card.get("mult") or 1)
+        if mult > 1.0:
+            bonus += min(12, int(round((mult - 1.0) * 10)))
+    except (TypeError, ValueError):
+        pass
+    return bonus
+
+
+def effective_knower_weight(card, weights):
+    """知情者当前有效权重 = 基础/角色权重 + 已成长加成。"""
+    if not isinstance(card, dict):
+        return 0
+    name = str(card.get("name") or "").strip()
+    base = int((weights or {}).get(name, 0) or 0)
+    return base + knower_growth_bonus(card)
+
+
+def choose_knower_to_sell(state, *, target_name, target_weight, target_cost, money,
+                          weights, min_gain=E_S_MIN_SELL_GAIN,
+                          min_target_weight=E_S_MIN_TARGET_WEIGHT,
+                          count_known=True):
+    """E_s 满槽换卡：严格筛选可卖且权重显著更低的已持有知情者。
+
+    安全契约（fail-closed）：
+    - 仅在 14 回合关卡且知情者计数可见、槽位已满时评估；
+    - 候选必须通过 `market.sale_status(card) is True`（宿命/禁卖/未知一律跳过）；
+    - 占位符「未知知情者」与同名卡一律跳过；
+    - 购买能力：若候选携带显式正整数 `sell_price` 则要求 money+sell_price>=target_cost，
+      否则要求当前余额 money>=target_cost（不猜卖出回血）；
+    - 必须满足 `target_weight >= min_target_weight` 且 `target_weight - victim_weight >= min_gain`。
+    """
+    if not count_known or not is_14_round_stage(state):
+        return None
+    try:
+        money = int(money)
+        target_cost = int(target_cost)
+        target_weight = int(target_weight)
+        min_gain = int(min_gain)
+        min_target_weight = int(min_target_weight)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= target_cost <= 18) or target_weight < min_target_weight:
+        return None
+    knowers = state.get("knowers") or []
+    try:
+        max_slots = int(state.get("slots") or 0)
+    except (TypeError, ValueError):
+        return None
+    if max_slots <= 0 or len(knowers) < max_slots:
+        return None
+    eligible = []
+    for idx, card in enumerate(knowers):
+        if not isinstance(card, dict):
+            continue
+        name = str(card.get("name") or "").strip()
+        if not name or name == UNKNOWN_KNOWER_PLACEHOLDER or name == target_name:
+            continue
+        if market.sale_status(card) is not True:
+            continue
+        raw_price = card.get("sell_price")
+        sell_price = None
+        if raw_price is not None and not isinstance(raw_price, bool):
+            try:
+                parsed = int(raw_price)
+                if 1 <= parsed <= 18:
+                    sell_price = parsed
+            except (TypeError, ValueError):
+                sell_price = None
+        funds = money + sell_price if sell_price is not None else money
+        if funds < target_cost:
+            continue
+        eff_weight = effective_knower_weight(card, weights)
+        gain = target_weight - eff_weight
+        if gain < min_gain:
+            continue
+        eligible.append((eff_weight, idx, name, sell_price, gain))
+    if not eligible:
+        return None
+    eff_weight, idx, name, sell_price, gain = min(
+        eligible, key=lambda item: (item[0], -item[4], item[1]))
+    return {
+        "index": idx,
+        "name": name,
+        "weight": eff_weight,
+        "sell_price": sell_price,
+        "gain": gain,
+    }
 
 
 def apply_role_to_state(state, role_id=None, strategy=None):
@@ -348,14 +509,15 @@ def apply_role_to_state(state, role_id=None, strategy=None):
     st["max_disc"] = max_disc
     st["last_play"] = plays == 1
     st.setdefault("slots", max(1, 5 + profile.knower_slots_delta))
-    # 策略模式：classic=原版；enhanced/flush 启用离线整数计分与两手收尾检测
+    # 策略模式：classic=原版；enhanced/flush/e_s 启用离线整数计分与两手收尾检测
     mode = str(strategy or st.get("strategy") or profile.default_strategy or "classic").strip().lower()
     if mode not in STRATEGIES:
         mode = "classic"
     st["strategy"] = mode
-    enhanced = mode in ("enhanced", "flush")
+    enhanced = mode in ("enhanced", "flush", "e_s")
     st["enhanced"] = enhanced
     st["offline_eval"] = enhanced
+    st["e_s"] = mode == "e_s"
     st.setdefault("no_face", False)
     st.setdefault("allowed_suits", "".join(profile.allowed_suits))
     if profile.no_face:
@@ -670,11 +832,17 @@ def should_reroll(state, money, turn=0, role_id=None):
 
 
 def decide_shop(state, *, role_id=None, offers=None, money=None, strategy=None,
-                allow_reroll=False, refresh_turn=0, count_known=True):
+                allow_reroll=False, refresh_turn=0, count_known=True,
+                allow_sell=False, sell_min_gain=E_S_MIN_SELL_GAIN,
+                sell_min_target_weight=E_S_MIN_TARGET_WEIGHT,
+                sells_done=0, max_sells=E_S_MAX_SELLS_PER_RUN,
+                e_s_enabled=None):
     """纯逻辑商店决策：只买白名单里权重大于门槛且买得起的商品。
 
     不猜价格（None/0/99 直接跳过）；知情者计数不可见时不买知情者；
-    火漆印章占满 2 格后不再买；默认 allow_reroll=False（流程层固定不刷新商店）。
+    火漆印章占满 2 格后不再买；默认 allow_reroll=False（流程层固定不刷新商店）；
+    仅当 allow_sell=True 且处于 E_s 模式、14 回合关卡、槽位已满且计数可见时，
+    才评估出售满足 `market.sale_status(card) is True` 的低权知情者以换取更高权新卡。
     """
     raw = state if isinstance(state, dict) else {}
     rid = _normalize_role_number(role_id) or _normalize_role_number(raw.get("role_id"))
@@ -693,6 +861,7 @@ def decide_shop(state, *, role_id=None, offers=None, money=None, strategy=None,
     if money < 0:
         return ShopDecision("leave", reason="秘密线索余额非法，不购买")
     candidates = []
+    sell_targets = []
     weights = merge_shop_weights(profile.role_id)
     held = {k["name"] for k in st["knowers"]}
     slots = int(st.get("slots") or 0) - len(held)
@@ -712,7 +881,7 @@ def decide_shop(state, *, role_id=None, offers=None, money=None, strategy=None,
             weight = _lager_weight(name, held, st, profile)
         elif name in weights:
             weight = int(weights.get(name) or 0)
-            if weight <= 0 or name in held or slots <= 0:
+            if weight <= 0 or name in held:
                 continue
             if name in FACE_KNOWERS and (profile.no_face or st.get("no_face")):
                 continue
@@ -725,6 +894,15 @@ def decide_shop(state, *, role_id=None, offers=None, money=None, strategy=None,
             if "宿命" in desc and weight < 10:
                 weight -= 3
             effects = knower_record(name, desc)
+            if slots <= 0:
+                if offer.cost is not None:
+                    try:
+                        t_cost = int(offer.cost)
+                    except (TypeError, ValueError):
+                        t_cost = 99
+                    if 1 <= t_cost <= 18:
+                        sell_targets.append((weight, -t_cost, name, t_cost, effects))
+                continue
         elif name in SEAL_ITEMS:
             if seal_count >= seal_limit:
                 continue
@@ -747,6 +925,45 @@ def decide_shop(state, *, role_id=None, offers=None, money=None, strategy=None,
             continue
         candidates.append((weight, -cost, kind, name, cost, effects))
     if not candidates:
+        use_e_s = bool(st.get("e_s")) if e_s_enabled is None else bool(e_s_enabled)
+        try:
+            sells_done_i = int(sells_done or 0)
+            max_sells_i = int(max_sells or 0)
+        except (TypeError, ValueError):
+            sells_done_i, max_sells_i = 0, 0
+        if (allow_sell and use_e_s and sells_done_i < max_sells_i
+                and count_known and slots <= 0 and sell_targets and is_14_round_stage(st)):
+            best_sell = None
+            for target_w, neg_t_cost, target_name, target_cost, target_eff in sorted(
+                    sell_targets, key=lambda item: (item[0], item[1], item[2]), reverse=True):
+                victim = choose_knower_to_sell(
+                    st, target_name=target_name, target_weight=target_w,
+                    target_cost=target_cost, money=money, weights=weights,
+                    min_gain=sell_min_gain, min_target_weight=sell_min_target_weight,
+                    count_known=count_known)
+                if victim is not None:
+                    best_sell = (victim, target_name, target_w, target_cost, target_eff)
+                    break
+            if best_sell is not None:
+                victim, target_name, target_w, target_cost, target_eff = best_sell
+                return ShopDecision(
+                    "sell",
+                    offer=victim["name"],
+                    cost=int(victim["sell_price"] or 0),
+                    kind="knower",
+                    weight=int(victim["weight"]),
+                    effects={
+                        "replace_with": target_name,
+                        "target_weight": int(target_w),
+                        "target_cost": int(target_cost),
+                        "target_effects": dict(target_eff),
+                        "gain": int(victim["gain"]),
+                        "slot_index": int(victim["index"]),
+                    },
+                    reason=(
+                        f"E_s 14 回合满槽换卡：出售「{victim['name']}」(权 {victim['weight']}) "
+                        f"换取「{target_name}」(权 {target_w}，净增 +{victim['gain']})"),
+                )
         if allow_reroll and should_reroll(st, money, refresh_turn, profile.role_id):
             return ShopDecision("refresh", reason="没有可买商品且满足刷新条件")
         return ShopDecision("leave", reason="没有可买的白名单商品")
@@ -768,7 +985,8 @@ class ProgressDecision:
     locked: bool = False
 
 
-def decide_progress(cleared, total, *, mode="advance", role_id="", next_role=None, locked=False):
+def decide_progress(cleared, total, *, mode="advance", role_id="", next_role=None,
+                    locked=False, visited_full=()):
     """读「已通关 x/y」后的选择：逐关挑战在 x>=y 时切角色；重复当前关不切角色。"""
     if locked:
         return ProgressDecision("stop", "下一角色未解锁或角色已全部通关", True)
@@ -784,9 +1002,17 @@ def decide_progress(cleared, total, *, mode="advance", role_id="", next_role=Non
     if mode == "repeat":
         return ProgressDecision("start", f"重复当前关卡（已通关 {cleared}/{total}）")
     if cleared >= total:
-        if next_role:
+        resolved_next = next_role or next_role_id(role_id)
+        visited = {_normalize_role_number(r) for r in (visited_full or ()) if r}
+        norm_role = _normalize_role_number(role_id)
+        if resolved_next and resolved_next in visited and norm_role in visited:
+            return ProgressDecision(
+                "stop",
+                f"所有可见角色均已通关（{norm_role or '?'} 已满且 {resolved_next} 已遍历）",
+                True)
+        if resolved_next:
             return ProgressDecision("switch_role",
-                                    f"角色 {role_id or '?'} 已通关 {cleared}/{total}，切到角色 {next_role}")
+                                    f"角色 {role_id or '?'} 已通关 {cleared}/{total}，切到角色 {resolved_next}")
         return ProgressDecision("switch_role",
                                 f"角色 {role_id or '?'} 已通关 {cleared}/{total}，切到下一角色")
     return ProgressDecision("start",
@@ -834,6 +1060,71 @@ class ResultDecision:
     claim_count: int = 0
     stamina_cost: int = 0
     reason: str = ""
+    multiplier: int = 1
+
+
+def normalize_multiplier_mode(value):
+    """归一化领奖倍数配置：auto / 1 / 2 / 3（非法值退回 '1'，保守不猜高倍）。"""
+    raw = str(value if value is not None else "1").strip().lower()
+    mapping = {
+        "auto": "auto", "自动": "auto",
+        "1": "1", "single": "1", "单倍": "1", "x1": "1", "×1": "1", "1x": "1", "1倍": "1",
+        "2": "2", "double": "2", "双倍": "2", "x2": "2", "×2": "2", "2x": "2", "2倍": "2",
+        "3": "3", "triple": "3", "三倍": "3", "x3": "3", "×3": "3", "3x": "3", "3倍": "3",
+    }
+    return mapping.get(raw, "1")
+
+
+def resolve_reward_multiplier(stamina, remaining_claims, *, mode="1", auto_downgrade=False,
+                              reserve_stamina=0, available_multipliers=(1, 2, 3),
+                              stamina_per_reward=STAMINA_PER_REWARD):
+    """按余额/预留/剩余领奖上限与页面可选档位决定领奖倍数（返回 (倍数, 原因)）。"""
+    try:
+        remaining = int(remaining_claims)
+    except (TypeError, ValueError):
+        return 0, "剩余领奖次数非法"
+    if remaining <= 0:
+        return 0, "已达本次运行领奖上限"
+    if stamina is None:
+        return 0, "行程余额未识别，不领奖"
+    try:
+        stamina_value = int(stamina)
+        reserve = max(0, int(reserve_stamina or 0))
+        cost_unit = max(1, int(stamina_per_reward or STAMINA_PER_REWARD))
+    except (TypeError, ValueError):
+        return 0, "行程余额/预留非法，不领奖"
+    usable = stamina_value - reserve
+    if usable < cost_unit:
+        if reserve > 0:
+            return 0, f"扣除预留 {reserve} 后行程 {usable} < {cost_unit}，不领奖"
+        return 0, f"行程 {stamina_value} < {cost_unit}，不领奖"
+    allowed = sorted({int(m) for m in (available_multipliers or (1,))
+                      if isinstance(m, (int, float)) and not isinstance(m, bool) and int(m) >= 1})
+    if not allowed:
+        return 0, "无可用领奖档位"
+    norm_mode = normalize_multiplier_mode(mode)
+    if norm_mode == "auto":
+        fitting = [m for m in allowed if m <= remaining and m * cost_unit <= usable]
+        if not fitting:
+            return 0, f"自动调档无满足余额 {usable} / 剩余 {remaining} 份的档位"
+        chosen = fitting[-1]
+        return chosen, f"自动按余额选 x{chosen}（可用行程 {usable}，消耗 {chosen * cost_unit}）"
+    want = int(norm_mode)
+    if auto_downgrade:
+        fitting = [m for m in allowed if m <= want and m <= remaining and m * cost_unit <= usable]
+        if not fitting:
+            return 0, f"目标 x{want}（允许降档）无满足余额 {usable} / 剩余 {remaining} 份的档位"
+        chosen = fitting[-1]
+        if chosen < want:
+            return chosen, f"余额/上限不足 x{want}，自动降档为 x{chosen}（消耗 {chosen * cost_unit}）"
+        return chosen, f"按配置选 x{chosen}（消耗 {chosen * cost_unit}）"
+    if want not in allowed:
+        return 0, f"页面未提供 x{want} 档位（可选 {allowed}）"
+    if want > remaining:
+        return 0, f"剩余领奖次数 {remaining} < 目标倍数 x{want}，不领奖"
+    if want * cost_unit > usable:
+        return 0, f"可用行程 {usable} < x{want} 所需 {want * cost_unit}，不领奖"
+    return want, f"按配置选 x{want}（消耗 {want * cost_unit}）"
 
 
 def _skip_target(has_skip_full, has_skip, has_exit):
@@ -848,8 +1139,10 @@ def _skip_target(has_skip_full, has_skip, has_exit):
 
 def decide_result(texts, *, won=None, auto_retry=True, retries=0, max_retries=5,
                   auto_claim=False, max_claim=0, claims_done=0, stamina=None,
-                  stamina_per_reward=STAMINA_PER_REWARD):
-    """通关/失败结算页的纯逻辑决策（领奖默认关闭，每份消耗 5 行程）。"""
+                  stamina_per_reward=STAMINA_PER_REWARD,
+                  multiplier=1, auto_downgrade=False, reserve_stamina=0,
+                  available_multipliers=None):
+    """通关/失败结算页的纯逻辑决策（领奖默认关闭，每份消耗 5 行程；支持按余额调倍数）。"""
     normalized = [compact_text(t) for t in (texts or [])]
     joined = "".join(normalized)
 
@@ -889,23 +1182,28 @@ def decide_result(texts, *, won=None, auto_retry=True, retries=0, max_retries=5,
             claims_done = int(claims_done)
         except (TypeError, ValueError):
             max_claim, claims_done = 0, 0
-        if claims_done >= max_claim or max_claim <= 0:
+        remaining = max_claim - claims_done
+        if remaining <= 0 or max_claim <= 0:
             pass  # 达到本次运行领奖上限，按跳过处理
-        elif stamina is None:
-            return ResultDecision("skip", _skip_target(skip_full, skip, exit_btn),
-                                  reason="行程余额未识别，不领奖")
         else:
-            try:
-                stamina_value = int(stamina)
-            except (TypeError, ValueError):
-                stamina_value = -1
-            if stamina_value < stamina_per_reward:
+            mode = normalize_multiplier_mode(multiplier)
+            allowed = available_multipliers
+            if allowed is None:
+                allowed = (1, 2, 3) if mode != "1" else (1,)
+            chosen, mult_reason = resolve_reward_multiplier(
+                stamina, remaining, mode=mode, auto_downgrade=bool(auto_downgrade),
+                reserve_stamina=reserve_stamina, available_multipliers=allowed,
+                stamina_per_reward=stamina_per_reward,
+            )
+            if chosen <= 0:
                 return ResultDecision("skip", _skip_target(skip_full, skip, exit_btn),
-                                      reason=f"行程 {stamina} < {stamina_per_reward}，不领奖")
+                                      reason=mult_reason)
+            cost = chosen * stamina_per_reward
             return ResultDecision(
-                "claim", "领取奖励", claim_count=1, stamina_cost=stamina_per_reward,
-                reason=f"领取 1 份奖励消耗 {stamina_per_reward} 行程"
-                f"（本次运行已领 {claims_done}/{max_claim}）")
+                "claim", "领取奖励", claim_count=chosen, stamina_cost=cost,
+                multiplier=chosen,
+                reason=f"领取 {chosen} 份奖励消耗 {cost} 行程"
+                f"（{mult_reason}；本次运行已领 {claims_done}/{max_claim}）")
     target = _skip_target(skip_full, skip, exit_btn)
     if target:
         return ResultDecision("skip", target, reason="未开启领奖或达到上限，跳过奖励")
@@ -973,7 +1271,7 @@ _PROGRESS_PATTERN = re.compile(r"已通关\D{0,4}(\d{1,2})\s*[/／]\s*(\d{1,2})"
 
 
 def parse_progress(texts):
-    """解析「已通关 x/y」（如 已通关 1/3 / 已通关1／3），非法/冲突返回 None。"""
+    """解析「已通关 x/y」（如实机 已通关 0/8，或 已通关 1/3 / 已通关1／3），非法/冲突返回 None。"""
     found = set()
     for raw in texts or []:
         compact = compact_text(raw)
@@ -1510,14 +1808,136 @@ def suit_votes(frame, left, top):
     return best, round(votes[best] / max(1, total), 2)
 
 
+@dataclass(frozen=True)
+class SellDialogInfo:
+    """出售知情者详情弹窗核对结果（sellable 仅在明确看到非宿命且有唯一出售按钮时为 True）。"""
+
+    name: str
+    name_matched: bool
+    sellable: bool | None
+    price: int | None
+    sell_button_text: str = ""
+    cancel_button_text: str = ""
+    reason: str = ""
+
+
+_SELL_BUTTON_PATTERN = re.compile(r"^(?:确认)?(?:出售|卖出)(?:\D{0,2}(\d{1,2}))?$")
+_SELL_PRICE_PATTERN = re.compile(
+    r"(?:售价|出售|卖出)\D{0,2}(\d{1,2})(?:秘密线索|线索)?"
+    r"|\+(\d{1,2})\s*(?:秘密线索|线索)"
+)
+_MULT_BUTTON_PATTERN = re.compile(r"^(?:[xX×]([1-3])|([1-3])[xX倍])$")
+_REWARD_COST_PATTERN = re.compile(r"(?:消耗|行程消耗)\D{0,3}(\d{1,2})(?!\s*[/／])")
+
+
+def parse_sell_dialog(boxes, expected_name):
+    """核对知情者详情/出售弹窗：卡名匹配 + 宿命/禁卖检测 + 唯一出售按钮 + 可选价格。"""
+    target = compact_text(expected_name)
+    if not target:
+        return SellDialogInfo("", False, False, None, reason="目标知情者名称为空")
+    views = text_views(boxes)
+    if not views:
+        return SellDialogInfo(target, False, None, None, reason="弹窗无 OCR 文本")
+    texts = [compact_text(v.text) for v in views if compact_text(v.text)]
+    joined = "".join(texts)
+    name_matched = target in joined
+    sell_buttons = []
+    cancel_buttons = []
+    prices = set()
+    desc_parts = []
+    for text in texts:
+        m_sell = _SELL_BUTTON_PATTERN.fullmatch(text)
+        if m_sell:
+            sell_buttons.append(text)
+            if m_sell.group(1):
+                val = int(m_sell.group(1))
+                if 1 <= val <= 18:
+                    prices.add(val)
+            continue
+        if text == "取消":
+            cancel_buttons.append(text)
+            continue
+        desc_parts.append(text)
+        for m_price in _SELL_PRICE_PATTERN.finditer(text):
+            val = int(m_price.group(1) or m_price.group(2))
+            if 1 <= val <= 18:
+                prices.add(val)
+    desc = "".join(desc_parts)
+    status = market.sale_status({"desc": desc, "sellable": True})
+    sell_btn = sell_buttons[0] if len(sell_buttons) == 1 else ""
+    cancel_btn = cancel_buttons[0] if len(cancel_buttons) == 1 else ""
+    price = next(iter(prices)) if len(prices) == 1 else None
+    if not name_matched:
+        return SellDialogInfo(target, False, False, price, sell_btn, cancel_btn,
+                              reason=f"弹窗未识别到目标知情者「{target}」")
+    if status is False:
+        return SellDialogInfo(target, True, False, price, sell_btn, cancel_btn,
+                              reason=f"「{target}」标记宿命/无法出售，禁止卖出")
+    if len(sell_buttons) != 1:
+        return SellDialogInfo(target, True, None, price, sell_btn, cancel_btn,
+                              reason=f"出售按钮数量异常（{len(sell_buttons)}），不盲点")
+    return SellDialogInfo(target, True, True, price, sell_btn, cancel_btn,
+                          reason=f"已核对可出售「{target}」（价格={price if price is not None else '未知'}）")
+
+
+def parse_reward_multipliers(boxes, frame_size=None):
+    """解析结算页可选领奖倍数按钮（仅认独立 x1/x2/x3、×1/×2/×3、1倍/2倍/3倍）。
+
+    返回 {倍数整数: 原始框}（同一倍数出现多个歧义框时剔除，绝不猜）。
+    """
+    _width, _height = _frame_dims(frame_size)
+    found = {}
+    ambiguous = set()
+    for item in boxes or []:
+        if isinstance(item, dict):
+            raw = item.get("t", item.get("text", item.get("name", "")))
+        else:
+            raw = getattr(item, "name", item)
+        text = compact_text(raw)
+        if not text or any(bad in text for bad in ("消耗", "精力", "回合", "通关")):
+            continue
+        match = _MULT_BUTTON_PATTERN.fullmatch(text)
+        if not match:
+            continue
+        mult = int(match.group(1) or match.group(2))
+        if mult in ambiguous:
+            continue
+        if mult in found:
+            del found[mult]
+            ambiguous.add(mult)
+        else:
+            found[mult] = item
+    return found
+
+
+def parse_reward_cost(texts):
+    """解析结算页显示的行程消耗（如 消耗 10 / 消耗：15）；冲突或未见返回 None。"""
+    found = set()
+    for raw in texts or []:
+        text = compact_text(raw)
+        for match in _REWARD_COST_PATTERN.finditer(text):
+            val = int(match.group(1))
+            if 1 <= val <= 99:
+                found.add(val)
+    if len(found) == 1:
+        return found.pop()
+    return None
+
+
 __all__ = [
     "SUITS", "SUIT_NAMES", "RANKS", "BASE", "STAMINA_PER_REWARD", "STRATEGIES",
+    "E_S_SELL_ROUND_TOTAL", "E_S_MIN_SELL_GAIN", "E_S_MIN_TARGET_WEIGHT", "E_S_MAX_SELLS_PER_RUN",
+    "ROLE_ORDER", "REWARD_MULTIPLIER_MODES", "UNKNOWN_KNOWER_PLACEHOLDER",
     "RoleProfile", "ROLE_PROFILES", "GENERIC_ROLE", "role_profile", "merge_shop_weights",
+    "next_role_id", "is_14_round_stage", "knower_growth_bonus", "effective_knower_weight",
+    "choose_knower_to_sell",
     "SEAL_ITEMS", "SEAL_SUITS", "MIN_BUY_WEIGHT", "FACE_KNOWERS",
     "HandDecision", "ShopDecision", "ShopOffer", "ShopView", "BoardStatus",
-    "ProgressDecision", "RoundDecision", "ResultDecision", "TextView",
+    "ProgressDecision", "RoundDecision", "ResultDecision", "SellDialogInfo", "TextView",
     "validate_selection", "decide_hand", "decide_shop", "should_reroll", "knower_record",
     "decide_progress", "decide_final_round", "decide_result",
+    "normalize_multiplier_mode", "resolve_reward_multiplier",
+    "parse_sell_dialog", "parse_reward_multipliers", "parse_reward_cost",
     "base_score", "normalize_cards", "default_state", "fresh_match_state",
     "new_run_state", "normalize_state", "load_state_file", "save_state_file",
     "compact_text", "text_views", "parse_progress", "parse_role_number", "parse_stamina",

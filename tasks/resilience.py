@@ -8,7 +8,7 @@
 - 普通异常连续失败达到预算上限（默认连续 5 次）时，调用 pause 钩子暂停任务并调用 notifier
   通知；之后不再重试，必须人工处理，不会自动恢复执行。
 - 每次失败日志写明原因、异常类型与最深调用栈位置（`文件名:行号 in 函数名`）；原因文本经
-  `tasks.privacy.scrub_text` 脱敏，不写入本机绝对路径。
+  `tasks.diagnostics.scrub_sensitive_text` 脱敏，不写入本机绝对路径与敏感字段。
 - `sleep` / `clock` / `notifier` / `pause` / `stop_requested` 全部可注入，纯逻辑不依赖 ok-script
   的窗口或输入层，便于离线单元测试；本模块自身不发送任何游戏输入。
 """

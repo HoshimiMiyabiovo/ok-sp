@@ -10,7 +10,7 @@
   否则若仍在找线索界面 → 按住 `Scan Key`（默认 S）0.8 秒移动镜头、松开等 0.2 秒再识别；
 - 页面不明/离开展示界面/窗口失焦/会话超时/达到最大搜索次数时停止发输入；
 - 点击「结束观察」后若按钮 5 秒内未消失，等待 `End Retry Wait (s)` 后再重试；
-- 默认任务隐藏且未启用（TriggerTask `_enabled=False`）；实机校准前不要放开 visible。
+- 任务页触发区可见（`visible=True`），但默认未启用（TriggerTask `_enabled=False`），未实机验证。
 """
 
 import time
@@ -23,6 +23,7 @@ from tasks import clues_rules
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import GameTaskBase
 from tasks.task_ui import apply_task_ui
+from tasks.ui_config import cfg_float, cfg_str
 
 TRIGGER_INTERVAL = 0.5
 DEFAULT_MATCH_THRESHOLD = 0.8
@@ -184,13 +185,14 @@ class CluesFlowMixin:
             scene, now=now,
             last_clue_click_at=state["last_clue_click_at"],
             last_any_click_at=state["last_any_click_at"],
-            clue_click_interval=max(0.0, self._cfg_float(
-                "Clue Click Interval (s)", DEFAULT_CLUE_CLICK_INTERVAL)),
+            clue_click_interval=max(0.0, cfg_float(
+                self.config, "线索点击间隔（秒）", "Clue Click Interval (s)", DEFAULT_CLUE_CLICK_INTERVAL)),
             click_cooldown=max(0.0, self._cfg_float("Click Cooldown (s)", DEFAULT_CLICK_COOLDOWN)),
             scan_moves=int(state["scan_moves"]),
             max_scan_moves=self._cfg_int("Max Scan Moves", DEFAULT_MAX_SCAN_MOVES),
             session_started_at=state["session_started_at"],
-            session_timeout=max(0.0, self._cfg_float("Session Timeout (s)", DEFAULT_SESSION_TIMEOUT)),
+            session_timeout=max(0.0, cfg_float(
+                self.config, "单次会话超时（秒）", "Session Timeout (s)", DEFAULT_SESSION_TIMEOUT)),
             end_clicked_at=state["end_clicked_at"],
             end_retry_interval=max(0.0, self._cfg_float("End Retry Wait (s)", DEFAULT_END_RETRY_WAIT)),
             last_clicked_target=state["last_clicked_target"],
@@ -233,7 +235,7 @@ class CluesFlowMixin:
                 if not self._is_window_foreground():
                     self.log_info("线索收集：移动镜头前窗口失去前台，放弃本轮")
                     return False
-                key = str(self.config.get("Scan Key", DEFAULT_SCAN_KEY) or DEFAULT_SCAN_KEY).strip().lower()
+                key = (cfg_str(self.config, "转镜头按键", "Scan Key", DEFAULT_SCAN_KEY) or DEFAULT_SCAN_KEY).lower()
                 hold = max(0.0, self._cfg_float("Scan Hold Seconds", DEFAULT_SCAN_HOLD_SEC))
                 settle = max(0.0, self._cfg_float("Scan Settle Seconds", DEFAULT_SCAN_SETTLE_SEC))
                 self.send_key_down(key)
@@ -367,7 +369,7 @@ class CluesFlowMixin:
 
 
 class CluesFlowTask(CluesFlowMixin, GameTaskBase, TriggerTask):
-    """自动收集线索触发任务（默认隐藏、`_enabled=False`；离线验证，未实机取证）。"""
+    """自动收集线索触发任务（任务页触发区可见、默认 `_enabled=False`；离线验证，未实机取证）。"""
 
     module_id = "clues_flow"
     title = "自动收集线索"
@@ -385,8 +387,22 @@ class CluesFlowTask(CluesFlowMixin, GameTaskBase, TriggerTask):
             icon="search",
             group="日常",
         )
-        self.default_config.update(CLUES_DEFAULT_CONFIG)
-        self.config_description.update(CLUES_CONFIG_DESCRIPTION)
+        self.default_config.update({
+            "线索点击间隔（秒）": DEFAULT_CLUE_CLICK_INTERVAL,
+            "转镜头按键": DEFAULT_SCAN_KEY,
+            "单次会话超时（秒）": int(DEFAULT_SESSION_TIMEOUT),
+        })
+        self.config_description.update({
+            "线索点击间隔（秒）": "依次点击可见线索之间的最小间隔",
+            "转镜头按键": "画面无线索时按住移动镜头的按键（默认 s）",
+            "单次会话超时（秒）": "单次线索收集的最长等待时间",
+        })
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({
+            "线索点击间隔（秒）": {"min": 0.3, "max": 5.0, "step": 0.1},
+            "单次会话超时（秒）": {"min": 30, "max": 900, "step": 30},
+        })
         self.trigger_interval = TRIGGER_INTERVAL
         # 2026-12-21：常驻触发任务在任务页触发区显示（默认 _enabled=False，未实机验证；
         # 需使用者手动开启后才会轮询画面）

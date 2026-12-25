@@ -426,7 +426,7 @@ class LeaveMailPageTest(unittest.TestCase):
         shot.assert_called_once_with("mail_return_main_world_failed")
 
     def test_skips_when_features_empty(self):
-        task = FakeMail()
+        task = FakeMail({"Main World Features": ""})
         with mock.patch.object(task, "_wait_main_world") as wait, \
                 mock.patch.object(task, "send_key") as send_key:
             task._leave_mail_page_to_main_world()

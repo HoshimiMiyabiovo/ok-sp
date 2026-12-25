@@ -6,8 +6,8 @@
 - 复用 StaminaFlowMixin（分类/副本/难度/周本入口）与 TrainingClaimFlowMixin（领奖/回执/退出），
   再补上：每轮领奖后核对场景精力与预算、队列逐项切换副本、周本无奖励试炼退出、
   「再来一次」直接续战（默认关闭，走旧回世界链路）；
-- 默认配置（日常筹备/实战锻炼/单倍/1 场/预算 0/预留 0/无队列）走旧链路 `_run_legacy_training_session`，
-  不额外读取未取证的页面数值，保持旧行为兼容。
+- 未启用任何增强选项（非周本、不选难度、单倍、不清空体力、1 场、预算 0、预留 0、不续战、无队列）
+  时走旧链路 `_run_legacy_training_session`，不额外读取未取证的页面数值，保持旧行为兼容。
 
 未实机验证（PLANNED，全部可配置/离线测试）：
 - 历练页/详情页右上角精力读数区域（默认与已取证领奖弹窗同区域 0.75/0.15，但历练页本身未取证）；
@@ -17,14 +17,8 @@
 - 结算页「再来一次」续战的消耗/语义（默认关闭）。
 任何一项读不清/坐标未配置都走 `_fail_with_evidence`，不猜按钮、不放宽判定。
 
-接线（lead 负责改 tasks/one_dragon.py / config.py / task_ui.py）：
-1. `from tasks.training_flow import TRAINING_SESSION_DEFAULT_CONFIG, TRAINING_SESSION_CONFIG_DESCRIPTION, TrainingFlowMixin`
-2. OneDragonTask 基类加入 TrainingFlowMixin（放在 StaminaFlowMixin/TrainingClaimFlowMixin 之后、BaseCombatTask 之前均可）；
-3. `__init__` 里 `self.default_config.update(TRAINING_SESSION_DEFAULT_CONFIG)` 并合并
-   `self.config_description.update(TRAINING_SESSION_CONFIG_DESCRIPTION)`；
-4. `run()` 的 Run Stamina 分支可替换为 `result = self.run_training_session()`，用 result["claims"]
-   更新 `_training_claims`、result["revives"] 更新 `_training_revives`、result["skipped"] 记摘要；
-   不接线时旧 `_run_dungeon_round` 循环仍按旧行为工作（分类/副本/难度/周本入口已按配置生效）。
+接线现状：已混入 `OneDragonTask`，运行时通过 `tasks/ui_config.py` 读取 `StaminaTask` 的中文 UI
+配置（经 `stamina_config_to_runtime` 转成内部键）并驱动 `run_training_session()`。
 """
 
 import time
@@ -104,7 +98,7 @@ class TrainingFlowMixin:
         return training_rules.parse_stamina(texts)
 
     def _is_legacy_training_config(self):
-        """默认配置（旧行为）：日常筹备/实战锻炼、单倍、1 场、预算 0、预留 0、无队列、无难度选择、不续战。"""
+        """未启用增强参数（非周本、不选难度、单倍、不清体力、1 场、预算/预留为 0、不续战、无队列）时走旧链路。"""
         config = getattr(self, "config", None) or {}
         category = training_plan.config_category(config)
         if training_dungeons.is_weekly(category):
@@ -112,6 +106,8 @@ class TrainingFlowMixin:
         if training_plan.config_select_difficulty(config):
             return False
         if self._training_multiplier_mode() != "single":
+            return False
+        if training_plan.config_drain_all(config):
             return False
         if self._cfg_int("Training Max Runs", 1) != 1:
             return False
@@ -327,7 +323,7 @@ class TrainingFlowMixin:
         self.log_info(training_plan.plan_summary(plan))
         if not plan.rounds:
             self.log_info("历练计划 0 场，跳过且不发送进入/领奖输入：%s" % plan.reason)
-            if positioned_at_detail:
+            if positioned_at_detail or at_training_tab:
                 self._training_return_to_main_world()
             return {
                 "ok": True, "skipped": True, "legacy": False, "plan": plan.as_dict(),

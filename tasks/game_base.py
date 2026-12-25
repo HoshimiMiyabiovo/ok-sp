@@ -11,7 +11,7 @@ from ok import BaseTask, TaskDisabledException, og
 from ok.device.interaction import PynputInteraction
 from ok.feature.Box import Box
 
-from tasks import game_env, process_guard
+from tasks import foreground_guard, game_env, process_guard
 from tasks.framework.evidence import ActionPlan
 from tasks.framework.journal import ActionJournal, PendingOperationError
 from tasks.input_guard import InputGuard
@@ -19,7 +19,7 @@ from tasks.privacy import mask_private_frame, scrub_text
 from tasks.robust_vision import find_template_matches
 
 # 游戏本体：UE Shipping 进程。引导壳 SilverPalaceClient.exe 拉起它后退出，不能当游戏进程。
-# 唯一真相在 tasks/game_env.py（全局设置页「Game Install」的默认值），这里沿用旧名字导出。
+# 唯一真相在 tasks/game_env.py（全局设置页「游戏安装」的默认值），这里沿用旧名字导出。
 GAME_EXE = game_env.GAME_EXE
 HEARTBEAT_INTERVAL = 30
 # 主世界 HUD 特征（assets/templates 里的切片名，必须同时命中）：
@@ -37,6 +37,17 @@ GAME_CAPTURE_CONFIG = {
 # 游戏内模态按钮的慢速 Pynput 点击口径（2026-12-16 更新弹窗实机；2026-12-20「战斗失败」页
 # 「复苏」一次性取证同样用 20 步平滑 + 悬停 0.35s + 按住 0.15s，框中心 960,989@1080p）。
 GAME_DIALOG_HOLD_SEC = 0.15
+
+# 切前台重试上限（秒）。2026-12-25 实机：启动器隐藏窗口占着前台时 ok 的
+# bring_to_front 被 Windows 拒绝，而 Pynput 非前台时 TaskExecutor.sleep 只空转不计时，
+# next_frame() 会永久阻塞（当天卡 26 分钟）。所以取帧前必须强切成功，重试到上限仍失败
+# 就走失败取证退出，绝不带着非前台状态进入 next_frame()。
+FOREGROUND_SWITCH_TIMEOUT = 10.0
+FOREGROUND_RETRY_INTERVAL = 0.5
+# 游戏窗口刚创建时可能暂时 IsWindowVisible=False（标题也为空）；这不同于「被别的窗口
+# 占着前台」，不能按 10s 切前台上限立即熔断，也不能死等 26 分钟，单独给窗口显示预算。
+WINDOW_VISIBLE_TIMEOUT = 120.0
+WINDOW_VISIBLE_LOG_INTERVAL = 15.0
 
 
 def pynput_slow_click(abs_x, abs_y, hold=GAME_DIALOG_HOLD_SEC, steps=20, step_sleep=0.03, settle=0.35):
@@ -62,38 +73,64 @@ def pynput_slow_click(abs_x, abs_y, hold=GAME_DIALOG_HOLD_SEC, steps=20, step_sl
     controller.release(Button.left)
 
 
-# 相对鼠标位移（转镜头）：Win32 SendInput(MOUSEEVENTF_MOVE)。PynputInteraction.move 是
-# SetCursorPos 绝对定位，UE 游戏镜头未必响应；相对位移走 SendInput 更接近真实鼠标输入，
-# 同样先过 GameTaskBase 的输入守卫。
+# 相对鼠标位移（转镜头）：Win32 mouse_event(MOUSEEVENTF_MOVE)。PynputInteraction.move 是
+# SetCursorPos 绝对定位，UE 游戏镜头不认绝对坐标；而裸连发 SendInput/mouse_event 不归中时，
+# 光标一旦不在游戏客户区内或同向连发撞到屏幕边缘，后续相对位移会被系统边界截断为 0。
+# 参考同生态实机经验：单次相对位移走 mouse_event(MOUSEEVENTF_MOVE)；横向转镜头由
+# GameTaskBase.turn_camera_horizontal 按半窗宽拆段、每段前将光标锚定在游戏客户区内并
+# 留边距且短暂稳定，转完放回窗口正中，同时全程经 GameTaskBase 输入守卫校验。
 _MOUSEEVENTF_MOVE = 0x0001
+CAMERA_CURSOR_MARGIN = 8
+CAMERA_ANCHOR_SETTLE_SEC = 0.07
+CAMERA_CHUNK_PAUSE_SEC = 0.07
 
 
-class _MouseInput(ctypes.Structure):
-    _fields_ = [
-        ("dx", ctypes.c_long),
-        ("dy", ctypes.c_long),
-        ("mouseData", ctypes.c_ulong),
-        ("dwFlags", ctypes.c_ulong),
-        ("time", ctypes.c_ulong),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
+def compute_camera_anchor_x(width, dx, margin=CAMERA_CURSOR_MARGIN):
+    """返回游戏客户区内最接近中线、且整段 dx 不触碰左右边界的起点 x；放不下返回 None。"""
+    width = int(width)
+    dx = int(dx)
+    margin = max(0, int(margin))
+    low = max(margin, margin - dx)
+    high = min(width - 1 - margin, width - 1 - margin - dx)
+    if low > high:
+        return None
+    return min(max(width // 2, low), high)
 
 
-class _Input(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_ulong), ("mi", _MouseInput)]
+def split_camera_turn_chunks(dx, max_chunk):
+    """将大幅横向相对位移拆成多段，每段绝对值不超过 max_chunk，保留符号且总和不变。"""
+    dx = int(dx)
+    max_chunk = max(1, int(max_chunk))
+    if dx == 0:
+        return []
+    sign = 1 if dx > 0 else -1
+    remaining = abs(dx)
+    chunks = []
+    while remaining > 0:
+        part = min(remaining, max_chunk)
+        chunks.append(sign * part)
+        remaining -= part
+    return chunks
 
 
 def send_relative_mouse_move(dx, dy):
-    """用 Win32 SendInput 发送相对鼠标位移（转镜头）；非 Windows 直接拒绝。"""
+    """用 Win32 mouse_event(MOUSEEVENTF_MOVE) 发送相对鼠标位移；非 Windows 直接拒绝。"""
     if os.name != "nt":
         raise TaskDisabledException("相对鼠标移动只支持 Windows")
     dx, dy = int(dx), int(dy)
     if dx == 0 and dy == 0:
         return True
-    mouse = _MouseInput(dx, dy, 0, _MOUSEEVENTF_MOVE, 0, None)
-    event = _Input(0, mouse)
-    sent = ctypes.windll.user32.SendInput(1, ctypes.pointer(event), ctypes.sizeof(_Input))
-    return sent == 1
+    try:
+        import win32api
+        import win32con
+        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, dx, dy, 0, 0)
+        return True
+    except ImportError:
+        ctypes.windll.user32.mouse_event(
+            _MOUSEEVENTF_MOVE, ctypes.c_long(dx), ctypes.c_long(dy), 0, 0)
+        return True
+    except Exception:
+        return False
 
 
 @contextmanager
@@ -293,9 +330,82 @@ class GameTaskBase(BaseTask):
         return super().mouse_down(x, y, name=name, key=key)
 
     def move_mouse_relative(self, dx, dy=0):
-        """相对移动鼠标（转镜头）：与 click/send_key 一样先过输入守卫，再发相对位移。"""
+        """相对移动鼠标：与 click/send_key 一样先过输入守卫，再发 mouse_event 相对位移。"""
         self._authorize_input()
         return send_relative_mouse_move(int(dx), int(dy))
+
+    def turn_camera_horizontal(self, dx):
+        """横向转镜头：按半窗宽拆段，每段前归中/安全锚定并稳定后发相对位移，转完回窗口正中。
+
+        避免光标落在游戏窗口外或连发撞边导致相对位移被系统截断为 0；无真实窗口句柄（单测桩）
+        时直接委派给 `move_mouse_relative(dx, 0)`。
+        """
+        dx = int(dx)
+        if dx == 0:
+            return True
+        hwnd = self._window_handle()
+        if not hwnd:
+            return self.move_mouse_relative(dx, 0)
+        self._authorize_input()
+        try:
+            import win32api
+            import win32con
+            import win32gui
+        except ImportError:
+            return self.move_mouse_relative(dx, 0)
+        try:
+            left, top, right, bottom = win32gui.GetClientRect(hwnd)
+        except Exception as exc:
+            self.log_info(f"读取游戏客户区尺寸失败，无法转镜头: {exc}")
+            return False
+        width = int(right - left)
+        height = int(bottom - top)
+        margin = CAMERA_CURSOR_MARGIN
+        if width <= 2 * margin + 2 or height <= 2 * margin + 2:
+            self.log_info(f"游戏客户区尺寸异常（{width}x{height}），无法转镜头")
+            return False
+        # 单段位移不超过半个窗口宽减边距，确保每段均可从窗口正中出发且落点不触碰客户区边缘
+        max_chunk = max(1, width // 2 - 1 - margin)
+        chunks = split_camera_turn_chunks(dx, max_chunk)
+        center_client = (width // 2, height // 2)
+        for index, part in enumerate(chunks):
+            self._authorize_input()
+            anchor_x = compute_camera_anchor_x(width, part, margin)
+            if anchor_x is None:
+                return False
+            anchor_client = (anchor_x, height // 2)
+            try:
+                anchor_screen = win32gui.ClientToScreen(hwnd, anchor_client)
+                dest_screen = win32gui.ClientToScreen(hwnd, (anchor_x + part, height // 2))
+                center_screen = win32gui.ClientToScreen(hwnd, center_client)
+            except Exception as exc:
+                self.log_info(f"换算转镜头屏幕坐标失败: {exc}")
+                return False
+            for label, pt in (("锚点", anchor_screen), ("落点", dest_screen)):
+                try:
+                    hit = win32gui.WindowFromPoint(pt)
+                    if hit and hit != hwnd:
+                        root_hit = win32gui.GetAncestor(hit, win32con.GA_ROOT)
+                        if root_hit != hwnd:
+                            self.log_info(
+                                f"转镜头{label}坐标 {pt} 处存在其他窗口(hwnd={hit})，可能遮挡输入")
+                except Exception:
+                    pass
+            try:
+                win32api.SetCursorPos(anchor_screen)
+            except Exception as exc:
+                self.log_info(f"归中鼠标到游戏窗口失败: {exc}")
+                return False
+            self._safe_sleep(CAMERA_ANCHOR_SETTLE_SEC)
+            if not self.move_mouse_relative(part, 0):
+                return False
+            try:
+                win32api.SetCursorPos(center_screen)
+            except Exception as exc:
+                self.log_info(f"转镜头后归中鼠标失败（忽略）: {exc}")
+            if index + 1 < len(chunks):
+                self._safe_sleep(CAMERA_CHUNK_PAUSE_SEC)
+        return True
 
     def mouse_up(self, name=None, key="left"):
         # 松开鼠标不拦截：与 send_key_up 同一口径，保证失焦/停止时鼠标能放开
@@ -380,7 +490,11 @@ class GameTaskBase(BaseTask):
         return super().screenshot(name=name, frame=masked, show_box=show_box, frame_box=frame_box)
 
     def _main_world_features(self):
-        raw = str(self.config.get("Main World Features") or "")
+        # 显式传入空串 "" 表示跳过主世界确认；键缺省（如精简中文 UI 任务配置）时回退默认三特征
+        if "Main World Features" in self.config:
+            raw = str(self.config.get("Main World Features") or "")
+        else:
+            raw = DEFAULT_MAIN_WORLD_FEATURES
         return [part.strip() for part in re.split(r"[,，]", raw) if part.strip()]
 
     def _is_main_world(self):
@@ -428,23 +542,136 @@ class GameTaskBase(BaseTask):
         self._safe_sleep(timeout)
         return True
 
-    def _ensure_foreground(self):
-        if not self.hwnd.is_foreground():
-            self.log_info("将游戏窗口切换到前台")
-            self.hwnd.bring_to_front()
-            self._safe_sleep(0.5)
+    def _wait_window_visible(self, hwnd, timeout=None):
+        """等待游戏窗口变成可见（IsWindowVisible=True）；超时按失败出口中止。
+
+        返回已可见的最新 hwnd；若等待期间窗口已进入前台则返回 None（调用方直接放行）。
+        """
+        limit = WINDOW_VISIBLE_TIMEOUT if timeout is None else max(0.0, float(timeout))
+        start = time.time()
+        deadline = start + limit
+        next_log = start + WINDOW_VISIBLE_LOG_INTERVAL
+        self.log_info(
+            f"等待游戏窗口显示（最长 {limit:.0f}s；{foreground_guard.describe_foreground(hwnd)}）")
+        while True:
+            if self.hwnd.is_foreground():
+                return None
+            current = self._window_handle()
+            if current:
+                hwnd = current
+            if foreground_guard.window_visible(hwnd):
+                self.log_info(f"游戏窗口已显示（hwnd={hwnd}，等待 {time.time() - start:.1f}s）")
+                return hwnd
+            now = time.time()
+            if now >= deadline:
+                break
+            if now >= next_log:
+                self.log_info(
+                    f"仍在等待游戏窗口显示（已等 {now - start:.0f}s/{limit:.0f}s；"
+                    f"{foreground_guard.describe_foreground(hwnd)}）")
+                next_log = now + WINDOW_VISIBLE_LOG_INTERVAL
+            self._safe_sleep(FOREGROUND_RETRY_INTERVAL)
+        reason = (
+            f"游戏窗口长时间未显示（hwnd={hwnd}；{foreground_guard.describe_foreground(hwnd)}）。"
+            f"等待 {limit:.0f}s 仍处于不可见状态（IsWindowVisible=False），"
+            "提前失败以避免取帧永久阻塞")
+        self._abort_foreground(hwnd, reason=reason)
+
+    def _ensure_foreground(self, timeout=None, visible_timeout=None):
+        """确保游戏窗口在前台；切不过去时强切重试，超时走失败取证退出。
+
+        2026-12-25 实机（卡死 26 分钟）：启动器点「开始游戏」后把自身窗口隐藏
+        （IsWindowVisible=False），但 Windows 的 GetForegroundWindow() 仍停在那个隐藏的
+        Qt 窗口上；ok 的 bring_to_front（SetForegroundWindow）被拒，Pynput 非前台时
+        should_capture()=False → TaskExecutor.sleep 只空转不计时 → next_frame() 永不返回。
+        同日 12:16 另一轮实机：游戏刚拉起 20s 时自身窗口还是 IsWindowVisible=False 且
+        GetForegroundWindow=0，按 10s 切前台上限立即熔断会误杀。所以先区分：
+        目标窗口不可见时先等它自己显示（WINDOW_VISIBLE_TIMEOUT），可见后再走强切前台。
+        """
+        try:
+            if self.hwnd.is_foreground():
+                return True
+        except Exception:
+            # 未绑定窗口对象/测试桩：不做前台约束（保持旧调用路径不炸）
+            return True
+        hwnd = self._window_handle()
+        identity = getattr(self, "_window_identity", None)
+        # 未经过 _capture_window_identity() 绑定真实窗口的任务（离线识别测试 TaskTestCase
+        # 共用全局 ok.executor，hwnd 可能指向无关窗口；单测桩同理）不做前台约束，
+        # 免得测试去切真实窗口/空等前台重试。
+        if not hwnd or not identity or int(identity[0]) != hwnd:
+            return True
+        if not foreground_guard.window_visible(hwnd):
+            hwnd = self._wait_window_visible(hwnd, timeout=visible_timeout)
+            if hwnd is None:
+                return True
+        limit = FOREGROUND_SWITCH_TIMEOUT if timeout is None else max(0.0, float(timeout))
+        deadline = time.time() + limit
+        self.log_info("将游戏窗口切换到前台")
+        hidden = foreground_guard.hidden_foreground_hwnd()
+        if hidden:
+            self.log_info(
+                f"检测到隐藏窗口占着前台（hwnd={hidden}），用强制置顶切回游戏窗口 hwnd={hwnd}")
+        logged_failure = False
+        while True:
+            ok = False
+            try:
+                ok = foreground_guard.force_foreground(hwnd)
+            except Exception as exc:
+                self.log_info(f"强制切换游戏窗口到前台异常: {exc}")
+            if ok or self.hwnd.is_foreground():
+                if ok:
+                    self.log_info(f"游戏窗口已在前台（hwnd={hwnd}）")
+                return True
+            if not logged_failure:
+                logged_failure = True
+                self.log_info(
+                    f"切换前台未成功，重试中（{foreground_guard.describe_foreground(hwnd)}）")
+            if time.time() >= deadline:
+                break
+            self._safe_sleep(FOREGROUND_RETRY_INTERVAL)
+        self._abort_foreground(hwnd)
+
+    def _abort_foreground(self, hwnd, reason=None):
+        """切前台重试耗尽：尽量留证据后退出，避免非前台状态下 next_frame() 永久阻塞。"""
+        if not reason:
+            reason = (
+                f"无法把游戏窗口切到前台（hwnd={hwnd}；{foreground_guard.describe_foreground(hwnd)}）。"
+                "疑似启动器/隐藏窗口占着前台；强切前台重试 "
+                f"{FOREGROUND_SWITCH_TIMEOUT:.0f}s 仍未成功，提前失败以避免取帧永久阻塞")
+        self.log_info(reason)
+        # 只有已有缓存帧时才能安全取证：_fail_with_evidence 的 screenshot/OCR 会走
+        # self.frame，没有缓存帧时会在 executor.frame 里再次调用 next_frame() 而卡死。
+        if getattr(self.executor, "_frame", None) is not None:
+            self._fail_with_evidence(reason, "foreground_failed")
+        raise TaskDisabledException(reason)
 
     def _foreground_frame(self):
         self._ensure_foreground()
         self.next_frame()
 
+    def next_frame(self):
+        """取帧前保证目标窗口在前台，避免 Pynput 非前台时 next_frame 永久阻塞。
+
+        2026-12-25：启动器隐藏窗口占着前台 → should_capture()=False →
+        TaskExecutor.sleep 只空转不计时 → next_frame() 永不返回。所有取帧入口统一过
+        这里的 `_ensure_foreground()`（在前台时只是一次 is_foreground 检查）。
+        """
+        self._ensure_foreground()
+        return super().next_frame()
+
     def _attach_game(self):
         self._ensure_single_game_window()
         self._ensure_capture(GAME_CAPTURE_CONFIG)
         self._ensure_real_input()
-        # Pynput 只在前台抓帧/点击，切完截图目标立刻把游戏窗口切到前台
+        # Pynput 只在前台抓帧/点击，切完截图目标立刻把游戏窗口切到前台。
+        # 2026-12-25：启动器隐藏窗口可能占着前台，必须用强切（foreground_guard）。
         try:
-            self.hwnd.bring_to_front()
+            hwnd = self._window_handle()
+            if hwnd:
+                foreground_guard.force_foreground(hwnd)
+            else:
+                self.hwnd.bring_to_front()
         except Exception as exc:
             self.log_info(f"切换游戏窗口到前台失败: {exc}")
         try:

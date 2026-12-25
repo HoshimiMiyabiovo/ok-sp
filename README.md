@@ -2,11 +2,14 @@
 
 《白银之城》（Silver Palace）的自动化脚本工程，基于 [ok-script](https://github.com/ok-oldking/ok-script) 构建（ok-script 3.0.13 / Python 3.12）。
 
-> **2026-12-21 扩展功能（参考其他 ok-sp / ok-spa / silverpalace-auto 项目补齐；全部默认关闭、离线/合成帧验证，未实机取证）**：
+> **2026-12-21 扩展功能 & 2026-12-24 实机取证（均默认关闭/不勾选）**：
 > 日常（一键登录/小月卡、活动签到、漫游足迹礼盒、一键派遣、阶段计划、补活跃、邮件亮灰多状态、侦探行令周经验上限）、
-> 历练增强（自选分类/副本/难度、预算/双倍/预留、多场续战、队列、周本重案回顾）、
+> 历练增强（自选分类/副本/难度、预算/双倍/预留、清空体力、多场续战、队列、周本重案回顾）、
 > 活动（咖啡工坊、红藤秘弈、希尔伯特旅馆、皇家骑术竞技赛）、自动推进/跳过剧情、自动收集线索、
-> 异常 5 秒重试/连续 5 次失败暂停通知、诊断包、预览 UID 遮挡。详见下方「2026-12-21 扩展功能」。
+> 异常 5 秒重试/连续 5 次失败暂停通知、诊断包、预览 UID 遮挡。
+> 其中 **2026-12-24 已提权实机取证 5 个页面**：活动签到（十四日推演多格同领）、漫游足迹礼盒（20 档及模板）、
+> 咖啡工坊（导航至营业菜单）、红藤秘弈（导航至选关 0/8 及箭头模板）、希尔伯特旅馆（账号未解锁提示）；
+> 完整局内/闭环与其余扩展页仍待实机验收。详见下方「2026-12-21 扩展功能」与 `docs/validation.md`。
 >
 > **状态：启动链路 + 一条龙整链（2026-12-19 提权实机跑通：冷启动 → 待办 → 邮箱 → 城市地产 →
 > 清体力副本自动战斗 → 回主世界 → 侦探行令 → 收尾；见下方「一条龙」与 `docs/validation.md`）。**
@@ -36,10 +39,13 @@
 > 不点「再来一次」。副本内只读 OCR「击败所有敌人：N/10」与倒计时写日志/失败取证。
 > `main_world_key_tab` 模板收紧为 Tab 文字本体（(1835,1032,28,16)），修掉旧 47x27 键帽模板在
 > `training_claim_prompt.png` 只到 0.689（<0.70）导致主世界被误拒的问题。**实机跑通前不要当成已验收能力。**
-> 2026-12-14 全球公测当天建立。当前能力：经官方启动器拉起游戏并确认进入主世界；
-> 2026-12-15 接入第一个日常 `TodoDailyTask`「待办事项日常」——主世界按 ESC → 待办事项 →
-> 城中漫游页签 → 领取可见的「领取」奖励 → ESC 退回主世界（只点「领取」，不点「前往/进行中」、
-> 不滚动、不切页签）。战斗/体力等其余界面均未取证，宁缺毋滥。
+> **2026-12-21 模板/脱敏修正**：`main_world_key_h`/`main_world_key_alt` 收紧到键帽本体
+> （旧框带场景背景：玩家站白墙前时 H 仅 0.637<0.70，判「未进主世界」300s 超时、一条龙被连坐停掉），
+> 实拍 0.999/1.000；`MASK_REGIONS_1080P` 收窄为左下 UID 条 + 左上头像/昵称框
+> (385,52,655,340)，不再把主世界 H/Alt 键位涂黑（详见 AGENTS.md「界面状态判定」）。
+> 2026-12-14 全球公测当天建立，已逐步完成官方启动器拉起、主世界 HUD 确认、待办事项、邮箱、
+> 城市地产、历练清体力与自动战斗、侦探行令、商城月度采购以及整合任务 `OneDragonTask`「一条龙」；
+> 其余未取证页面严格遵循「先实机夹具再接入、宁缺毋滥」。
 > 实机校准：启动器主页 `ok_templates/launcher_home.png` 右下角金色「开始游戏」能被 onnxocr
 > 精确识别、点击点落在按钮内，右下角更新区不误报；标题页 `ok_templates/title_screen.png` 的
 > CLICK TO START（OCR 识别成 `CLICKTOSTART`）定位到文案框内；主世界 `ok_templates/main_world.png`
@@ -57,9 +63,8 @@
 > 预算/倍率/预留、多场/队列/周本；**默认关闭、未实机取证**，见上方「2026-12-21 扩展功能」）。标题页与待办事项日常在 ACE 保护的游戏进程内，使用者已确认 ACE
 > 口径并自担风险；（2026-12-17 已由提权脚本实机跑通整链，见下方条目）。
 > 2026-12-16 新增自动战斗框架 `tasks/combat/`（仿 ok-ww：BaseChar / BaseCombatTask / AutoCombatTask /
-> 自定义队伍包）。**默认关闭且读屏扩展点未校准**；未配置 `Combat Features`、未覆盖读屏扩展点前
-> 不会对游戏发送任何输入。战斗内启用前仍需使用者确认 ACE 口径并完成实机校准。
-> 首跑前请读「首次实机校准」。
+> 自定义队伍包），**默认关闭**（`_enabled=False`）；现已校准 6 名内置角色头像、侦探 6 格子弹计数与满能量条、
+> 处决提示 F 键帽+圆环以及红黄闪光视觉+提示音通道，E/Q 走盲发带冷却。首跑前请读「首次实机校准」。
 >
 > 2026-12-16 实机 1.0.0.28 两个启动期界面已由 `LauncherTask` 处理：① 首启热更完成后游戏内弹
 > 「提示 / 更新已完成，请重新启动游戏 / 确认」（`ok_templates/update_restart_dialog.png`），
@@ -175,35 +180,36 @@
 > `_reset_combat_on_run` 未初始化 AttributeError；只读巡检任务没先 `_attach_game()` 时新进程拿不到画面。
 > **自动战斗输入仍默认关闭、本次未启用**（等使用者单独确认 ACE 口径）。
 
-## 2026-12-21 扩展功能（默认关闭、未实机取证）
+## 2026-12-21 扩展功能（默认关闭；2026-12-24 已取证 5 页入口/首阶段）
 
-参考其他 ok-sp / ok-spa / silverpalace-auto 项目补齐；离线测试通过，但页面坐标/文案/模板均未在本工程
-实机校准。启用前按 `docs/validation.md` 的校准顺序补截图夹具并单独手跑；所有新功能默认关闭，不会
-改变已实机验证的一条龙默认链路。
+参考其他 ok-sp / ok-spa / silverpalace-auto 项目补齐，全部默认不勾选/关闭，不改变已实机验证的
+一条龙默认主链路。**2026-12-24 已提权实机取证**活动签到、漫游足迹礼盒、咖啡工坊（至营业菜单）、
+红藤秘弈（至选关页 `0/8`）、希尔伯特旅馆（核查未解锁提示）；完整闭环与其余页面启用前仍须按
+`docs/validation.md` 校准验收。
 
-| 能力 | 模块 | 入口 / 开关（默认关闭） |
-| --- | --- | --- |
-| 阶段计划领取 | `tasks/stage_plan.py` + `stage_rules.py` | 一条龙 `Run Stage Plan` |
-| 一键派遣（地产协助） | `tasks/dispatch.py` + `dispatch_rules.py` | 一条龙 `Run Estate Dispatch` |
-| 活动签到 7 格 | `tasks/signin.py`（复用 `sign_rules`） | 一条龙 `Run Sign In` |
-| 漫游足迹礼盒 20–100 | `tasks/roam.py`（复用 `sign_rules`） | 一条龙 `Run Roam Gifts` |
-| 补活跃（峰值咖啡/绿色消耗品） | `tasks/active_boost.py` + `boost_rules.py` | 一条龙 `Run Active Boost` |
-| 邮件「领取全部」亮灰多状态 | `tasks/mail.py` | `Verify Mail Button State`（一条龙配置页） |
-| 侦探行令周经验上限守卫 | `tasks/detective_pass.py` | `Pass Weekly Cap Guard`（默认开，仅减少点击） |
-| 一键登录 / 小月卡 | `tasks/entry_flow.py` 接入 `LauncherTask` | `启用一键登录` / `自动领取小月卡` |
-| 历练增强（副本/难度/预算/倍率/预留/续战/队列/周本） | `tasks/training_plan.py`、`training_flow.py`、`stamina.py`、`training_claim.py` | 一条龙 `Run Stamina` + `Training Category/Dungeon/Difficulty/Multiplier/Max Runs/Stamina Budget/Reserve Stamina/Queue` |
-| 咖啡工坊 | `tasks/coffee_flow.py` + `coffee_rules.py` + MIT `third_party/spcoffee/` | 一条龙 `Run Coffee Workshop` |
-| 红藤秘弈 | `tasks/vine_flow.py` + `vine_rules.py` + MIT `tasks/vine/` | 一条龙 `Run Vine Gambit` |
-| 希尔伯特旅馆 | `tasks/hotel.py` + `hotel_rules.py` | 一条龙 `启用希尔伯特旅馆` |
-| 皇家骑术竞技赛 | `tasks/race.py` + `race_rules.py` | 任务页独立任务「皇家骑术竞技赛」`启用皇家骑术竞技赛`（无入口导航，需手动到赛前页） |
-| 自动推进/跳过剧情 | `tasks/quest_flow.py` + `quest_rules.py` | 任务页触发区「自动推进剧情」（`_enabled=False` 默认） |
-| 自动收集线索 | `tasks/clues_flow.py` + `clues_rules.py` | 任务页触发区「自动收集线索」（`_enabled=False` 默认） |
-| 异常重试 / 暂停通知 | `tasks/resilience.py`、`tasks/notify.py` | 一条龙每步 `_step_resilient`：5s 重试、连续 5 次失败暂停+通知；`Retry Delay Seconds` / `Max Consecutive Failures` |
-| 诊断包 | `tasks/diagnostics.py`、`tools/export_diagnostics.py` | `.venv\Scripts\python.exe tools\export_diagnostics.py --output <zip>`（脱敏，默认不含截图） |
-| 预览 UID 遮挡 | `tasks/preview_privacy.py` | `config.py` 安装 `screenshot_processor`：预览/保存截图左下 UID 马赛克 +「UID 已隐藏」 |
+| 能力 | 模块 | 入口 / 配置（默认关闭，均已中文化并兼容旧英文键） | 实机进度 |
+| --- | --- | --- | --- |
+| 阶段计划领取 | `tasks/stage_plan.py` + `stage_rules.py` | 一条龙 `实验性日常项目` → `阶段计划` | 离线测试 |
+| 一键派遣（地产协助） | `tasks/dispatch.py` + `dispatch_rules.py` | 一条龙 `实验性日常项目` → `一键派遣` | 离线测试 |
+| 活动签到 7 格 | `tasks/signin.py`（复用 `sign_rules`） | 一条龙 `实验性日常项目` → `活动签到` | 12-24 实机取证十四日推演多格同领（`SIGNIN_CALIBRATED_DEFAULTS` 待并入默认） |
+| 漫游足迹礼盒 20–100 | `tasks/roam.py`（复用 `sign_rules`） | 一条龙 `实验性日常项目` → `漫游足迹礼盒` | 12-24 实机取证 20 档及模板（`ROAM_CALIBRATED_DEFAULTS` 待并入默认） |
+| 补活跃（峰值咖啡/绿色消耗品） | `tasks/active_boost.py` + `boost_rules.py` | 一条龙 `实验性日常项目` → `补活跃` | 离线测试 |
+| 邮件「领取全部」亮灰多状态 | `tasks/mail.py` | 内部键 `Verify Mail Button State`（默认关） | 离线测试 |
+| 侦探行令周经验上限守卫 | `tasks/detective_pass.py` | 内部键 `Pass Weekly Cap Guard`（默认开，仅减少点击） | 离线测试 |
+| 一键登录 / 小月卡 | `tasks/entry_flow.py` 接入 `LauncherTask` | 启动游戏 `启用一键登录` / `自动领取小月卡` | 离线测试 |
+| 历练增强（副本/难度/预算/倍率/预留/清空/续战/队列/周本） | `tasks/training_plan.py`、`training_flow.py`、`stamina.py`、`training_claim.py` | 任务页 `历练清体力`（`StaminaTask`）中文面板，一条龙运行时自动读取 | 普通本开本实机通过；周本/难度/续战/领奖待实机验收 |
+| 咖啡工坊 | `tasks/coffee_flow.py` + `coffee_rules.py` + MIT `third_party/spcoffee/` | 一条龙 `实验性活动项目` → `咖啡工坊`（细项归 `CoffeeWorkshopFlowTask`） | 12-24 导航/F 提示/营业菜单实机通过；局内制作与结算待验收 |
+| 红藤秘弈 | `tasks/vine_flow.py` + `vine_rules.py` + MIT `tasks/vine/` | 一条龙 `实验性活动项目` → `红藤秘弈`（细项归 `ScarletGambitFlowTask`） | 12-24 导航/选关 `0/8` 与 `vine_role_next` 实机取证；牌桌与商店待验收 |
+| 希尔伯特旅馆 | `tasks/hotel.py` + `hotel_rules.py` | 一条龙 `实验性活动项目` → `希尔伯特旅馆`（细项归 `HilbertHotelFlowTask`） | 12-24 实机核查账号「功能暂未解锁」；解锁后取证 |
+| 皇家骑术竞技赛 | `tasks/race.py` + `race_rules.py` | 任务页手动任务「皇家骑术竞技赛」`启用皇家骑术竞技赛`（需手动到赛前页） | 离线测试 |
+| 自动推进/跳过剧情 | `tasks/quest_flow.py` + `quest_rules.py` | 任务页触发区「自动推进剧情」（默认 `_enabled=False`） | 离线测试 |
+| 自动收集线索 | `tasks/clues_flow.py` + `clues_rules.py` | 任务页触发区「自动收集线索」（默认 `_enabled=False`） | 离线测试 |
+| 异常重试 / 暂停通知 | `tasks/resilience.py`、`tasks/notify.py` | 一条龙每步 `_step_resilient`：5s 重试、连续 5 次失败暂停+通知 | 离线测试 |
+| 诊断包 | `tasks/diagnostics.py`、`tools/export_diagnostics.py` | `.venv\Scripts\python.exe tools\export_diagnostics.py --output <zip>`（脱敏，默认不含截图） | 离线测试 |
+| 预览 UID 遮挡 | `tasks/preview_privacy.py` | `config.py` 安装 `screenshot_processor`：预览/保存截图左下 UID 马赛克 +「UID 已隐藏」 | 真实 `to_pil_image` 离线验证 |
 
-- 一条龙 `Run Stamina` 兼容旧配置：分类/副本/难度/倍率/预算/预留/队列/续战全为默认时仍走已验证的
-  `Max Dungeon Runs` 链路；任一项改用增强配置才进入 `TrainingFlowMixin.run_training_session()`。
+- 一条龙 `历练清体力` 兼容旧配置：未启用增强参数（非周本、不选难度、单倍、不清体力、1 场、预算/预留为 0、
+  不续战、无队列）时仍走已验证的旧循环；启用任一增强参数则进入 `TrainingFlowMixin.run_training_session()`。
 - 参考项目许可：`third_party/spcoffee/`（Qian0318/sp-auto-coffee，MIT）与 `tasks/vine/`（Gloaming02/silverpalace-auto，MIT）
   保留了原 LICENSE 与来源说明；其他参考实现只借鉴行为/文案/流程，未拷贝代码或素材。
 - 新增离线测试在各模块同名的 `tests/test_*.py`，以及 `tests/test_one_dragon_extended_20261221.py`、
@@ -219,11 +225,10 @@
 - 分辨率：16:9，推荐 1920×1080（最低 1280×720）
 
 > ⚠️ **反作弊**：客户端目录带腾讯 ACE（`AntiCheatExpert`，含内核驱动 `ACE-BASE.sys`）。
-> 点启动器「开始游戏」发生在启动器窗口（Qt 应用）上；进程起来后的标题页「CLICK TO START」
-> 以及待办事项日常的 ESC/菜单点击/读图 OCR 都在 ACE 保护的游戏进程内，2026-12-15 使用者已确认
-> ACE 对合成输入/读图/OCR 的检测口径并自担风险，允许脚本执行这些操作。其他日常/战斗流程未接入，
-> 接入前仍需单独确认；自动战斗框架默认关闭、只完成离线框架与测试，**未对游戏发出过任何战斗输入**，
-> 启用前需使用者单独确认 ACE 口径；不许尝试绕过或暂停反作弊服务。
+> 点启动器「开始游戏」发生在启动器窗口（Qt 应用）上；游戏进程内的标题页点击、日常一条龙（待办/邮箱/
+> 城市地产/历练进本与领奖/侦探行令/商城月度采购）以及自动战斗输入均在 ACE 保护的客户端内，使用者已确认
+> ACE 对合成输入/读图/OCR 的检测口径并自担风险（详见 `AGENTS.md`「反作弊（红线）」）。未授权页面接入前
+> 仍须单独确认；自动战斗与常驻触发任务均默认关闭，严禁尝试绕过或暂停反作弊服务。
 
 ## 快速开始
 
@@ -280,34 +285,45 @@ ok-sp/
 ├── configs/                   # GUI 与任务配置（运行时生成，多数不提交）
 ├── configs/custom_teams/      # 自定义队伍战斗代码包（个人轴，不提交）
 ├── tasks/launcher.py          # LauncherTask（启动链路）+ AutoStartGameTask（任务前自动拉起）
+├── tasks/one_dragon.py        # OneDragonTask（一条龙主入口，主从读取历练/战斗/活动配置）
+├── tasks/game_env.py          # 全局设置页「游戏安装」（兼容旧 Game Install）与迁移
+├── tasks/ui_config.py         # 任务中文 UI 配置规范、主从配置桥接与旧 configs/*.json 迁移
+├── tasks/task_ui.py           # 任务页图标/分组/副标题统一元数据
 ├── tasks/game_base.py         # 公共抓帧/输入基类：InputGuard、窗口指纹、ActionJournal 接线、隐私脱敏、模板兜底
-├── tasks/input_guard.py       # 每次输入前的只读守卫（停止/前台/窗口身份/用户按键）
-├── tasks/privacy.py           # 保存截图身份区遮罩 + OCR UID/长数字清洗
+├── tasks/input_guard.py       # 每次输入前的只读守卫（停止/前台/窗口身份；2026-12-20 已取消 user_busy）
+├── tasks/privacy.py           # 保存截图身份区遮罩（左下 UID + 左上头像/昵称）+ OCR 脱敏
+├── tasks/preview_privacy.py   # 预览/保存截图副本左下 UID 马赛克 +「UID 已隐藏」处理器
 ├── tasks/process_guard.py     # 僵尸客户端进程识别/清理（默认只报告，配置打开才结束）
 ├── tasks/taptap.py            # TapTap 桌面快捷方式校验与兜底启动
 ├── tasks/wgc_compat.py        # Windows 10 19041–20347 的 WGC 激活探针补丁
 ├── tasks/robust_vision.py     # 原始匹配优先的亮度/缩放稳健兜底
-├── tasks/stamina.py           # StaminaTask（清体力：待办事项→历练→实战锻炼→快速移动→开启历练→进入历练）
-├── tasks/training_claim.py    # TrainingClaimFlowMixin（回沙漏领奖：找提示→F→选档→核验→退出历练）
-├── tasks/training_rules.py    # 历练进度/领奖弹窗/蓝底选中态/回执核验（纯逻辑）
-├── tasks/mail.py              # MailClaimMixin + MailDailyTask（邮箱：ESC→邮件图标→领取全部→退回主世界）
-├── tasks/detective_pass.py    # DetectivePassFlowMixin + DetectivePassDailyTask（侦探行令：纪事/行录各一次「一键收取」）
-├── tasks/pass_rules.py        # 侦探行令顶部页签金环判定（纯逻辑 + 像素度量，夹具离线可测）
-├── tasks/combat/              # 自动战斗框架（characters / character / char_registry / custom_team / base_task / auto_combat / hotkeys / flash_detector / flash_audio）
-├── tasks/framework/           # 借鉴机制层（evidence / journal / frame_gate / orchestrator / reward_cycle / adapters，纯逻辑）
+├── tasks/resilience.py        # 通用异常重试/连续失败暂停；tasks/notify.py 托盘/通知封装
+├── tasks/diagnostics.py       # 脱敏诊断包打包逻辑（CLI 见 tools/export_diagnostics.py）
+├── tasks/daily.py             # TodoDailyFlowMixin + TodoDailyTask（待办·城中漫游领取）
+├── tasks/mail.py              # MailClaimMixin + MailDailyTask（邮箱「领取全部」+ 可选亮灰多状态）
+├── tasks/mall.py              # MallFlowMixin + MallMonthlyTask（商城思维砂砾月度采购，规则见 mall_rules.py）
+├── tasks/estate.py            # EstateFlowMixin + EstateDailyTask（城市地产收益，规则见 estate_rules.py）
+├── tasks/detective_pass.py    # DetectivePassFlowMixin + DetectivePassDailyTask（侦探行令，规则见 pass_rules.py）
+├── tasks/stamina.py           # StaminaTask（历练清体力：5 分类/周本开本 + 一条龙主从配置卡）
+├── tasks/training_dungeons.py # 历练 5 分类 21 副本清单；training_plan.py / training_flow.py 增强计划与会话
+├── tasks/training_claim.py    # TrainingClaimFlowMixin（回沙漏领奖/选档/核验/退出或续战，规则见 training_rules.py）
+├── tasks/signin.py / roam.py / stage_plan.py / dispatch.py / active_boost.py / entry_flow.py # 扩展日常与登录/月卡
+├── tasks/coffee_flow.py / vine_flow.py / hotel.py / race.py   # 活动流程与各自 *_rules.py
+├── tasks/quest_flow.py / clues_flow.py                        # 常驻触发任务：自动推进剧情 / 自动收集线索
+├── tasks/combat/              # 自动战斗框架（characters / chars / character / char_registry / custom_team / base_task / auto_combat / hotkeys / execute_prompt / ammo_state / flash_detector / flash_audio）
+├── tasks/vine/                # MIT 移植红藤秘弈计分/决策策略（Gloaming02/silverpalace-auto）
+├── third_party/spcoffee/      # MIT 移植咖啡工坊 SIFT 识别核心（Qian0318/sp-auto-coffee）
+├── tasks/framework/           # 借鉴机制层（evidence / journal / frame_gate / orchestrator / reward_cycle / adapters）
 ├── tasks/inspection.py        # 只读核验任务（整窗 OCR / 按模块巡检，不点击）
-├── tasks/estate.py            # EstateFlowMixin + EstateDailyTask（城市地产：ESC→地产→读数→领取→回执→回主世界）
-├── tasks/estate_rules.py      # 城市地产回执判定（余额增量/冷却/里程碑，纯逻辑）
-├── tasks/sign_rules.py        # 签到 7 格状态机 + 漫游足迹五档判定（纯逻辑）
-├── tasks/detective_rules.py   # 侦探行令页签/经验自洽判定（纯逻辑）
-├── tasks/flow_base.py         # PageSkeletonTask：页面骨架统一管线（读数→规则→坐标点击→账本→回执核验）
-├── tasks/flow_modules.py      # 地产/签到/漫游足迹页面骨架（默认禁用，坐标走配置）
+├── tasks/flow_base.py         # PageSkeletonTask：页面骨架统一管线
+├── tasks/flow_modules.py      # 地产/签到/漫游足迹页面骨架（默认禁用）
 ├── tasks/flow_modules_extra.py# 侦探行令/咖啡/红藤/旅馆页面骨架（默认禁用）
-├── tests/                     # 纯逻辑单测（进程匹配 / 路径解析 / 配置约定 / 战斗框架 / 借鉴机制离线干跑）
+├── tests/                     # 全量离线单测与 ok_templates 识别回归
 ├── ok_templates/              # 整图 + coco_annotations.json（模板源，generate_templates 的输入）
 ├── assets/templates/          # generate_templates 生成的特征切片（运行时用）
+├── assets/sounds/             # 红黄闪光提示音主模板（flash_yellow.wav / flash_red.wav）
 ├── ok_tasks/                  # 自定义脚本任务
-├── tools/check_hygiene.py     # 仓库隐私/大图/本地路径体检（可 --history）
+├── tools/                     # check_hygiene.py（隐私体检）/ export_diagnostics.py（诊断包）/ record_process_audio.py（音频标定）
 ├── docs/validation.md         # 实机验证单模板与当前状态
 ├── .github/workflows/test.yml # CI：离线单测 + 隐私体检
 ├── logs/ screenshots/ cache/  # 运行时产物（不提交）
@@ -316,18 +332,17 @@ ok-sp/
 
 ## 任务与配置
 
-> **2026-12-19 任务页整理 + 2026-12-20 月度任务**：任务页日常只保留「一条龙」主入口——待办/邮箱/城市地产/清体力/侦探行令
-> 都是它的配置开关（`Run Todo Daily` / `Claim Mail` / `Run Estate` / `Run Stamina` / `Run Detective Pass`，
-> 排在配置页最前）；**2026-12-20 晚新增「商城月度采购」并按使用者要求放在启动一条龙时检测执行**：
-> 一条龙配置页最前新增 `Run Mall Monthly` 开关（默认开）——启动时先看 `configs/mall-monthly-state.json`，
-> 本月尚未采购才自动走 ESC 商城 → 思绪兑换 → 思维砂砾 → 买满审视弹/解谜弹并记录月份，本月已购则只跳过；
-> 限购每月 1 号刷新。任务页不再有独立月度/触发采购任务（`MallMonthlyTask` 退为隐藏调试壳）。
-> 任务页显示手动区「一条龙」「启动游戏」+ 触发区「自动战斗」。
-> 五个子流程独立任务壳（`TodoDailyTask` / `MailDailyTask` / `EstateDailyTask` / `StaminaTask` /
-> `DetectivePassDailyTask`）、`AutoStartGameTask` 预钩子、两个只读巡检开发工具
-> （`ScreenReadTask` / `DailyInspectionTask`）与 7 个未取证骨架页保留注册但 `visible=False`
-> （需要时临时改回可见或走 MCP/诊断页）。框架「Develop」侧栏固定为 脚本/模板/诊断/插件，
-> 任务不能原生挂进去；诊断页已有 OCR/截图开发工具。
+> **任务页与主从中文配置结构（`tasks/ui_config.py`）**：
+> - **手动任务区（4 项可见）**：`一条龙`（只保留 6 项中文布尔开关：`商城月度采购`/`待办事项`/`邮箱领取`/
+>   `城市地产收益`/`历练清体力`/`侦探行令` + 2 项默认空多选列表：`实验性日常项目`/`实验性活动项目`）、
+>   `历练清体力`（`StaminaTask`，独立配置分类/副本/倍率/清空体力/场次/预算/预留/队列与续战，一条龙运行时
+>   自动读取；单跑仅开本）、`启动游戏`（`LauncherTask`，4 项中文配置）、`皇家骑术竞技赛`（`RoyalRaceFlowTask`，
+>   无入口导航需手动到赛前页，默认开关关）。
+> - **触发任务区（3 项可见，默认 `_enabled=False`）**：`自动战斗`（`AutoCombatTask`，5 项中文配置）、
+>   `自动推进剧情`（`QuestFlowTask`）、`自动收集线索`（`CluesFlowTask`）。
+> - **其余 24 项保留注册但 `visible=False`**：`AutoStartGameTask` 预钩子、5 个子流程调试壳（待办/邮箱/地产/行令/商城）、
+>   2 个只读巡检工具（`ScreenReadTask`/`DailyInspectionTask`）、7 个骨架任务与 9 个 2026-12-21 新增流程壳
+>   （活动配置由一条龙主从读取）。所有旧英文配置键与旧文件均在启动时幂等迁移且向后兼容。
 
 | 任务 | 说明 |
 | --- | --- |
@@ -346,41 +361,34 @@ ok-sp/
 | `EstateIncomeTask` / `SignInFlowTask` / `RoamFootprintTask` | **页面骨架，默认禁用**。地产收益（骨架类名保留；实机流程在 `EstateDailyTask`，避免共用 `configs/<类名>.json`）/ 活动签到 / 漫游足迹礼盒；坐标走配置、留空拒绝点击、判定逻辑离线可测 |
 | `DetectivePassTask` / `CoffeeWorkshopTask` / `ScarletGambitTask` / `HilbertHotelTask` | **页面骨架，默认禁用**。侦探行令 / 咖啡工坊 / 红藤秘弈 / 希尔伯特旅馆；同上的取证口径。注意侦探行令的**实机流程**在 `DetectivePassDailyTask`（`tasks/detective_pass.py`），骨架类名故意不同以免共用 `configs/<类名>.json` |
 
-**配置分两层（2026-12-19 调整）**：安装路径属于「这台机器」，不属于「这个任务」，所以从
-`LauncherTask` 搬到全局设置页「Game Install」（`tasks/game_env.py`，落 `configs/Game Install.json`）；
-任务配置只留「怎么点、等多久、怎么算成功」。旧版写在 `configs/LauncherTask.json` 里的
-`Launcher Path` / `Game Exe` 等会在启动时自动迁移（全局配置已存在则不覆盖）。
+**配置分两层（已中文化，旧英文文件启动时幂等迁移）**：安装路径与战斗热键属于「这台机器」，放全局设置页
+「游戏安装」（`tasks/game_env.py`，落 `configs/游戏安装.json`，兼容旧 `Game Install.json`）与
+「战斗按键」（`tasks/combat/hotkeys.py`，落 `configs/战斗按键.json`，兼容旧 `Combat Hotkey.json`）；
+任务侧只保留精简中文选项，底层文案/模板/阈值键不再堆积在面板上（缺省回退默认常量，显式传旧英文键仍兼容）。
 
-全局「Game Install」（设置页标签，所有任务共用）：
+全局「游戏安装」（设置页标签，所有任务共用）：
 
-- **Install Root**：安装根目录（含 `Launcher.exe` 的那一层）。只填这一项就够，启动器路径按固定布局派生。
-- **Launcher Path**：官方启动器 `Launcher.exe` 完整路径，留空 = `<Install Root>\Launcher.exe`。
+- **游戏安装目录**（旧 `Install Root`）：安装根目录（含 `Launcher.exe` 的那一层）。只填这一项就够，启动器路径按固定布局派生。
+- **官方启动器路径**（旧 `Launcher Path`）：官方启动器 `Launcher.exe` 完整路径，留空 = `<安装目录>\Launcher.exe`。
   两者都留空时按 环境变量 `GAMEAUTO_SILVER_PALACE_LAUNCHER` → 注册表卸载项
   `...\Uninstall\SilverPalaceLauncherCN` 的 `InstallLocation` / `DisplayIcon` 自动定位。
   填了但文件不存在 → 直接报错，不再偷偷回退（避免「以为走了官方启动器」）。
-- **Game Exe**：游戏本体进程名（不是路径），默认 `SilverPalaceClient-Win64-Shipping.exe`。换了 build
+- **游戏进程名**（旧 `Game Exe`）：游戏本体进程名（不是路径），默认 `SilverPalaceClient-Win64-Shipping.exe`。换了 build
   才需要改；`SilverPalaceClient.exe`（UE 引导壳）、`SilverPalaceLauncherCN.exe`、
   `SilverPalaceMonitorCN.exe` 都不能当游戏进程。
-- **Allow TapTap Shortcut**：默认开。官方启动器解析不到时，校验桌面 `白银之城.url` 并发送
+- **允许 TapTap 快捷方式兜底**（旧 `Allow TapTap Shortcut`）：默认开。官方启动器解析不到时，校验桌面 `白银之城.url` 并发送
   TapTap 启动请求（登录/验证码/更新仍手动完成）。显式配了启动器路径却打不开时不走这条路。
-- **Clean Zombie Processes**：默认 `False`。检测到无可见窗口/无响应且 1 秒 CPU 增量 < 5ms 的旧
+- **自动清理残留进程**（旧 `Clean Zombie Processes`）：默认 `False`。检测到无可见窗口/无响应且 1 秒 CPU 增量 < 5ms 的旧
   客户端时，默认直接报错提示手动结束；打开后才强制结束该进程。
 
-`LauncherTask`「启动游戏」的任务配置（GUI「任务配置」页可改，落 `configs/LauncherTask.json`）：
+`LauncherTask`「启动游戏」的任务配置（GUI「任务配置」页，落 `configs/LauncherTask.json`）：
 
-- **Start Button Texts**：`开始游戏/进入游戏/点击开始/启动游戏`，OCR 候选文案（字符间空格不敏感）。
-  启动器按钮若是 `PLAY` 之类，必须补进来，否则只会干等到超时。
-- **Title Screen Texts**：`CLICK TO START`，标题页文案（空格不敏感，实机 OCR 会识别成 `CLICKTOSTART`）。
-- **Main World Features**：主世界 HUD 特征名，逗号分隔，默认
-  `main_world_key_h,main_world_key_alt,main_world_key_tab`（来自 `ok_templates/main_world.png`，
-  H/Alt/Tab 三个键位提示必须同时命中）。**留空 = 跳过主世界确认**，只保证进程已启动、标题页已点击。
-- **Main World Threshold**：多特征同时命中的阈值（默认 0.70）。
-- **Start Timeout**：从拉起启动器到客户端进程出现的**总预算**（默认 1200s）。原来的
-  「等界面 180s + 等客户端 900s」两栏已合并成这一栏；内部仍按「启动器界面最多占前 180s」分段，
-  其余留给热更下载与客户端启动。
-- **Title Screen Timeout**：等标题页并点掉它的超时（默认 300s，热更重启会重置计时）。
-- **Manual Action Texts / Manual Action Timeout**：默认留空 / 600s。填入实机登录/验证码/协议页的
-  OCR 文案后，识别到这些页面会等待人工处理，而不是按普通超时失败；默认留空，不猜文案。
+- **启动超时（秒）**（旧 `Start Timeout`）：从拉起启动器到客户端进程出现的**总预算**（默认 1200s；内部仍按启动器界面最多占前 180s 分段）。
+- **标题页超时（秒）**（旧 `Title Screen Timeout`）：等标题页并点掉它的超时（默认 300s，热更重启会重置计时，着色器编译中暂停计时）。
+- **启用一键登录** / **自动领取小月卡**：默认均关闭（未实机校准，见 `tasks/entry_flow.py`）。
+- 底层内置默认（可经代码/旧配置覆盖）：`Start Button Texts`（`开始游戏/进入游戏/点击开始/启动游戏`）、
+  `Title Screen Texts`（`CLICK TO START`）、`Main World Features`（缺省回退 `main_world_key_h,main_world_key_alt,main_world_key_tab`，
+  显式设为空串 `""` 才跳过主世界确认；阈值默认 `0.70`）、`Manual Action Texts`（默认留空）。
 
 **侦探行令收取**（`tasks/detective_pass.py`，`DetectivePassFlowMixin` 子流程 + 独立任务
 `DetectivePassDailyTask`，2026-12-19 使用者实机截图取证）：主世界 ESC → 点 ESC 菜单里的
@@ -486,8 +494,8 @@ ok-sp/
 | 模块 | 对应 ok-ww | 作用 |
 | --- | --- | --- |
 | `character.py` | `src/char/BaseChar.py` | `BaseChar`、`CharType`（主C/副C/奶）、`SwitchPriority`、默认有界输出轴、普攻/重击/技能/长按技能/大招/处决/额外动作/切人 API、切换槽与 buff/freeze 计时 |
-| `char_registry.py` + `characters.py` | `src/char/CharFactory.py` | 角色注册与头像模板识别（阈值 0.70，四个内置角色头像来自 `party_hud.png`），`get_char_by_pos`，4 人齐后套自定义队伍类 |
-| `chars/`（detective/lorin/afu/cordelia） | — | 四个内置角色输出轴：按 `docs/silver_palace_combat_rotations.md` 整理，有界循环，技能/大招/处决/化解按 `action_available` 门控 |
+| `char_registry.py` + `characters.py` | `src/char/CharFactory.py` | 角色注册与头像模板识别（阈值 0.70，6 个内置角色头像来自 `party_hud.png` 与 `party_hud_firtho.png`），`get_char_by_pos`，4 人齐后套自定义队伍类 |
+| `chars/`（detective/lorin/afu/cordelia/cynthia_ii/firtho） | — | 6 个内置角色输出轴：按 `docs/silver_palace_combat_rotations.md` 整理，有界循环，E/Q 盲发带冷却、F 处决提示门控、侦探长 E 仅满能量门控 |
 | `custom_team.py` | `src/char/CustomCharLoader.py`（精简版） | `configs/custom_teams/<A__B__C__D>/team.json + A/B/C/D.py`：校验、类名/继承校验、mtime+size 缓存、保存即热重载 |
 | `base_task.py` | `src/task/BaseCombatTask.py` | 角色加载、切人投票（入场/未挂 buff 辅助优先、主C buff 剩余最低、奶满槽锁 16s、辅助无入场连切上限 1）、`_perform_switch` 轮询确认、frozen-time 计时、热键（F 处决/右键走鼠标 click、长按动作键走 down→`combat_sleep` 轮询→up）、`react_to_flash()` 视觉闪光反应、`poll_flash()` 汇总视觉+声音提示音事件（共用冷却）、`[FLASH] 轮询诊断` 日志 |
 | `auto_combat.py` | `src/task/AutoCombatTask.py` | `AutoCombatTask(BaseCombatTask, TriggerTask)` 主循环：战斗检测 → 加载角色 → `perform()` 循环 → 退战/阵亡/熔断/停用重置 |
@@ -502,23 +510,17 @@ ok-sp/
   （144.0s 敌人血条已空但玩家血条/E/Q 仍在 = 仍算战斗，敌人血条不能单独当入战判据）；脱战帧
   `combat_out_of_combat.jpg` 与白天主世界 `main_world.png` 全部模板都不命中；
 - `get_team_state()`：按 1080p 队伍轮盘比例（`PARTY_SLOT_BOXES`：顶部/左/底/右）匹配已注册角色头像，
-  返回 `(in_team, current_index, count)`；当前位取「已命中头像、未力竭且自己的数字键角标
-  `party_slot_badge_1..4` 未命中」的槽位（2026-12-19 实机当前位在左侧 2 号槽位、无角标）。
+  返回 `(in_team, current_index, count)`；当前位按槽位专属数字键角标 `party_slot_badge_1..4`
+  （未命中或最低置信度消歧）判定（2026-12-19 实机已复核非 1 号位在场）。
   `party_hud.png` 4 人全中、`main_world.png` 3 人（缺 4 号位）；菜单/历练页全部不命中（阈值 0.70）；
-  头像模板未注册时返回 False。力竭槽位（`combat_party_exhausted.png`：1/4 号位灰暗头像 + 红色竖弧）
-  由 `tasks/combat/party_state.py::slot_is_exhausted()` 只读识别，不选为切人目标；
+  （注：`tasks/combat/party_state.py` 力竭红弧判定已于 2026-12-21 从主链路摘除，仅保留模块代码与切人失败/「角色已经力竭」toast 屏蔽）；
 - `char_box(index)`：第 index 个槽位的头像搜索框（按当前画面尺寸比例缩放；1080p 与 2K 同比例定标）；
-- `is_player_ammo_full()`：主角弹药（子弹）是否满（HUD 六格全亮）；默认按配置 `Ammo Full Feature`
-  （默认 `combat_player_ammo_full`，源图 `ok_templates/combat_hud_full_ammo.png`，阈值复用
-  `Combat Feature Threshold`）做模板匹配，留空/未命中返回 `False`。2026-12-17 实机满弹药帧自匹配 +
-  副本内 HUD 帧 `daily_training_combat.png` 独立正样本（0.99+）；2/6 弹药帧 `combat_hud.png`、脱战帧、
-  白天主世界均不命中。半满/空弹等中间态尚未逐一取证，暂只做「满/未满」判定，不要凭亮度猜剩余格数；
+- `is_player_ammo_full()` / `get_player_ammo_count()`：主角弹药（HUD 六格全亮模板 `combat_player_ammo_full` +
+  `tasks/combat/ammo_state.py::count_bullets` 6 格亮格计数）；`Detective` 短按 E 在 0 弹时优先普攻补弹；
 - `is_player_energy_full()`：主角能量条（重力势能）是否满（HUD 能量条全亮，满时 E 键上方出现 HOLD）；
   默认按配置 `Energy Full Feature`（默认 `combat_player_energy_full`，源图
   `ok_templates/combat_hud_energy_full.png`，阈值复用 `Combat Feature Threshold`）模板匹配，留空/未命中
-  返回 `False`。2026-12-17 实机满能量帧自匹配 + 视频满能量帧 `combat_hud.png` 独立正样本（0.758）；
-  实机半能量帧 `combat_hud_energy_partial.png`、空能量帧、脱战/主世界均不命中；`Detective` 轴只在
-  能量条满且 `skill_available()` 时发强化长按 E，不凭亮度猜百分比；
+  返回 `False`。`Detective` 轴在能量条满时直接发强化长按 E（`require_available=False`，不受盲发冷却与子弹数限制）；
 - `find_execute_prompt()/is_execute_prompt_visible()`：处决提示只读读屏（2026-12-19 实机截图校准）。
   默认按配置 `Execute Prompt Feature`（默认 `combat_execute_prompt`，源图
   `ok_templates/combat_execute_prompt.png`，bbox `(929,604,29,29)`，阈值复用 `Combat Feature Threshold`）
@@ -534,9 +536,9 @@ ok-sp/
    命中且发键冷却结束才返回 `True`（`try_execute()` 因而只在看到处决提示时按 F）；
    `parry`/`extra` 不在盲发名单（仍 `False`，化解只由闪光判定触发）；读屏校准后覆写本方法；
 - `get_switch_gauge()`：当前角色切换槽 0~1（对应 ok-ww 协奏值）；默认 `0.0`；
-- `press_switch(index)` / `send_action_key(action)` / `hold_action_key(action, duration)`：默认按全局配置
-  `Combat Hotkey` 发键（`execute` 对应 F 处决；`right`/`middle` 等鼠标键走 `click(key=...)`，
-  不会误发键盘方向键；`hold_action_key` 对键盘键走 `send_key(down_time=...)`，鼠标键退回点按）；
+- `press_switch(index)` / `send_action_key(action)` / `hold_action_key(action, duration)`：默认按全局设置页
+  「战斗按键」（兼容旧 `Combat Hotkey`）发键（`execute` 对应 F 处决；`right`/`middle` 等鼠标键走 `click(key=...)`；
+  `hold_action_key` 对键盘键走 `send_key_down → combat_sleep(duration)` 轮询闪光 `→ finally: send_key_up`，离线桩缺 down/up 时回退 `send_key(down_time=...)`，鼠标键退回点按）；
 - `react_to_flash(frame=None)`：调用 `CombatFlashDetector` 逐帧检测红黄光，黄光按 `parry`（右键化解）、
   红光按 `dodge`（Shift 闪避）。视频实测黄光约 0.10s（3 帧）、红光约 0.13s（4 帧），需约 30fps 逐帧
   抓帧、首帧立即按键；检测器带相对上一帧的像素突增过滤，同一段闪光只触发首帧。
@@ -554,43 +556,25 @@ ok-sp/
   红 32/33（97.0%）、跨色 0，中位延迟黄 +0.115s / 红 +0.059s。**实机音频命中/误触/延迟尚未验收**；
   模板缺失时只告警一次并退回纯视觉，实机验收前可在配置里关掉 `React to Flash Audio` 先走纯视觉。
 
-**默认安全边界**：`AutoCombatTask` 默认 `_enabled=False`（本机 `configs/AutoCombatTask.json` 为 true）；
-`Combat Features` 清空不触发；`Assumed Actions` 留空 = 全部走 `action_available`（默认 False）。
-2026-12-18 前默认只普攻；现按使用者要求盲发 E/Q、F 处决识别到提示才按，并接入闪光判定。`Combat Hotkey`
-默认值：`Skill=e`、`Ultimate=q`、`Execute=f`（F 处决，兼交互/钩锁；仅处决提示出现时使用）、
-`Dodge=lshift`（左 Shift）、`Parry=right`（鼠标右键化解）、`Lock=middle`（鼠标中键锁定，配置预留）、
-`Switch Keys=1,2,3,4`；`Extra Key=r` 仍未取证仅占位。
+**默认安全边界与热键**：`AutoCombatTask` 默认 `_enabled=False`；显式将 `Combat Features` 置空不触发
+（键缺省时回退默认 4 个取证模板）。全局设置页「战斗按键」（兼容旧 `Combat Hotkey`）默认暴露 6 项中文热键：
+`战技按键=e`、`终结技按键=q`、`处决按键=f`、`闪避按键=lshift`、`化解按键=right`、`切人按键=1,2,3,4`
+（中键锁定 `Lock Key=middle` 与 `Extra Key=r` 仅保留内部常量兜底）。
 
-**任务配置**（GUI「任务配置」页，落 `configs/AutoCombatTask.json`）：
+**任务配置**（GUI「任务配置」页，落 `configs/AutoCombatTask.json`，精简为 5 项中文配置）：
 
-- **Combat Features / Threshold**：战斗状态模板名（逗号分隔）与阈值，默认上述 4 个取证模板 / 0.70；
-- **Combat Exit Frames**：入战滞回，已判定战斗中时连续多少帧未命中战斗特征才判定退出（默认 3）：
-  单帧掉帧先取新帧复核，不再因掉血/状态变化打断整轮自动战斗；进入战斗仍是首帧命中即生效；
-- **Switch Retry Cooldown**：切人确认超时/队伍暂失识别后保持当前角色输出并等待多少秒再尝试切人
-  （默认 2；切人确认上限 `SWITCH_TIME_OUT=3.0s`，超时只记警告并退避，不再抛错结束整轮）；
-  2026-12-19 实机追加：切人超时后按目标屏蔽 8s；OCR 看到「角色已经力竭」则本轮屏蔽该目标 300s，
-  其余目标都力竭时保持当前角色普攻、不反复按切换键；
-- **Ammo Full Feature**：主角满子弹（六格全亮）模板特征名，默认 `combat_player_ammo_full`；留空 = 不识别
-  （`is_player_ammo_full()` 恒 False）；阈值复用 `Combat Feature Threshold`；
-- **Energy Full Feature**：主角能量条（重力势能）满的模板特征名，默认 `combat_player_energy_full`；
-  留空 = 不识别（`is_player_energy_full()` 恒 False）；阈值复用 `Combat Feature Threshold`；
-- **Execute Prompt Feature**：处决提示读屏模板特征名，默认 `combat_execute_prompt`（F 键帽 + 红白圆环
-  校验）；留空 = 不识别（`is_execute_prompt_visible()` 恒 False，也不会按 F）；阈值复用 `Combat Feature Threshold`；
-- **Max Combat Seconds**：单轮自动战斗熔断上限，默认 600s（防止战斗检测失效时死循环）；
-- **Use Ultimate**：是否释放终结技；**Switch to Healer before and after Combat**：战前/战后切奶妈；
-- **Assumed Actions**：读屏未校准前盲发（视为可用）的动作，默认 `skill,ultimate`
-  （E 技能 / Q 大招）；`execute`（F 处决）已改为处决提示读屏门控，写入也会被忽略；留空 = E/Q 也走
-  `action_available`（当前恒 False）；
-- **Assumed Action Cooldown**：同一动作两次按键的最小间隔秒，默认 `0.5`（盲发 E/Q 与处决 F 共用）；
-- **React to Flash**：自动战斗期间逐帧检测红黄闪光（黄光右键化解、红光 Shift 闪避），默认开；
-- **Flash Diagnostic Seconds**：`[FLASH] 轮询诊断` 日志间隔秒（默认 5，0 关闭），记录轮询帧数/命中数/
-  音频命中/颜色像素峰值；
-- **Flash Action Cooldown**：视觉与声音同一 kind 的最小反应间隔秒（默认 0.35），防同一段闪光重复按键；
-- **React to Flash Audio**：是否启用声音提示音通道（默认开）；**Flash Audio Yellow/Red Template**：
-  黄/红提示音参考 WAV 路径（默认 `assets/sounds/flash_yellow.wav` / `flash_red.wav`，支持绝对路径）；
-  **Flash Audio Threshold**（默认 0.45，2026-12-19 视频去变调模板标定值）、**Flash Audio Cooldown**
-  （默认 0.40s）。模板/采集不可用时告警一次并仅用视觉；声音识别模块与离线测试见
-  `tasks/combat/flash_audio.py`、`tests/test_flash_audio.py`。
+- **释放终结技（大招）**（旧 `Use Ultimate`，默认开）；
+- **红黄闪光化解/闪避**（旧 `React to Flash`，默认开）及子项 **闪光提示音辅助**（旧 `React to Flash Audio`，默认开）；
+- **战前战后切治疗**（旧 `Switch to Healer before and after Combat`，默认关）；
+- **单轮最长战斗（秒）**（旧 `Max Combat Seconds`，默认 `600`）。
+
+底层可覆盖参数（不在 GUI 面板堆砌，走 `BaseCombatTask` 默认常量并兼容旧配置/单测注入）：
+`Combat Features`（默认 4 特征，阈值 `0.70`）、`Combat Exit Frames`（默认 **`12`**，旧默认 3）、
+`Switch Retry Cooldown`（默认 `2.0s`）、`Ammo/Energy/Execute Prompt Feature`、
+`Assumed Actions`（默认 `skill,ultimate`，强制忽略 `execute`）、`Assumed Action Cooldown`（`0.5s`）、
+`Flash Diagnostic Seconds`（`5.0s`）、`Flash Action Cooldown`（`0.35s`）、
+`Flash Audio Yellow/Red Template`（`assets/sounds/flash_yellow.wav` / `flash_red.wav`）、
+`Flash Audio Threshold`（`0.45`）、`Flash Audio Cooldown`（`0.40s`）。
 
 **写一条自定义轴**（与 ok-ww 工坊队伍包同形，公测 4 人队）：
 
@@ -616,15 +600,12 @@ ok-sp/
 onetime 任务在 `run()` 阻塞期间**不会调度 trigger 任务**，所以副本内战斗由任务自己调用
 `BaseCombatTask.run_combat_round()`（与 `AutoCombatTask` 同一套认队/切人/闪光/E/Q/F 逻辑）。
 
-流程：主世界 → 待办事项「城中漫游」领取 → 邮箱「领取全部」→（若 `Run Estate`）
-ESC → ESC 菜单「地产」入口 → 城市地产页读余额/可领取/速率/冷却/里程碑 → 可领取时点
-「当前可领取/已达上限」并核对回执 → ESC 回主世界（冷却中跳过；里程碑就绪只记录不点）
-→（若 `Run Stamina`）ESC → 待办事项 → 历练 → 日常筹备 → 实战锻炼「前往」→「快速移动」→
-走到沙漏边按 F「开启历练」→「进入历练」→ 副本内自动战斗 → 等回到主世界 → 回沙漏处找「F 领取奖励」
-（必要时转镜头/对准/靠近）→ 弹窗核对并选档（默认 x1=消耗 30 精力）→ 写账本点「领取奖励」→
-核验「历练成功」页与「消耗：30」→ 点「退出历练」回主世界（`Max Dungeon Runs` 轮；不点「再来一次」）
-→（若 `Run Detective Pass`）ESC → 侦探行令 →「纪事」一键收取 →「行录」一键收取
-→ 收尾确认主世界。
+流程（每步经 `_step_resilient` 弹性重试）：主世界 → 商城月度采购检测（当月未购才执行）→
+待办事项「城中漫游」领取 →（可选：漫游足迹礼盒）→ 邮箱「领取全部」→（可选：活动签到）→
+城市地产收益领取与核验 →（可选：一键派遣、阶段计划）→ 历练清体力（读取 `StaminaTask` 与
+`AutoCombatTask` 配置：进本 → 自动战斗 → 等回主世界 → 回沙漏「F 领取奖励」并核验「历练成功」+「消耗：N」→
+默认「退出历练」，开启「结算直接再来一次」时原地续战）→（可选：补活跃）→
+侦探行令「纪事」「行录」一键收取（含周经验上限守卫）→（可选：咖啡工坊、红藤秘弈、希尔伯特旅馆）→ 收尾确认主世界。
 
 - 每轮回主世界后由 `TrainingClaimFlowMixin` 接领奖：找沙漏「F 领取奖励」（徽记模板/「Nm」距离文字，
   必要时转镜头、对准、W/S 小步靠近）→ 弹窗核对提示/两档选项/放弃奖励/底部领取奖励/右上精力 →
@@ -645,17 +626,11 @@ ESC → ESC 菜单「地产」入口 → 城市地产页读余额/可领取/速�
   `Revive Button Text` 改；
 - 副本内只读 OCR「击败所有敌人：N/10」与顶部倒计时写日志，失败取证附带进度；回主世界后只识别到
   「开启历练」而不是「领取奖励」= 本轮未通关，如实失败、不发送领奖输入；
-- 任务配置（`configs/OneDragonTask.json`）：除 `Run Todo Daily` / `Claim Mail` / `Run Estate` /
-  `Run Stamina` / `Run Detective Pass` / `Max Dungeon Runs` / `Fight In Dungeon` /
-  `Dungeon Timeout` / `Failure Page Text` / `Revive Button Text` / `Revive Return Timeout` 外，
-  领奖新增 `Claim Reward Multiplier`（默认 1=30 精力，2=60 双倍）、
-  `Claim Locate Timeout`（默认 45s）、`Claim Scan Turn Pixels`（默认 260，转镜头灵敏度需实机校准）、
-  `Claim Scan Max Turns`（默认 36）、`Claim Turn Settle Seconds`（默认 0.25）、`Claim Exit Timeout`（默认 30）；
-  其余键复用日常（主世界特征、`UI Timeout`）、
-  城市地产（`Estate Page Timeout` / `Estate Claim Timeout` / `Allow Single Column Extra`）、
-  清体力（走位步长）、侦探行令（页签比例/金环阈值/入口与按钮文案）与自动战斗
-  （`Combat Features`、`Combat Exit Frames`、`Assumed Actions`、`React to Flash` 等）的
-  同名配置，默认值一致；
+- 任务配置（`configs/OneDragonTask.json`，精简中文 UI）：仅保留 6 项默认开启的步骤开关
+  （`商城月度采购` / `待办事项` / `邮箱领取` / `城市地产收益` / `历练清体力` / `侦探行令`）与 2 项
+  默认空多选列表（`实验性日常项目` / `实验性活动项目`）。历练副本/倍率/场次/预算/预留/队列/续战归
+  `历练清体力`（`StaminaTask`），自动战斗细项归 `自动战斗`（`AutoCombatTask`），活动细项归各自
+  任务配置，一条龙运行时通过 `tasks/ui_config.py` 自动读取；所有旧英文配置键仍向后兼容。
 - 离线单测 `tests/test_one_dragon.py`、`tests/test_training_claim.py`、`tests/test_pass.py` 与
   `tests/test_estate.py`。**2026-12-20 领奖闭环只做了夹具/离线验证**：4 张实机截图入库 + `training_claim_marker`
   模板（源图 `training_claim_world.png`，独立正样本 `training_claim_prompt.png` 全帧搜索 0.98，旧夹具全不命中）
@@ -702,3 +677,32 @@ ESC → ESC 菜单「地产」入口 → 城市地产页读余额/可领取/速�
     → 待办城中漫游领取 1 项 → 邮箱「领取全部」（无可识别确认/浮层，默认口径）→ 历练「实战锻炼」
     进入副本（15:24:08）自动战斗 → 15:26:25 识别回主世界 → 侦探行令「纪事」金环确认 → 「一键收取」
     （行录等级提升 8→9，任务行变「已领取」、「一键收取」消失）；随后旧页面判据把「按钮消失」误判为
+    页面离开并触发重试 → 已修（常驻锚点「真理的信标」只读确认页面仍在，且按钮消失视作收取回执）。
+  - 轮次 B（主世界起全链，351s）：待办领取 0 项 → 邮箱 → 历练 1 轮 → 侦探行令纪事无可收/行录已收 → 主世界确认通过。
+
+## 首次实机校准
+
+1. 管理员启动 `start_gui.py`，在设置页「游戏安装」确认 `游戏安装目录` / `官方启动器路径`（留空则自动按注册表定位），
+   先单独运行「启动游戏」：确认日志走通 启动器 → 点开始 → 客户端进程 → 标题页 →「已确认进入主世界（配置的 HUD 特征全部命中）」。
+2. 在「历练清体力」卡片确认副本、倍率与场次，在「自动战斗」卡片确认开关与闪光/提示音选项；
+   确认全局「战斗按键」与游戏内键位一致。
+3. 手跑「一条龙」并观察首次完整链路（默认仅开启已实机验证/授权的 6 项主步骤，实验性日常/活动默认不勾选）；
+   若需启用新页面，请先对照 `docs/validation.md` 的验证单记录两次只读识别与实机夹具。
+
+## 安全、隐私与工程守卫
+
+- **输入守卫**（`tasks/input_guard.py` + `GameTaskBase`）：每次 `click` / `send_key` / `send_key_down` /
+  `mouse_down` / `move_mouse_relative` 以及 `pynput_slow_click` 前只读检查：任务未停止/未暂停、
+  游戏窗口在前台、窗口句柄/PID/客户区尺寸与绑定一致（2026-12-20 已按使用者口径移除 `user_busy`
+  外部键鼠按住检测）。任一项无法确认即抛 `TaskDisabledException`；`send_key_up` / `mouse_up` 不拦截。
+- **待核验账本**（`tasks/framework/journal.py` → `configs/daily-pending.json`）：领取与消耗类点击前写
+  pending，画面确认回执才清除；回执不明或异常保留记录并阻止下一次自动输入，需人工核对到账后删文件。
+- **隐私脱敏**：保存的失败截图经 `tasks/privacy.py` 遮挡左下 UID/延迟与左上头像/昵称（2026-12-21 已收窄
+  不再遮挡主世界 H/Alt 键），预览/保存副本另经 `tasks/preview_privacy.py` 对左下 UID 打码；OCR 日志与诊断包
+  均做敏感信息脱敏；CI 运行 `tools/check_hygiene.py --history` 门禁。
+- **识别与兼容**：`find_feature` 原匹配优先、未命中才走 `tasks/robust_vision.py` 兜底；`tasks/wgc_compat.py`
+  修补 Win10 19041–20347 的 WGC 探针；`.github/workflows/test.yml` 在 Windows + Python 3.12 跑全量离线单测与隐私体检。
+
+## 许可与免责
+
+仅用于个人学习与单机自动化研究。使用本工程导致的账号风险、封禁、数据异常由使用者自负。

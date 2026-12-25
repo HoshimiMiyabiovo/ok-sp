@@ -16,23 +16,24 @@ tasks/training_claim.py 调用，全部离线可测。
 
 配置键（任务配置默认值见 TRAINING_PLAN_DEFAULT_CONFIG）：
 - Training Category / Training Dungeon：分类与副本名（默认 日常筹备 / 实战锻炼，兼容旧行为）；
-- Training Difficulty：auto 或 1-6（auto=最高已解锁；select_difficulty=False 时沿用游戏当前所选）；
+- Training Difficulty / Training Select Difficulty：auto 或 1-6（auto=最高已解锁；后者 False 时沿用当前所选）；
 - Training Multiplier：single / double / auto；
+- Training Drain All：清空体力模式（True 时忽略 Max Runs / Budget 上限，只受余额与预留约束）；
 - Training Max Runs：最大场次 1-8；
 - Training Stamina Budget：本轮精力预算（包含首场，0-240）；
 - Training Reserve Stamina：预留精力（0-240，每场领奖后余额必须 >= 预留）；
 - Training Queue：队列（最多 8 项，每项 1-8 场，可重复；共用预算/倍率/预留）。
 
 关键规则：
-- 预算包含首场；仅总场次上限=1 时预算可为 0（视为不设预算上限，只打这一场），
-  多场（总场次上限 > 1）必须填写预算，否则判非法、只报原因不发输入；
+- 预算包含首场；仅总场次上限=1（或清空体力模式）时预算可为 0（不设预算上限），
+  普通多场（总场次上限 > 1）必须填写预算，否则判非法、只报原因不发输入；
 - 倍率 double 不降级：体力/预算/预留不够就停止；auto 在余额与预算都够双倍时选双倍，
   否则选单倍，单倍也不够就停止；
 - 预算、场次、预留、余额取最严：任何一项先耗尽就停，返回停止原因；
 - 重案回顾：multiplier=double 非法（周本只有 x1 档，不降级）；auto 按单倍 x1；
-  本周剩余奖励次数为 0 → 只规划 1 场无奖励试炼（cost=0，仍要求场景余额 >= 60），
-  之后停止；>0 → 奖励场次不超过剩余次数，用完后若还有请求场次则按「次数已满」
-  只规划 1 场无奖励试炼并停止（与参考实现打完最后一场奖励后再进本的试炼口径一致）；
+  本周剩余奖励次数为 0 时：清空体力模式下直接 `weekly_quota_exhausted` 停止，普通模式下规划 1 场无奖励
+  试炼（cost=0，仍要求场景余额 >= 60）后停止；>0 时奖励场次不超过剩余次数，用完后若还有普通请求场次则
+  按「次数已满」再规划 1 场无奖励试炼并停止；
 - 非法配置/非法队列：ok=False、rounds=()，reason 说明原因，调用方不得发送任何输入。
 """
 
@@ -50,11 +51,13 @@ DEFAULT_MULTIPLIER = "single"
 DEFAULT_MAX_RUNS = 1
 DEFAULT_BUDGET = 0
 DEFAULT_RESERVE = 0
+DEFAULT_DRAIN_ALL = False
 
 MAX_RUNS_PER_ITEM = 8
 MAX_QUEUE_ITEMS = 8
 MAX_STAMINA = 240
 MAX_BUDGET = 240
+MAX_DRAIN_ROUNDS = 200
 MULTIPLIER_MODES = ("single", "double", "auto")
 DIFFICULTY_LABELS = {1: "一阶", 2: "二阶", 3: "三阶", 4: "四阶", 5: "五阶", 6: "六阶"}
 
@@ -63,6 +66,7 @@ CONFIG_DUNGEON = "Training Dungeon"
 CONFIG_DIFFICULTY = "Training Difficulty"
 CONFIG_SELECT_DIFFICULTY = "Training Select Difficulty"
 CONFIG_MULTIPLIER = "Training Multiplier"
+CONFIG_DRAIN_ALL = "Training Drain All"
 CONFIG_MAX_RUNS = "Training Max Runs"
 CONFIG_BUDGET = "Training Stamina Budget"
 CONFIG_RESERVE = "Training Reserve Stamina"
@@ -75,6 +79,7 @@ TRAINING_PLAN_DEFAULT_CONFIG = {
     # 难度选择（点击阶数选项）默认关闭：未实机取证坐标前保持旧行为（沿用游戏当前所选难度）。
     CONFIG_SELECT_DIFFICULTY: False,
     CONFIG_MULTIPLIER: DEFAULT_MULTIPLIER,
+    CONFIG_DRAIN_ALL: DEFAULT_DRAIN_ALL,
     CONFIG_MAX_RUNS: DEFAULT_MAX_RUNS,
     CONFIG_BUDGET: DEFAULT_BUDGET,
     CONFIG_RESERVE: DEFAULT_RESERVE,
@@ -90,6 +95,7 @@ TRAINING_PLAN_CONFIG_DESCRIPTION = {
         "Training Max Unlocked Tier 与难度选项坐标；未实机验证前坐标留空会拒绝点击并失败取证"
     ),
     CONFIG_MULTIPLIER: "领奖倍率：single=单倍 x1（默认，旧行为）/double=双倍 x2（不降级，不够就停）/auto=余额与预算都够双倍才双倍",
+    CONFIG_DRAIN_ALL: "清空体力（打到不能打为止，默认 False）：开启后忽略最大场次与精力预算上限，持续刷到精力不足（仍遵守领奖倍率、预留精力与周本奖励次数上限）",
     CONFIG_MAX_RUNS: "最大场次 1-8（预算包含首场；多场必须填 Training Stamina Budget）",
     CONFIG_BUDGET: "本轮精力预算 0-240（包含首场）；仅总场次上限=1 时可为 0（不设预算上限，只打一场）",
     CONFIG_RESERVE: "预留精力 0-240：每场领奖后余额必须 >= 预留，否则停止；默认 0",
@@ -153,6 +159,7 @@ class RoundPlan:
     max_runs: int = 0
     weekly_reward_remaining: Optional[int] = None
     weekly_trial: bool = False
+    drain_all: bool = False
     rounds: tuple = ()
     items: tuple = ()
     total_cost: int = 0
@@ -185,6 +192,7 @@ class RoundPlan:
             "max_runs": self.max_runs,
             "weekly_reward_remaining": self.weekly_reward_remaining,
             "weekly_trial": self.weekly_trial,
+            "drain_all": self.drain_all,
             "planned_rounds": self.planned_rounds,
             "total_cost": self.total_cost,
             "remaining_budget": self.remaining_budget,
@@ -210,15 +218,16 @@ class RoundPlan:
 
 def _invalid(reason, *, category="", dungeon="", difficulty_requested="",
              multiplier_mode="", unit=0, budget=0, reserve=0, stamina=None,
-             max_runs=0, max_unlocked=None, weekly_reward_remaining=None, items=()):
+             max_runs=0, max_unlocked=None, weekly_reward_remaining=None, items=(),
+             drain_all=False):
     return RoundPlan(
         ok=False, reason=str(reason), stop_code="invalid", category=category,
         dungeon=dungeon, difficulty=None, difficulty_requested=str(difficulty_requested),
         max_unlocked=max_unlocked, multiplier_mode=multiplier_mode, unit=unit,
         budget=budget, effective_budget=None, reserve=reserve, stamina=stamina,
         max_runs=max_runs, weekly_reward_remaining=weekly_reward_remaining,
-        rounds=(), items=tuple(items), total_cost=0, remaining_budget=None,
-        stamina_after=None)
+        drain_all=bool(drain_all), rounds=(), items=tuple(items), total_cost=0,
+        remaining_budget=None, stamina_after=None)
 
 
 def _as_int(value, name, low, high):
@@ -414,6 +423,7 @@ def config_from_mapping(config):
         CONFIG_DIFFICULTY: pick(CONFIG_DIFFICULTY, DEFAULT_DIFFICULTY),
         CONFIG_SELECT_DIFFICULTY: data.get(CONFIG_SELECT_DIFFICULTY, False),
         CONFIG_MULTIPLIER: pick(CONFIG_MULTIPLIER, DEFAULT_MULTIPLIER),
+        CONFIG_DRAIN_ALL: data.get(CONFIG_DRAIN_ALL, DEFAULT_DRAIN_ALL),
         CONFIG_MAX_RUNS: pick(CONFIG_MAX_RUNS, DEFAULT_MAX_RUNS),
         CONFIG_BUDGET: pick(CONFIG_BUDGET, DEFAULT_BUDGET),
         CONFIG_RESERVE: pick(CONFIG_RESERVE, DEFAULT_RESERVE),
@@ -444,53 +454,62 @@ def _check_cost(balance, reserve, remaining_budget, cost):
 
 
 def _plan(items, *, difficulty, select_difficulty, multiplier, budget, reserve,
-          stamina, max_unlocked, weekly_reward_remaining):
+          stamina, max_unlocked, weekly_reward_remaining, drain_all=False):
     """核心规划：所有输入已完成结构校验前不得调用；任何非法输入返回 ok=False。"""
+    drain_all = bool(drain_all)
     if not items:
         return _invalid("队列为空", multiplier_mode="", budget=budget, reserve=reserve,
                         stamina=stamina, max_unlocked=max_unlocked,
-                        weekly_reward_remaining=weekly_reward_remaining)
+                        weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
     if len(items) > MAX_QUEUE_ITEMS:
         return _invalid("队列最多 %d 项（收到 %d 项）" % (MAX_QUEUE_ITEMS, len(items)),
                         budget=budget, reserve=reserve, stamina=stamina,
-                        max_unlocked=max_unlocked, weekly_reward_remaining=weekly_reward_remaining)
+                        max_unlocked=max_unlocked, weekly_reward_remaining=weekly_reward_remaining,
+                        drain_all=drain_all)
     if isinstance(max_unlocked, bool) or (max_unlocked is not None and not isinstance(max_unlocked, int)):
         return _invalid("最高已解锁阶数必须是 1-6 的整数或 None", budget=budget, reserve=reserve,
                         stamina=stamina, max_unlocked=None,
-                        weekly_reward_remaining=weekly_reward_remaining)
+                        weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
     if max_unlocked is not None and not 1 <= max_unlocked <= 6:
         return _invalid("最高已解锁阶数超出范围 1-6（收到 %d）" % max_unlocked,
                         budget=budget, reserve=reserve, stamina=stamina,
-                        max_unlocked=max_unlocked, weekly_reward_remaining=weekly_reward_remaining)
+                        max_unlocked=max_unlocked, weekly_reward_remaining=weekly_reward_remaining,
+                        drain_all=drain_all)
     mode, error = normalize_multiplier(multiplier)
     if error:
         return _invalid(error, budget=budget, reserve=reserve, stamina=stamina,
-                        max_unlocked=max_unlocked, weekly_reward_remaining=weekly_reward_remaining)
+                        max_unlocked=max_unlocked, weekly_reward_remaining=weekly_reward_remaining,
+                        drain_all=drain_all)
     requested_difficulty, diff_error = normalize_difficulty(difficulty)
     if diff_error:
         return _invalid(diff_error, multiplier_mode=mode, budget=budget, reserve=reserve,
                         stamina=stamina, max_unlocked=max_unlocked,
-                        weekly_reward_remaining=weekly_reward_remaining)
-    budget_value, error = _as_int(budget, CONFIG_BUDGET, 0, MAX_BUDGET)
-    if error:
-        return _invalid(error, multiplier_mode=mode, budget=0, reserve=reserve, stamina=stamina,
-                        max_unlocked=max_unlocked, weekly_reward_remaining=weekly_reward_remaining)
+                        weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
+    if drain_all:
+        budget_value = 0
+    else:
+        budget_value, error = _as_int(budget, CONFIG_BUDGET, 0, MAX_BUDGET)
+        if error:
+            return _invalid(error, multiplier_mode=mode, budget=0, reserve=reserve, stamina=stamina,
+                            max_unlocked=max_unlocked,
+                            weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
     reserve_value, error = _as_int(reserve, CONFIG_RESERVE, 0, MAX_STAMINA)
     if error:
         return _invalid(error, multiplier_mode=mode, budget=budget_value, reserve=0,
                         stamina=stamina, max_unlocked=max_unlocked,
-                        weekly_reward_remaining=weekly_reward_remaining)
+                        weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
     if isinstance(stamina, bool) or not isinstance(stamina, int) or stamina < 0:
         return _invalid("未读取到合法的场景精力余额（必须用场景值核对，收到 %r）" % (stamina,),
                         multiplier_mode=mode, budget=budget_value, reserve=reserve_value,
                         stamina=None, max_unlocked=max_unlocked,
-                        weekly_reward_remaining=weekly_reward_remaining)
+                        weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
     if weekly_reward_remaining is not None:
         quota_value, quota_error = _as_int(
             weekly_reward_remaining, "本周剩余奖励次数", 0, 99)
         if quota_error:
             return _invalid(quota_error, multiplier_mode=mode, budget=budget_value,
-                            reserve=reserve_value, stamina=stamina, max_unlocked=max_unlocked)
+                            reserve=reserve_value, stamina=stamina, max_unlocked=max_unlocked,
+                            drain_all=drain_all)
         weekly_reward_remaining = quota_value
     total_max_runs = 0
     normalized_items = []
@@ -505,13 +524,13 @@ def _plan(items, *, difficulty, select_difficulty, multiplier, budget, reserve,
             return _invalid("队列第 %d 项：%s" % (position, selection_error) if len(items) > 1
                             else selection_error, multiplier_mode=mode, budget=budget_value,
                             reserve=reserve_value, stamina=stamina, max_unlocked=max_unlocked,
-                            weekly_reward_remaining=weekly_reward_remaining)
+                            weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
         runs_value, runs_error = _as_int(item.runs, "场次", 1, MAX_RUNS_PER_ITEM)
         if runs_error:
             prefix = "队列第 %d 项：" % position if len(items) > 1 else ""
             return _invalid(prefix + runs_error, multiplier_mode=mode, budget=budget_value,
                             reserve=reserve_value, stamina=stamina, max_unlocked=max_unlocked,
-                            weekly_reward_remaining=weekly_reward_remaining)
+                            weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
         item_difficulty = item.difficulty if item.difficulty is not None else requested_difficulty
         resolved, resolve_error = resolve_difficulty(
             item_difficulty, select_difficulty=select_difficulty, max_unlocked=max_unlocked)
@@ -521,7 +540,7 @@ def _plan(items, *, difficulty, select_difficulty, multiplier, budget, reserve,
                             difficulty_requested=str(item_difficulty), multiplier_mode=mode,
                             budget=budget_value, reserve=reserve_value, stamina=stamina,
                             max_unlocked=max_unlocked,
-                            weekly_reward_remaining=weekly_reward_remaining)
+                            weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
         unit = training_dungeons.training_cost(category, dungeon)
         weekly = training_dungeons.is_weekly(category)
         if weekly and mode == "double":
@@ -530,29 +549,29 @@ def _plan(items, *, difficulty, select_difficulty, multiplier, budget, reserve,
                 category=category, dungeon=dungeon, difficulty_requested=str(item_difficulty),
                 multiplier_mode=mode, unit=unit, budget=budget_value, reserve=reserve_value,
                 stamina=stamina, max_unlocked=max_unlocked,
-                weekly_reward_remaining=weekly_reward_remaining)
+                weekly_reward_remaining=weekly_reward_remaining, drain_all=drain_all)
         if weekly and weekly_reward_remaining is None:
             return _invalid("重案回顾需要先读取本周剩余奖励次数（场景值），未读到不能猜是否领奖",
                             category=category, dungeon=dungeon, difficulty_requested=str(item_difficulty),
                             multiplier_mode=mode, unit=unit, budget=budget_value,
-                            reserve=reserve_value, stamina=stamina, max_unlocked=max_unlocked)
+                            reserve=reserve_value, stamina=stamina, max_unlocked=max_unlocked,
+                            drain_all=drain_all)
         total_max_runs += runs_value
         normalized_items.append({
             "category": category, "dungeon": dungeon, "runs": runs_value,
             "unit": unit, "weekly": weekly, "difficulty": resolved,
             "difficulty_requested": str(item_difficulty),
         })
-    if total_max_runs > 1 and budget_value == 0:
+    if not drain_all and total_max_runs > 1 and budget_value == 0:
         return _invalid(
             "多场（总场次上限 %d）必须填写本轮精力预算 Training Stamina Budget（预算包含首场）"
             % total_max_runs, category=normalized_items[0]["category"],
             dungeon=normalized_items[0]["dungeon"], difficulty_requested=str(requested_difficulty),
             multiplier_mode=mode, unit=normalized_items[0]["unit"], budget=budget_value,
             reserve=reserve_value, stamina=stamina, max_unlocked=max_unlocked,
-            weekly_reward_remaining=weekly_reward_remaining, items=tuple(normalized_items))
-    effective_budget = None if (budget_value == 0 and total_max_runs == 1) else budget_value
-    if total_max_runs > 1 and budget_value > 0:
-        effective_budget = budget_value
+            weekly_reward_remaining=weekly_reward_remaining, items=tuple(normalized_items),
+            drain_all=drain_all)
+    effective_budget = None if (drain_all or (budget_value == 0 and total_max_runs == 1)) else budget_value
     rounds = []
     balance = stamina
     remaining_budget = effective_budget
@@ -563,96 +582,128 @@ def _plan(items, *, difficulty, select_difficulty, multiplier, budget, reserve,
     weekly_trial = False
     index = 0
     aborted = False
-    for item_index, item in enumerate(normalized_items, start=1):
-        if aborted:
-            break
+
+    def plan_one(item_index, item):
+        nonlocal balance, remaining_budget, spent, quota
+        nonlocal stop_code, stop_reason, weekly_trial, index, aborted
         category = item["category"]
         dungeon = item["dungeon"]
         unit = item["unit"]
         weekly = item["weekly"]
         resolved = item["difficulty"]
-        for _ in range(item["runs"]):
-            if aborted:
-                break
-            if weekly and quota == 0:
-                # 本周奖励次数已满：确认进入后只打一场、不领奖；仍要求场景余额 >= 60。
-                if balance < unit:
-                    stop_code = "insufficient_stamina"
-                    stop_reason = ("重案回顾无奖励试炼需要场景精力 >= %d（当前 %d），已停止"
-                                   % (unit, balance))
-                    aborted = True
-                    break
-                index += 1
-                rounds.append(PlannedRound(
-                    index=index, item_index=item_index, category=category, dungeon=dungeon,
-                    difficulty=resolved, multiplier=1, cost=0, stamina_before=balance,
-                    stamina_after=balance, weekly=True, trial=True))
-                weekly_trial = True
-                stop_code = "weekly_trial"
-                stop_reason = "重案回顾本周奖励次数已满：只打一场、不领奖（不消耗精力预算）"
+        if weekly and quota == 0:
+            if drain_all:
+                stop_code = "weekly_quota_exhausted"
+                stop_reason = "重案回顾本周奖励次数已用完，已停止"
                 aborted = True
-                break
-            if weekly:
-                desired = 1
-                cost = unit
-                code, reason = _check_cost(balance, reserve_value, remaining_budget, cost)
-                if code:
-                    stop_code, stop_reason = code, reason
-                    aborted = True
-                    break
-                index += 1
-                rounds.append(PlannedRound(
-                    index=index, item_index=item_index, category=category, dungeon=dungeon,
-                    difficulty=resolved, multiplier=desired, cost=cost,
-                    stamina_before=balance, stamina_after=balance - cost, weekly=True))
-                balance -= cost
-                spent += cost
-                if remaining_budget is not None:
-                    remaining_budget -= cost
-                quota -= 1
-                continue
-            if mode == "single":
-                multiplier_value = 1
-                cost = unit
-                code, reason = _check_cost(balance, reserve_value, remaining_budget, cost)
-                if code:
-                    stop_code, stop_reason = code, reason
-                    aborted = True
-                    break
-            elif mode == "double":
-                multiplier_value = 2
-                cost = unit * 2
-                code, reason = _check_cost(balance, reserve_value, remaining_budget, cost)
-                if code:
-                    stop_code, stop_reason = code, reason
-                    aborted = True
-                    break
-            else:
-                double_cost = unit * 2
-                double_code, _ = _check_cost(
-                    balance, reserve_value, remaining_budget, double_cost)
-                if not double_code:
-                    multiplier_value = 2
-                    cost = double_cost
-                else:
-                    single_cost = unit
-                    single_code, single_reason = _check_cost(
-                        balance, reserve_value, remaining_budget, single_cost)
-                    if single_code:
-                        stop_code, stop_reason = single_code, single_reason
-                        aborted = True
-                        break
-                    multiplier_value = 1
-                    cost = single_cost
+                return False
+            # 本周奖励次数已满：确认进入后只打一场、不领奖；仍要求场景余额 >= 60。
+            if balance < unit:
+                stop_code = "insufficient_stamina"
+                stop_reason = ("重案回顾无奖励试炼需要场景精力 >= %d（当前 %d），已停止"
+                               % (unit, balance))
+                aborted = True
+                return False
             index += 1
             rounds.append(PlannedRound(
                 index=index, item_index=item_index, category=category, dungeon=dungeon,
-                difficulty=resolved, multiplier=multiplier_value, cost=cost,
-                stamina_before=balance, stamina_after=balance - cost))
+                difficulty=resolved, multiplier=1, cost=0, stamina_before=balance,
+                stamina_after=balance, weekly=True, trial=True))
+            weekly_trial = True
+            stop_code = "weekly_trial"
+            stop_reason = "重案回顾本周奖励次数已满：只打一场、不领奖（不消耗精力预算）"
+            aborted = True
+            return False
+        if weekly:
+            desired = 1
+            cost = unit
+            code, reason = _check_cost(balance, reserve_value, remaining_budget, cost)
+            if code:
+                stop_code, stop_reason = code, reason
+                aborted = True
+                return False
+            index += 1
+            rounds.append(PlannedRound(
+                index=index, item_index=item_index, category=category, dungeon=dungeon,
+                difficulty=resolved, multiplier=desired, cost=cost,
+                stamina_before=balance, stamina_after=balance - cost, weekly=True))
             balance -= cost
             spent += cost
             if remaining_budget is not None:
                 remaining_budget -= cost
+            quota -= 1
+            return True
+        if mode == "single":
+            multiplier_value = 1
+            cost = unit
+            code, reason = _check_cost(balance, reserve_value, remaining_budget, cost)
+            if code:
+                stop_code, stop_reason = code, reason
+                aborted = True
+                return False
+        elif mode == "double":
+            multiplier_value = 2
+            cost = unit * 2
+            code, reason = _check_cost(balance, reserve_value, remaining_budget, cost)
+            if code:
+                stop_code, stop_reason = code, reason
+                aborted = True
+                return False
+        else:
+            double_cost = unit * 2
+            double_code, _ = _check_cost(
+                balance, reserve_value, remaining_budget, double_cost)
+            if not double_code:
+                multiplier_value = 2
+                cost = double_cost
+            else:
+                single_cost = unit
+                single_code, single_reason = _check_cost(
+                    balance, reserve_value, remaining_budget, single_cost)
+                if single_code:
+                    stop_code, stop_reason = single_code, single_reason
+                    aborted = True
+                    return False
+                multiplier_value = 1
+                cost = single_cost
+        index += 1
+        rounds.append(PlannedRound(
+            index=index, item_index=item_index, category=category, dungeon=dungeon,
+            difficulty=resolved, multiplier=multiplier_value, cost=cost,
+            stamina_before=balance, stamina_after=balance - cost))
+        balance -= cost
+        spent += cost
+        if remaining_budget is not None:
+            remaining_budget -= cost
+        return True
+
+    if drain_all:
+        # 清空体力：单副本直接循环打到不能打；队列先按顺序完成前序项，再用最后一项清完剩余精力。
+        if len(normalized_items) == 1:
+            while len(rounds) < MAX_DRAIN_ROUNDS and plan_one(1, normalized_items[0]):
+                pass
+        else:
+            for item_index, item in enumerate(normalized_items, start=1):
+                if aborted or len(rounds) >= MAX_DRAIN_ROUNDS:
+                    break
+                for _ in range(item["runs"]):
+                    if len(rounds) >= MAX_DRAIN_ROUNDS or not plan_one(item_index, item):
+                        break
+            last_index = len(normalized_items)
+            last_item = normalized_items[-1]
+            while not aborted and len(rounds) < MAX_DRAIN_ROUNDS:
+                if not plan_one(last_index, last_item):
+                    break
+        if not aborted and len(rounds) >= MAX_DRAIN_ROUNDS:
+            stop_code = "drain_cap_reached"
+            stop_reason = "已达到单次清空体力安全场次上限（%d 场）" % MAX_DRAIN_ROUNDS
+    else:
+        for item_index, item in enumerate(normalized_items, start=1):
+            if aborted:
+                break
+            for _ in range(item["runs"]):
+                if not plan_one(item_index, item):
+                    break
     first = normalized_items[0]
     return RoundPlan(
         ok=True, reason=stop_reason, stop_code=stop_code,
@@ -662,10 +713,10 @@ def _plan(items, *, difficulty, select_difficulty, multiplier, budget, reserve,
         difficulty_requested=str(requested_difficulty), max_unlocked=max_unlocked,
         multiplier_mode=mode, unit=first["unit"] if len(normalized_items) == 1 else 0,
         budget=budget_value, effective_budget=effective_budget, reserve=reserve_value,
-        stamina=stamina, max_runs=total_max_runs,
+        stamina=stamina, max_runs=0 if drain_all else total_max_runs,
         weekly_reward_remaining=weekly_reward_remaining, weekly_trial=weekly_trial,
-        rounds=tuple(rounds), items=tuple(normalized_items), total_cost=spent,
-        remaining_budget=remaining_budget, stamina_after=balance)
+        drain_all=drain_all, rounds=tuple(rounds), items=tuple(normalized_items),
+        total_cost=spent, remaining_budget=remaining_budget, stamina_after=balance)
 
 
 def _collect_inputs(config, overrides):
@@ -678,9 +729,9 @@ def _collect_inputs(config, overrides):
 
 
 def plan_rounds(*, stamina, config=None, category=None, dungeon=None, difficulty=None,
-                select_difficulty=None, multiplier=None, max_runs=None, budget=None,
-                reserve=None, max_unlocked=None, weekly_reward_remaining=None):
-    """单副本计划：按配置与场景精力规划最多 max_runs 场（返回 RoundPlan）。
+                select_difficulty=None, multiplier=None, drain_all=None, max_runs=None,
+                budget=None, reserve=None, max_unlocked=None, weekly_reward_remaining=None):
+    """单副本计划：按配置与场景精力规划最多 max_runs 场（drain_all=True 时清空体力，返回 RoundPlan）。
 
     stamina 是场景读数（当前精力）；max_unlocked 是最高已解锁阶数（auto 难度需要）；
     weekly_reward_remaining 仅重案回顾需要（本周剩余奖励次数）。
@@ -688,30 +739,35 @@ def plan_rounds(*, stamina, config=None, category=None, dungeon=None, difficulty
     merged = _collect_inputs(config, {
         CONFIG_CATEGORY: category, CONFIG_DUNGEON: dungeon, CONFIG_DIFFICULTY: difficulty,
         CONFIG_SELECT_DIFFICULTY: select_difficulty, CONFIG_MULTIPLIER: multiplier,
-        CONFIG_MAX_RUNS: max_runs, CONFIG_BUDGET: budget, CONFIG_RESERVE: reserve,
+        CONFIG_DRAIN_ALL: drain_all, CONFIG_MAX_RUNS: max_runs, CONFIG_BUDGET: budget,
+        CONFIG_RESERVE: reserve,
     })
-    max_runs_value, runs_error = _as_int(merged[CONFIG_MAX_RUNS], CONFIG_MAX_RUNS, 1, MAX_RUNS_PER_ITEM)
-    if runs_error:
-        return _invalid(runs_error, category=str(merged[CONFIG_CATEGORY]),
-                        dungeon=str(merged[CONFIG_DUNGEON]),
-                        difficulty_requested=str(merged[CONFIG_DIFFICULTY]),
-                        budget=0, reserve=0, stamina=stamina, max_unlocked=max_unlocked,
-                        weekly_reward_remaining=weekly_reward_remaining)
+    drain = _truthy(merged[CONFIG_DRAIN_ALL])
+    if drain:
+        max_runs_value = 1
+    else:
+        max_runs_value, runs_error = _as_int(merged[CONFIG_MAX_RUNS], CONFIG_MAX_RUNS, 1, MAX_RUNS_PER_ITEM)
+        if runs_error:
+            return _invalid(runs_error, category=str(merged[CONFIG_CATEGORY]),
+                            dungeon=str(merged[CONFIG_DUNGEON]),
+                            difficulty_requested=str(merged[CONFIG_DIFFICULTY]),
+                            budget=0, reserve=0, stamina=stamina, max_unlocked=max_unlocked,
+                            weekly_reward_remaining=weekly_reward_remaining)
     item = QueueItem(str(merged[CONFIG_CATEGORY]), str(merged[CONFIG_DUNGEON]), max_runs_value, None)
     plan = _plan(
         [item], difficulty=merged[CONFIG_DIFFICULTY],
         select_difficulty=_truthy(merged[CONFIG_SELECT_DIFFICULTY]),
         multiplier=merged[CONFIG_MULTIPLIER], budget=merged[CONFIG_BUDGET],
         reserve=merged[CONFIG_RESERVE], stamina=stamina, max_unlocked=max_unlocked,
-        weekly_reward_remaining=weekly_reward_remaining)
-    if plan.max_runs == 0:
+        weekly_reward_remaining=weekly_reward_remaining, drain_all=drain)
+    if plan.max_runs == 0 and not drain:
         # 结构非法时补上 max_runs，便于日志/测试看到请求值。
         plan = RoundPlan(**{**plan.__dict__, "max_runs": max_runs_value})
     return plan
 
 
 def plan_queue(items, *, stamina, config=None, difficulty=None, select_difficulty=None,
-               multiplier=None, budget=None, reserve=None, max_unlocked=None,
+               multiplier=None, drain_all=None, budget=None, reserve=None, max_unlocked=None,
                weekly_reward_remaining=None):
     """队列计划：items 可为列表（映射/元组/字符串项）或 Training Queue 字符串。
 
@@ -727,14 +783,16 @@ def plan_queue(items, *, stamina, config=None, difficulty=None, select_difficult
                         weekly_reward_remaining=weekly_reward_remaining)
     merged = _collect_inputs(config, {
         CONFIG_DIFFICULTY: difficulty, CONFIG_SELECT_DIFFICULTY: select_difficulty,
-        CONFIG_MULTIPLIER: multiplier, CONFIG_BUDGET: budget, CONFIG_RESERVE: reserve,
+        CONFIG_MULTIPLIER: multiplier, CONFIG_DRAIN_ALL: drain_all,
+        CONFIG_BUDGET: budget, CONFIG_RESERVE: reserve,
     })
     return _plan(
         list(normalized), difficulty=merged[CONFIG_DIFFICULTY],
         select_difficulty=_truthy(merged[CONFIG_SELECT_DIFFICULTY]),
         multiplier=merged[CONFIG_MULTIPLIER], budget=merged[CONFIG_BUDGET],
         reserve=merged[CONFIG_RESERVE], stamina=stamina, max_unlocked=max_unlocked,
-        weekly_reward_remaining=weekly_reward_remaining)
+        weekly_reward_remaining=weekly_reward_remaining,
+        drain_all=_truthy(merged[CONFIG_DRAIN_ALL]))
 
 
 def plan_from_config(config, *, stamina, max_unlocked=None, weekly_reward_remaining=None):
@@ -849,6 +907,12 @@ def config_select_difficulty(config):
     return _truthy(data.get(CONFIG_SELECT_DIFFICULTY, False))
 
 
+def config_drain_all(config):
+    """是否开启清空体力（打到不能打为止；缺省 False）。"""
+    data = config if isinstance(config, dict) else {}
+    return _truthy(data.get(CONFIG_DRAIN_ALL, DEFAULT_DRAIN_ALL))
+
+
 def config_max_unlocked(config):
     """读配置里的最高已解锁阶数（Training Max Unlocked Tier）；空/auto 返回 None。"""
     data = config if isinstance(config, dict) else {}
@@ -871,15 +935,26 @@ def plan_summary(plan):
         return "历练计划非法：%s" % plan.reason
     if not plan.rounds:
         return "历练计划 0 场（%s）" % (plan.reason or "无可执行场次")
-    items = "；".join(
-        "%s/%s×%d" % (item["category"], item["dungeon"], item["runs"]) for item in plan.items)
+    if plan.drain_all:
+        items = "；".join(
+            "%s/%s×%s" % (
+                item["category"], item["dungeon"],
+                "清空" if (len(plan.items) == 1 or idx == len(plan.items) - 1) else item["runs"],
+            )
+            for idx, item in enumerate(plan.items)
+        )
+    else:
+        items = "；".join(
+            "%s/%s×%d" % (item["category"], item["dungeon"], item["runs"]) for item in plan.items)
     parts = [
         "历练计划 %d 场（%s）" % (plan.planned_rounds, items),
         "倍率=%s" % plan.multiplier_mode,
         "共消耗 %d 精力" % plan.total_cost,
         "预计余额 %d" % plan.stamina_after,
     ]
-    if plan.effective_budget is not None:
+    if plan.drain_all:
+        parts.append("清空体力模式（不限场次/预算）")
+    elif plan.effective_budget is not None:
         parts.append("预算 %d（剩余 %d）" % (plan.budget, plan.remaining_budget))
     else:
         parts.append("未设预算上限（单场）")

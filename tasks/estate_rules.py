@@ -6,8 +6,8 @@
 - 冷却中直接跳过，不发输入；
 - 证据不完整（余额/收益/冷却读不清）一律不提交。
 
-本文件只做「给两帧观察，判定是否成立」，不含 OCR/坐标/按键。坐标与文案由
-上层任务按实机取证后注入，未配置时上层拒绝点击。
+本文件只做「给两帧观察，判定是否成立」，不含 OCR/坐标/按键。页面定位由上层任务提供
+（正式流程 `tasks/estate.py` 经实机 OCR/模板识别；骨架 `EstateIncomeTask` 需手工注入坐标）。
 """
 
 from dataclasses import dataclass
@@ -21,7 +21,7 @@ class EstateView:
     page: str = ""
     balance: tuple = (None, None)
     amount: tuple = (None, None)      # 「当前可领取」预览
-    rate: tuple = (None, None)        # 每分钟收益，用于单栏多 1 的容差
+    rate: tuple = (None, None)        # 每分钟收益，用于单栏跨 1 分钟 tick 的容差上限（1..rate）
     milestone: tuple = (None, None)   # 里程碑奖励预览
     milestone_ready: Optional[bool] = None
     available: Optional[bool] = None  # 普通收益是否可领
@@ -85,8 +85,10 @@ def verified_milestone(before, after):
 def verified_income(before, after, *, allow_single_column_extra=False):
     """普通收益回执：收益清零 + 余额增量一致 + 冷却开始。
 
-    allow_single_column_extra 只对「单栏恰好多 1、且该栏速率>0」的实机特例
-    放行，并如实返回实际增量（不伪装成精确相等）。默认关闭。
+    allow_single_column_extra 只对「单栏余额比预览多出不超过该栏 1 分钟收益、
+    且该栏速率>0」的实机特例放行（2026-12-19：跨 tick 多 +1；2026-12-21：
+    预览 16,588 → 实际 +16,591（+3，+9/分钟），游戏端预览读数刷新滞后），
+    并如实返回实际增量（不伪装成精确相等）。默认关闭。
     """
 
     if after.amount != (0, 0) or after.available is not False:
@@ -110,16 +112,26 @@ def verified_income(before, after, *, allow_single_column_extra=False):
 
 
 def _single_column_extra(change, before):
-    """实机特例：某一栏余额多 1，且只有该栏有每分钟收益。"""
+    """实机特例：只有一栏有变化且比预览多出 1 ~ 该栏 1 分钟收益（该栏速率>0）。
+
+    2026-12-21 实机：城市地产「当前可领取」显示 16,588，点击后余额实际
+    41,744 → 58,335（+16,591，多 3）；该栏速率 +9/分钟，多出的 3 恰是预览
+    读数刷新滞后约 20s 的收益。只在「增量 ≥ 预览、单栏、且多出量不超过该栏
+    1 分钟速率（至少 1）」时放行；少于预览/多栏变化/无速率栏仍判 False。
+    """
 
     amount = tuple(before.amount)
     rate = tuple(before.rate)
     if any(a is None for a in amount) or any(r is None for r in rate):
         return False
-    if sum(change) != sum(amount) + 1:
+    extra = sum(change) - sum(amount)
+    if extra < 1:
         return False
     changed = [i for i in range(2) if change[i] != amount[i]]
     if len(changed) != 1:
         return False
     index = changed[0]
-    return change[index] == amount[index] + 1 and rate[index] > 0
+    if rate[index] <= 0:
+        return False
+    overshoot = change[index] - amount[index]
+    return 0 < overshoot <= max(1, int(rate[index]))

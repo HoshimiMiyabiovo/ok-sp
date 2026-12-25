@@ -32,7 +32,7 @@ class EstateIncomeTask(PageSkeletonTask):
     order = 10
     evidence = EvidenceLevel.PLANNED
     page_name = "城市地产"
-    page_unavailable_reason = "页面读数采集（余额/收益预览/冷却 OCR）尚未实机取证"
+    page_unavailable_reason = "实机流程见 EstateDailyTask（2026-12-19/21 已验证收益领取 +311/+63/+16591）；里程碑就绪态未取证，本骨架仍默认禁用"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -82,7 +82,7 @@ class EstateIncomeTask(PageSkeletonTask):
 
 
 class SignInFlowTask(PageSkeletonTask):
-    """开幕签到（01–07）：有序状态机 + 唯一可领 + 回执核对。"""
+    """活动签到（开幕签到/十四日推演 7 格）骨架：有序状态机 + 回执核对（默认禁用）。"""
 
     module_id = "signin"
     title = "活动签到"
@@ -90,14 +90,14 @@ class SignInFlowTask(PageSkeletonTask):
     order = 20
     evidence = EvidenceLevel.PLANNED
     page_name = "活动签到"
-    page_unavailable_reason = "7 格签到状态与「待领取」格读数尚未实机取证"
+    page_unavailable_reason = "2026-12-24 已实机取证（ESC→城中大事→十四日推演，点击 08 一次领完 08–11 四格；夹具 signin_before/after.png）；待接入本骨架读数后上调 evidence"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         apply_task_ui(
             self,
             name="活动签到（骨架）",
-            description="活动签到领奖（未取证，默认禁用）",
+            description="活动签到骨架（待接实机读数）",
             icon="calendar",
             group="骨架",
         )
@@ -128,14 +128,14 @@ class RoamFootprintTask(PageSkeletonTask):
     order = 30
     evidence = EvidenceLevel.PLANNED
     page_name = "城中漫游"
-    page_unavailable_reason = "积分/五档亮起状态读数尚未实机取证"
+    page_unavailable_reason = "2026-12-24 已实机取证并导出 roam_gift_ready/roam_gift_checked（夹具 roam_locked/ready/checked.png，领取 20 档 0→20）；待接入本骨架读数后上调 evidence"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         apply_task_ui(
             self,
             name="漫游足迹礼盒（骨架）",
-            description="漫游足迹礼盒（未取证，默认禁用）",
+            description="漫游足迹骨架（待接实机读数）",
             icon="gift",
             group="骨架",
         )

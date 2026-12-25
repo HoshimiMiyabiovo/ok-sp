@@ -555,16 +555,13 @@ class CluesTaskMetadataTest(unittest.TestCase):
         self.assertTrue(task.visible)
         self.assertEqual(task.trigger_interval, 0.5)
         self.assertFalse(task.default_config["_enabled"])
-        self.assertTrue(task.default_config["Use Clue Color Heuristic"],
-                        "默认启用启发式兜底")
-        self.assertEqual(task.default_config["Clue Click Interval (s)"], 1.0)
-        self.assertEqual(task.default_config["Click Cooldown (s)"], 1.0)
-        self.assertEqual(task.default_config["Scan Key"], "s")
-        self.assertEqual(task.default_config["Scan Hold Seconds"], 0.8)
-        for key in ("Clue Icon Features", "Clue Click Interval (s)", "Click Cooldown (s)",
-                    "Session Timeout (s)", "End Retry Wait (s)", "Title Region",
-                    "Control Region", "End Texts"):
+        self.assertEqual(task.default_config["线索点击间隔（秒）"], 1.0)
+        self.assertEqual(task.default_config["转镜头按键"], "s")
+        self.assertEqual(task.default_config["单次会话超时（秒）"], 300)
+        for key in ("线索点击间隔（秒）", "转镜头按键", "单次会话超时（秒）"):
             self.assertIn(key, task.config_description)
+        self.assertTrue(CLUES_DEFAULT_CONFIG["Use Clue Color Heuristic"], "默认启用启发式兜底")
+        self.assertEqual(CLUES_DEFAULT_CONFIG["Scan Hold Seconds"], 0.8)
         self.assertEqual(task.evidence.value, "offline")
         self.assertIn("未实机", task.evidence_note)
 

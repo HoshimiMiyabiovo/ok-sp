@@ -59,7 +59,7 @@ class RewardModule:
 
     @staticmethod
     def single_ready(states, ready="待领取"):
-        """多处出现「可领」就是证据冲突，返回 None 而不是随便挑一个。"""
+        """判断是否恰好只有一处「可领」（多处或零处均返回 False，不随便挑一个）。"""
 
         return states.count(ready) == 1
 

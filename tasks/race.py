@@ -33,6 +33,7 @@ from tasks import race_rules
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
 from tasks.task_ui import apply_task_ui
+from tasks.ui_config import cfg_get
 
 RACE_ENABLE_KEY = "启用皇家骑术竞技赛"
 DEFAULT_TRACK = race_rules.SUPPORTED_TRACKS[0]
@@ -178,24 +179,26 @@ class RaceFlowMixin:
     # ---------------- 配置 / 基础工具 ----------------
 
     def _race_validate_settings(self):
-        track_raw = self.config.get("Race Track", DEFAULT_TRACK)
+        track_raw = cfg_get(self.config, "赛道", "Race Track", DEFAULT_TRACK)
         track_error = race_rules.validate_track(track_raw)
         if track_error:
             self._fail_with_evidence(
                 "皇家骑术竞技赛配置非法：%s；未发送输入" % track_error,
                 "race_config_invalid")
-        laps = race_rules.validate_laps(self.config.get("Race Laps", race_rules.DEFAULT_LAPS))
+        laps_raw = cfg_get(self.config, "单场圈数", "Race Laps", race_rules.DEFAULT_LAPS)
+        laps = race_rules.validate_laps(laps_raw)
         if laps is None:
             self._fail_with_evidence(
                 "Race Laps=%s 非法（只接受 1-%d）"
-                % (self.config.get("Race Laps"), race_rules.MAX_LAPS),
+                % (laps_raw, race_rules.MAX_LAPS),
                 "race_config_invalid")
-        claim_count = race_rules.validate_claim_count(
-            self.config.get("Race Claim Count", race_rules.DEFAULT_CLAIM_COUNT))
+        claim_raw = cfg_get(
+            self.config, "领取奖励次数", "Race Claim Count", race_rules.DEFAULT_CLAIM_COUNT)
+        claim_count = race_rules.validate_claim_count(claim_raw)
         if claim_count is None:
             self._fail_with_evidence(
                 "Race Claim Count=%s 非法（只接受 0-%d）"
-                % (self.config.get("Race Claim Count"), race_rules.MAX_CLAIM_COUNT),
+                % (claim_raw, race_rules.MAX_CLAIM_COUNT),
                 "race_config_invalid")
         full = self._cfg_float("Race Green Full Threshold", race_rules.DEFAULT_BOOST_FULL_THRESHOLD)
         release = self._cfg_float(
@@ -221,7 +224,7 @@ class RaceFlowMixin:
             "finish_text": str(self.config.get("Race Finish Text") or "").strip(),
             "result_text": str(self.config.get("Race Result Text") or "").strip(),
             "claim_text": str(self.config.get("Race Claim Text") or "").strip(),
-            "restart_text": str(self.config.get("Race Restart Text") or "").strip(),
+            "restart_text": str(self.config.get("Race Restart Text", DEFAULT_RESTART_TEXT) or "").strip(),
             "exit_text": str(self.config.get("Race Exit Text") or "").strip(),
             "score_label": str(self.config.get("Race Score Label") or "").strip(),
             "cost_label": str(self.config.get("Race Cost Label") or "").strip(),
@@ -558,7 +561,7 @@ class RaceFlowMixin:
 
 
 class RoyalRaceFlowTask(RaceFlowMixin, GameTaskBase):
-    """皇家骑术竞技赛独立任务壳（默认关闭、任务页隐藏；未实机验证）。"""
+    """皇家骑术竞技赛独立手动任务（无入口导航，任务页可见 `visible=True`；默认关闭，未实机验证）。"""
 
     evidence = EvidenceLevel.PLANNED
 
@@ -569,10 +572,27 @@ class RoyalRaceFlowTask(RaceFlowMixin, GameTaskBase):
             name="皇家骑术竞技赛",
             description="白日大道两圈竞速与领奖",
             icon="gamepad",
-            group="骨架",
+            group="活动",
         )
-        self.default_config.update(dict(RACE_DEFAULT_CONFIG))
-        self.config_description.update(RACE_CONFIG_DESCRIPTION)
+        self.default_config.update({
+            RACE_ENABLE_KEY: False,
+            "赛道": DEFAULT_TRACK,
+            "单场圈数": race_rules.DEFAULT_LAPS,
+            "领取奖励次数": race_rules.DEFAULT_CLAIM_COUNT,
+        })
+        self.config_description.update({
+            RACE_ENABLE_KEY: "手动进入白日大道教堂北区赛前页后再开启运行（未实机校准）",
+            "赛道": "当前仅支持「白日大道教堂北区」赛道",
+            "单场圈数": "单场比赛跑几圈（默认 2 圈）",
+            "领取奖励次数": "本次最多领取几次奖励（0 表示只跑不领，每次消耗 25 行程）",
+        })
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({
+            "赛道": {"type": "drop_down", "options": list(race_rules.SUPPORTED_TRACKS)},
+            "单场圈数": {"min": 1, "max": race_rules.MAX_LAPS, "step": 1},
+            "领取奖励次数": {"min": 0, "max": race_rules.MAX_CLAIM_COUNT, "step": 1},
+        })
         # 无入口导航：需使用者手动到赛前页后再运行（默认开关仍 False，未实机验证）
         self.visible = True
 

@@ -1,29 +1,28 @@
-"""活动签到（开幕签到 01–07）自动流程：主世界 → 活动签到页 → 唯一「待领取」格 → 回主世界。
+"""活动签到（开幕签到 / 十四日推演 7 格）自动流程：主世界 → 活动签到页 → 「待领取」格 → 回主世界。
 
 与 tasks/flow_modules.py 的 SignInFlowTask（骨架）关系：
-- SignInFlowTask 仍是未取证骨架（evidence=PLANNED、默认隐藏、read_view 默认 None）；
+- SignInFlowTask 仍是未接入读数的骨架（evidence=PLANNED、默认隐藏、read_view 默认 None）；
 - 本文件 SignInTask 继承它的默认配置键与规则映射接口（module_id/config_key/order/
   read_view/decide/verify/point_key_for），补齐入口、OCR 读数、两帧回执与回主世界；
 - SignInFlowMixin 只依赖 GameTaskBase 提供的取帧/OCR/click/输入守卫/账本/失败取证，
-  可被一条龙任务或其他宿主直接混入调用 run_signin_flow()。
+  可被一条龙任务（实验性日常项目「活动签到」）或其他宿主混入调用 run_signin_flow()。
 
 证据与安全口径（如实标注）：
-- 规则层复用 tasks/sign_rules.py 纯函数（sign_decision / sign_verified）；
-- 本工程没有活动签到页的实机截图/夹具，入口路径、7 格布局与 OCR 文案均未实机取证；
-  当前只通过离线假帧/假 OCR 单测（tests/test_signin.py）验证，evidence=OFFLINE_VERIFIED，
-  默认关闭（启用活动签到=False），不会进入 DailyOrchestrator 的自动执行集合；
+- 规则层复用 tasks/sign_rules.py 纯函数（sign_decision / sign_verified），支持多格同领
+  （Sign Multi Ready 默认 True，适配 2026-12-24 实机「十四日推演」点 08 格一次领完 08–11）；
+- 2026-12-24 已提权实机取证（夹具 ok_templates/signin_before.png / signin_after.png，
+  入口 ESC → 城中大事 → 十四日推演），校准常量记在 SIGNIN_CALIBRATED_DEFAULTS（尚未合入
+  SIGNIN_EXTRA_DEFAULTS 默认配置）；当前仍以离线验证（evidence=OFFLINE_VERIFIED）与
+  默认关闭（启用活动签到=False）状态保留，待合入默认配置并手跑复核后再上调 evidence；
 - 不猜坐标：入口必须显式配置 Sign Entry Texts（OCR 文案，唯一命中才点）或
-  Sign Entry Point（比例坐标）；点击点取当帧唯一「待领取」格 OCR 框中心，
-  显式配置 Sign Claim Point 时以配置覆盖；没有坐标就不点；
+  Sign Entry Point（比例坐标）；点击点取当帧「待领取」格 OCR 框中心（显式配置 Sign Claim Point 覆盖）；
 - 点前写 ActionJournal（module_id=signin, action_id=claim），点后要求连续两帧
-  （FrameGate 拒绝重复旧帧）都满足「恰好那一格由待领取变已领取、其余 6 格不变」
-  才 confirm；失败 mark_uncertain 并保留 pending；入口/页面/回主世界失败走 _fail_with_evidence。
+  （FrameGate 拒绝重复旧帧）满足 sign_verified 状态跃迁才 confirm；失败 mark_uncertain 并保留 pending。
 
-流程（参考 Xicheng-Z/ok-sp 的 docs/daily.md 对「开幕签到」的说明与
-Els00Qan/ok-sp 的 daily.py 的行为口径，未在本机实机验证）：
+流程：
   主世界 →（可选 Sign Entry Open Esc 先按 ESC）→ 点击活动入口 → 等待签到页标题 +
   状态文案 → OCR 读出 7 格「已领取/待领取/待签到」→ sign_rules 有序状态机判定 →
-  恰好唯一「待领取」才点；全已领/未来活动期（skip）或状态冲突（unknown）不点；
+  可领才点；全已领/未来活动期（skip）或状态冲突（unknown）不点；
   → 领取后连续两帧核对状态跃迁 → ESC 逐级退回并确认主世界。
 """
 
@@ -54,6 +53,15 @@ DEFAULT_SIGN_MAX_EXIT_ESCAPES = 4
 DEFAULT_SIGN_CLAIM_SETTLE_SECONDS = 0.8
 DEFAULT_SIGN_UI_TIMEOUT = 15
 
+SIGNIN_CALIBRATED_DEFAULTS = {
+    # 2026-12-24 实机 1920x1080 WGC 取证（夹具 ok_templates/signin_before.png / signin_after.png）：
+    # 入口 = ESC → 城中大事（默认选中「十四日推演」）；7 格底部状态条 OCR 置信度 0.994–1.000。
+    "Sign Entry Open Esc": True,
+    "Sign Entry Texts": "城中大事",
+    "Sign Page Title Texts": "十四日推演,活动签到,开幕签到,签到",
+    "Sign Multi Ready": True,
+}
+
 SIGNIN_EXTRA_DEFAULTS = {
     "Sign Entry Texts": "",
     "Sign Entry Point": "",
@@ -64,6 +72,7 @@ SIGNIN_EXTRA_DEFAULTS = {
     "Sign Wait Text": sign_rules.WAIT,
     "Sign Cell Rects": "",
     "Sign Row Tolerance": DEFAULT_SIGN_ROW_TOLERANCE,
+    "Sign Multi Ready": True,
     "Sign Verify Timeout": DEFAULT_SIGN_VERIFY_TIMEOUT,
     "Sign Verify Poll Seconds": DEFAULT_SIGN_VERIFY_POLL_SECONDS,
     "Sign Esc Settle Seconds": DEFAULT_SIGN_ESC_SETTLE_SECONDS,
@@ -81,6 +90,7 @@ SIGNIN_EXTRA_DESCRIPTIONS = {
     "Sign Cell Rects": "可选：7 格区域的屏幕比例矩形 x1,y1,x2,y2，按 01..07 顺序用 ; 分隔；空则按全屏 OCR 状态文案的 7 个框按行/列排序",
     "Sign Claim Point": "可选：唯一「待领取」格的点击坐标覆盖（屏幕比例 x,y）；空则使用当帧该格 OCR 框中心",
     "Sign Row Tolerance": "未配置 Sign Cell Rects 时按行聚类 OCR 框的纵向容差（帧高比例，默认 0.06）",
+    "Sign Multi Ready": "2026-12-24 实机「十四日推演」：多日未领时出现多个「待领取」（如 08–11），点击任意一格会全部领为「已领取」；默认 True 兼容多格同领，设 False 退回仅唯一「待领取」严格模式",
     "Sign Verify Timeout": "点击后等待连续两帧回执的超时秒数（默认 8.0）",
     "Sign Verify Poll Seconds": "点击后回执轮询间隔秒数（默认 0.6）",
     "Sign Esc Settle Seconds": "按 ESC 后的等待秒数（入口菜单/退出页面，默认 1.2）",
@@ -385,20 +395,25 @@ class SignInFlowMixin:
 
     # ---------------- 规则映射（复用 sign_rules 纯函数） ----------------
 
+    def _signin_allow_multi_ready(self):
+        return self._cfg_bool("Sign Multi Ready", True)
+
     def decide(self, view):
         if view is None:
             return "unknown"
-        return sign_rules.sign_decision(view)
+        return sign_rules.sign_decision(view, allow_multi_ready=self._signin_allow_multi_ready())
 
     def verify(self, before, after, action):
         if action != "claim" or before is None or after is None:
             return False
-        return sign_rules.sign_verified(before, after)
+        return sign_rules.sign_verified(before, after, allow_multi_ready=self._signin_allow_multi_ready())
 
     def point_key_for(self, action):
         return "Sign Claim Point" if action == "claim" else None
 
     def action_effect(self, action):
+        if self._signin_allow_multi_ready():
+            return "所有「待领取」格变为「已领取」，其余「已领取/待签到」格不变"
         return "恰好唯一「待领取」格变为「已领取」，其余 6 格不变"
 
     def _signin_claim_point(self, view):
@@ -636,10 +651,11 @@ class SignInFlowMixin:
 
 
 class SignInTask(SignInFlowMixin, SignInFlowTask):
-    """活动签到任务（离线验证版；默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
+    """活动签到任务（默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
 
     继承 SignInFlowTask 的骨架默认配置与规则映射接口；配置键「启用活动签到」与骨架共用，
-    但本类类名不同（configs/SignInTask.json 独立）；实机取证前不要放开任务页或上调 evidence。
+    但类名不同（configs/SignInTask.json 独立）；2026-12-24 已实机取证（见 SIGNIN_CALIBRATED_DEFAULTS），
+    待合入默认配置并手跑复核后再上调 evidence。
     """
 
     def __init__(self, *args, **kwargs):
@@ -647,7 +663,7 @@ class SignInTask(SignInFlowMixin, SignInFlowTask):
         apply_task_ui(
             self,
             name="活动签到",
-            description="活动签到 7 格领奖（未实机）",
+            description="活动签到 7 格领奖",
             icon="calendar",
             group="日常",
         )

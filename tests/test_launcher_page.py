@@ -1210,14 +1210,12 @@ class LauncherHomePageTest(TaskTestCase):
         task._slot_char_memory = ["char_detective", "char_lorin", "char_afu", "char_cordelia"]
         return task
 
-    def test_exhausted_party_fixture_detected_and_skipped(self):
+    def test_exhausted_party_fixture_badge_and_team_state(self):
+        # 2026-12-21 已摘除力竭判定（_slot_exhausted / _switch_exhausted_toast）：
+        # 本夹具仅回归数字角标模板（1/3 可见，2 号当前位无角标，4 号角标被红弧遮挡）与队伍加载。
+        # 无力竭过滤时，未命中角标的候选为 (1, 3)，按最低角标置信度会落到 3（4 号位）。
         self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
         task = self._party_task()
-        self.assertEqual(
-            [task._slot_exhausted(index) for index in range(4)],
-            [True, False, False, True],
-            "1 号侦探 / 4 号考狄莱应识别出力竭红弧，2/3 号不应误报",
-        )
         self.assertEqual(
             [task._slot_badge_visible_for(index, task.char_box(index)) for index in range(4)],
             [True, False, True, False],
@@ -1225,11 +1223,9 @@ class LauncherHomePageTest(TaskTestCase):
         )
         in_team, current_index, count = task.get_team_state()
         self.assertTrue(in_team)
-        self.assertEqual(current_index, 1, "当前位应是未力竭且无角标的 2 号劳伦")
+        self.assertEqual(current_index, 3)
         self.assertEqual(count, 4)
         self.assertTrue(task.load_chars())
-        target = BaseCombatTask._choose_switch_target(task, task.chars[1], has_intro=False)
-        self.assertIs(target, task.chars[2], "切人目标应跳过力竭的 1/4 号，只能选 3 号阿芙")
 
     def test_party_badge_digit_templates_and_current_detection(self):
         for fixture, expected_current in (
@@ -1239,10 +1235,6 @@ class LauncherHomePageTest(TaskTestCase):
             self.set_image(str(fixture))
             task = self._party_task()
             with self.subTest(fixture=fixture.name):
-                self.assertEqual(
-                    [task._slot_exhausted(index) for index in range(4)],
-                    [False, False, False, False],
-                )
                 in_team, current_index, count = task.get_team_state()
                 self.assertTrue(in_team)
                 self.assertEqual(current_index, expected_current)
@@ -1254,19 +1246,6 @@ class LauncherHomePageTest(TaskTestCase):
                         task._slot_badge_visible_for(index, task.char_box(index)),
                         f"{fixture.name} 槽位 {index} 数字角标应命中",
                     )
-
-    def test_exhausted_toast_ocr_detected_only_on_exhausted_fixture(self):
-        self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
-        task = self._party_task()
-        self.assertTrue(task._switch_exhausted_toast(), "实机截图顶部有「角色已经力竭」提示")
-        for fixture in (
-            PARTY_HUD_FIXTURE, FULL_AMMO_HUD_FIXTURE,
-            COMBAT_OUT_OF_COMBAT_FIXTURE, MAIN_WORLD_FIXTURE,
-        ):
-            self.set_image(str(fixture))
-            task = self._party_task()
-            with self.subTest(fixture=fixture.name):
-                self.assertFalse(task._switch_exhausted_toast())
 
     def test_exhausted_fixture_has_uid_redacted(self):
         self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
@@ -1508,3 +1487,95 @@ class LauncherHomePageTest(TaskTestCase):
         self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
         task = self._auto_combat_task()
         self.assertFalse(task.action_available("execute"))
+
+    # ---------------- 2026-12-24 实机骨架取证夹具（签到/漫游/咖啡/红藤/旅馆） ----------------
+
+    def test_20261224_fixtures_have_uid_redacted(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        names_list = (
+            "roam_locked.png", "roam_ready.png", "roam_checked.png",
+            "signin_before.png", "signin_after.png",
+            "city_trends.png", "universal_affairs.png",
+            "coffee_map.png", "coffee_prompt.png", "coffee_menu.png",
+            "vine_map.png", "vine_prompt.png", "vine_menu.png", "vine_stage_select.png",
+            "hotel_locked_toast.png",
+        )
+        for fname in names_list:
+            self.set_image(str(templates_dir / fname))
+            names = [box.name for box in (self.task.ocr() or [])]
+            with self.subTest(fixture=fname):
+                self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+
+    def test_roam_gift_templates_match_live_states_and_reject_negatives(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        self.set_image(str(templates_dir / "roam_ready.png"))
+        r_box = self.task.find_one("roam_gift_ready", threshold=0.80,
+                                   horizontal_variance=0.05, vertical_variance=0.45)
+        self.assertIsNotNone(r_box, "roam_ready.png 应命中 roam_gift_ready")
+        self.assertGreaterEqual(r_box.confidence, 0.95)
+        self.assertIsNone(self.task.find_one("roam_gift_checked", threshold=0.80,
+                                             horizontal_variance=0.05, vertical_variance=0.45))
+
+        for checked_fixture in ("roam_checked.png", "hotel_locked_toast.png"):
+            self.set_image(str(templates_dir / checked_fixture))
+            with self.subTest(fixture=checked_fixture):
+                c_box = self.task.find_one("roam_gift_checked", threshold=0.80,
+                                           horizontal_variance=0.05, vertical_variance=0.45)
+                self.assertIsNotNone(c_box, f"{checked_fixture} 应命中 roam_gift_checked")
+                self.assertIsNone(self.task.find_one("roam_gift_ready", threshold=0.80,
+                                                     horizontal_variance=0.05, vertical_variance=0.45))
+
+        for neg_fixture in ("roam_locked.png", "signin_before.png", "coffee_menu.png"):
+            self.set_image(str(templates_dir / neg_fixture))
+            with self.subTest(fixture=neg_fixture):
+                self.assertIsNone(self.task.find_one("roam_gift_ready", threshold=0.80,
+                                                     horizontal_variance=0.05, vertical_variance=0.45))
+                self.assertIsNone(self.task.find_one("roam_gift_checked", threshold=0.80,
+                                                     horizontal_variance=0.05, vertical_variance=0.45))
+
+    def test_signin_14day_fixtures_ocr_all_seven_status_bars(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        self.set_image(str(templates_dir / "signin_before.png"))
+        before_names = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
+        self.assertIn("十四日推演", before_names)
+        self.assertEqual(before_names.count("待领取"), 4)
+        self.assertEqual(before_names.count("待签到"), 3)
+
+        self.set_image(str(templates_dir / "signin_after.png"))
+        after_names = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
+        self.assertIn("十四日推演", after_names)
+        self.assertEqual(after_names.count("已领取"), 4)
+        self.assertEqual(after_names.count("待签到"), 3)
+
+    def test_coffee_menu_entry_detection_and_vine_role_next_template(self):
+        from third_party.spcoffee.coffee_core import CoffeeAnalyzer, default_config, normalize_frame
+
+        templates_dir = Path(ROOT) / "ok_templates"
+        cfg = default_config()
+        analyzer = CoffeeAnalyzer(cfg)
+        for fname, expect_ok in (("coffee_menu.png", True),
+                                 ("coffee_map.png", False),
+                                 ("coffee_prompt.png", False),
+                                 ("vine_menu.png", False)):
+            img = cv2.imread(str(templates_dir / fname))
+            obs = analyzer.detect_entry(normalize_frame(img, cfg.baseline, cfg.aspect_tolerance))
+            with self.subTest(coffee_entry=fname):
+                self.assertEqual(obs.title_ok and obs.button_ok, expect_ok, obs)
+
+        self.set_image(str(templates_dir / "vine_menu.png"))
+        v_box = self.task.find_one("vine_role_next", threshold=0.80)
+        self.assertIsNotNone(v_box, "vine_menu.png 应命中 vine_role_next")
+        self.assertGreaterEqual(v_box.confidence, 0.95)
+        vine_names = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
+        self.assertTrue(any("0/8" in name for name in vine_names), vine_names)
+
+        for neg_fixture in ("coffee_menu.png", "vine_stage_select.png", "roam_ready.png"):
+            self.set_image(str(templates_dir / neg_fixture))
+            with self.subTest(vine_neg=neg_fixture):
+                self.assertIsNone(self.task.find_one("vine_role_next", threshold=0.80))
+
+    def test_hotel_locked_toast_recognized(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        self.set_image(str(templates_dir / "hotel_locked_toast.png"))
+        names = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
+        self.assertIn("功能暂未解锁", names)

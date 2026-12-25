@@ -19,6 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+import numpy as np
 from ok import Box, TaskDisabledException
 
 from tasks import mall_rules
@@ -32,6 +33,7 @@ from tasks.mall import (
     QUANTITY_LABEL_TEXT,
     REWARD_CLOSE_HINT,
     REWARD_OVERLAY_TEXT,
+    SOLD_OUT_TEXT,
     THOUGHT_EXCHANGE_TEXT,
     THOUGHT_GRAVEL_TEXT,
     MallDialogView,
@@ -134,6 +136,12 @@ class FakeMall(MallFlowMixin):
         self.confirm_shows_reward = True
         self.shards_only = False
         self.conflict_tab = False
+        # 网格里已售罄的商品名：名称标签被「已售罄」覆盖并挪到末尾（2026-12-21 实机）
+        self.grid_sold_out = ()
+        self.sold_out_marker_boxes = None
+        # 区域兜底 OCR（_ocr_region_number）的返回数字；None = 兜底也读不到
+        self.roi_digit = None
+        self.roi_ocr_calls = []
         self.current_item = "审视弹"
         self.logs = []
         self.calls = []
@@ -215,6 +223,13 @@ class FakeMall(MallFlowMixin):
     def _mall_ocr(self, frame=None):
         return list(self._state_boxes())
 
+    def ocr(self, frame=None, log=False, **kwargs):
+        shape = tuple(getattr(frame, "shape", ()))
+        self.roi_ocr_calls.append(shape)
+        if self.roi_digit is None:
+            return []
+        return [Box(5, 5, 20, 20, 1.0, str(self.roi_digit))]
+
     def send_key(self, key, after_sleep=0):
         self.keys.append(key)
         if key != "esc":
@@ -267,12 +282,18 @@ class FakeMall(MallFlowMixin):
             return list(ESC_MENU_BOXES)
         if state == "mall_home":
             return list(MALL_HOME_BOXES)
-        thought = list(PAGE_TITLE_BOXES) + list(TAB_TEXTS) + list(SHARED_ITEM_BOXES)
+        shared = [box for box in SHARED_ITEM_BOXES if box.name not in self.grid_sold_out]
+        thought = list(PAGE_TITLE_BOXES) + list(TAB_TEXTS) + shared
         if state == "thought_shards":
             return thought + list(SHARD_UNIQUE_BOXES) + ([] if not self.conflict_tab else list(GRAVEL_UNIQUE_BOXES))
         if state == "thought_gravel":
             extra = list(SHARD_UNIQUE_BOXES) if self.shards_only else list(GRAVEL_UNIQUE_BOXES)
-            return thought + extra
+            if self.sold_out_marker_boxes is not None:
+                markers = list(self.sold_out_marker_boxes)
+            else:
+                markers = [Box(1335, 936, 74, 30, 1.0, SOLD_OUT_TEXT)
+                           for _ in self.grid_sold_out]
+            return thought + extra + markers
         if state in ("dialog_audit", "dialog_puzzle"):
             item = "审视弹" if state == "dialog_audit" else "解谜弹"
             limit = "限购:0/5" if getattr(self, "sold_out", False) else "限购:5/5"
@@ -636,6 +657,121 @@ class MallFlowTest(unittest.TestCase):
         self.assertNotIn(CONFIRM_TEXT, task.clicks)
         self.assertNotIn(MALL_PLUS_FEATURE, task.clicks)
         self.assertFalse(any(call[0] == "begin" for call in task.calls))
+
+    def test_sold_out_target_card_skipped_and_next_target_still_bought(self):
+        # 2026-12-21 实机：审视弹限购耗尽后名称标签被「已售罄」覆盖、挪到列表末尾；
+        # 不能因此失败中止整条一条龙，应跳过该件继续买解谜弹。
+        task = FakeMall({"UI Timeout": 5, "Mall Purchase Timeout": 3}, state="thought_gravel")
+        task.grid_sold_out = ("审视弹",)
+        summary = task._purchase_monthly_mall()
+        self.assertIn("审视弹 已售罄（跳过）", summary)
+        self.assertIn("解谜弹 x5", summary)
+        self.assertNotIn("审视弹", task.clicks)
+        self.assertEqual([call[2] for call in task.calls if call[0] == "begin"], ["buy_puzzle"])
+        self.assertTrue(any("已售罄" in line and "审视弹" in line for line in task.logs))
+        self.assertTrue(any("已确认回到主世界" in line for line in task.logs))
+        self.assertEqual(task.state, "main_world")
+
+    def test_missing_target_without_sold_out_marker_still_fails(self):
+        task = FakeMall({"UI Timeout": 2}, state="thought_gravel")
+        task.grid_sold_out = ("审视弹",)
+        base = task._state_boxes
+        task._state_boxes = lambda: [b for b in base() if b.name != SOLD_OUT_TEXT]
+        with self.assertRaises(TaskDisabledException) as ctx:
+            task._purchase_mall_item("审视弹", "buy_audit")
+        self.assertIn("未识别到", str(ctx.exception))
+        self.assertEqual(task.clicks, [])
+        self.assertTrue(any(call[0] == "fail" and call[2] == "mall_item_missing"
+                            for call in task.calls))
+
+    def test_sold_out_marker_with_transient_missing_label_recheck_finds_card(self):
+        # 另一件商品已售罄 + 目标商品名第一帧瞬时漏读：复核帧读到名称后仍正常返回卡片
+        task = FakeMall({"UI Timeout": 3, "Mall Purchase Timeout": 3}, state="thought_gravel")
+        task.grid_sold_out = ("演绎弹",)
+        normal = task._state_boxes
+        reads = {"count": 0}
+
+        def boxes():
+            reads["count"] += 1
+            data = list(normal())
+            if reads["count"] == 1:
+                data = [b for b in data if b.name != "审视弹"]
+            return data
+
+        task._state_boxes = boxes
+        item_box, sold_out = task._locate_target_card("审视弹")
+        self.assertIsNotNone(item_box)
+        self.assertEqual(item_box.name, "审视弹")
+        self.assertFalse(sold_out)
+        self.assertGreaterEqual(reads["count"], 2)
+
+    def test_slider_max_digit_fallback_roi_ocr_when_full_frame_misses_at_max(self):
+        # 2026-12-21 实机：兑换数量点到上限 5 后滑块停在右端，全屏 OCR 漏读滑条右端小字「5」；
+        # 区域裁剪放大兜底 OCR 读出 5 后应能继续点「确认」并核验已获得 x5。
+        task = FakeMall({"UI Timeout": 3, "Mall Purchase Timeout": 3}, state="thought_gravel")
+        task._frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        task.roi_digit = 5
+        base_boxes = task._state_boxes
+
+        def boxes():
+            data = list(base_boxes())
+            if task.state == "dialog_puzzle" and task.quantity >= 5:
+                data = [b for b in data if not (b.name == "5" and round(b.x) == 1233)]
+            return data
+
+        task._state_boxes = boxes
+        result = task._purchase_mall_item("解谜弹", "buy_puzzle")
+        self.assertIn("解谜弹 x5", result)
+        self.assertTrue(task.roi_ocr_calls, "滑条数字缺失时应触发区域兜底 OCR")
+        self.assertIn(CONFIRM_TEXT, task.clicks)
+        self.assertEqual([call[0] for call in task.calls if call[0] in ("begin", "confirm")],
+                         ["begin", "confirm"])
+        self.assertTrue(any(call[0] == "confirm" and "已获得" in call[2] for call in task.calls))
+
+    def test_unreadable_slider_max_even_with_roi_fallback_still_fails_honestly(self):
+        task = FakeMall({"UI Timeout": 2, "Mall Purchase Timeout": 2}, state="thought_gravel")
+        task._frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        task.roi_digit = None
+        base_boxes = task._state_boxes
+
+        def boxes():
+            data = list(base_boxes())
+            if task.state == "dialog_audit" and task.quantity >= 5:
+                data = [b for b in data if not (b.name == "5" and round(b.x) == 1233)]
+            return data
+
+        task._state_boxes = boxes
+        with self.assertRaises(TaskDisabledException) as ctx:
+            task._purchase_mall_item("审视弹", "buy_audit")
+        self.assertIn("读数不完整", str(ctx.exception))
+        self.assertNotIn(CONFIRM_TEXT, task.clicks)
+        self.assertFalse(any(call[0] == "begin" for call in task.calls))
+        self.assertTrue(any(call[0] == "fail" and call[2] == "mall_quantity_read_failed"
+                            for call in task.calls))
+
+    def test_reward_count_fallback_roi_ocr_when_full_frame_misses(self):
+        task = FakeMall({"UI Timeout": 2, "Mall Purchase Timeout": 2}, state="thought_gravel")
+        task._frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        task.roi_digit = 5
+        base_boxes = task._state_boxes
+
+        def boxes():
+            data = list(base_boxes())
+            if str(task.state).startswith("reward_"):
+                data = [b for b in data if b.name != "5"]
+            return data
+
+        task._state_boxes = boxes
+        result = task._purchase_mall_item("审视弹", "buy_audit")
+        self.assertIn("审视弹 x5", result)
+        self.assertTrue(any(call[0] == "confirm" and "已获得" in call[2] for call in task.calls))
+
+    def test_sold_out_marker_region_excludes_sidebar(self):
+        task = FakeMall(state="thought_gravel")
+        self.assertFalse(task._has_sold_out_marker(
+            [Box(100, 500, 60, 24, 1.0, SOLD_OUT_TEXT)], task.frame))
+        self.assertTrue(task._has_sold_out_marker(
+            [Box(1335, 936, 74, 30, 1.0, SOLD_OUT_TEXT)], task.frame))
 
     def test_leave_mall_fails_after_bounded_escape_attempts(self):
         task = FakeMall(state="thought_gravel")

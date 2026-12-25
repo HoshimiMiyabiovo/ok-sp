@@ -1,5 +1,12 @@
 # 白银之城 ok-sp 一条龙实机测试问题记录（2026-12-18）
 
+> **历史记录说明（2026-12-24 补注）**：本文记录 2026-12-18 当日的实机测试现场与当日修复快照。
+> 后续已发生多项演进（以 `AGENTS.md` / `docs/validation.md` / 现行代码为准）：
+> ① **2026-12-19**：处决提示读屏校准并取消 F 盲发（`DEFAULT_ASSUMED_ACTIONS="skill,ultimate"`）；
+> 闪光提示音主模板经迭代去变调平均入库（`assets/sounds/flash_yellow.wav` / `flash_red.wav`，阈值改为 `0.45`，见 `docs/flash_audio_research_20261218.md` §7）；
+> ② **2026-12-20**：移除输入守卫 `user_busy` 检查；通关回沙漏领奖（`tasks/training_claim.py`）与失败页自动点击「复苏」（`tasks/one_dragon.py`）接入；
+> ③ **2026-12-21**：`Combat Exit Frames` 默认上调为 `12`；UI 配置全面中文化精简（`tasks/ui_config.py`，`AutoCombatTask` 改为 5 个中文键）。
+
 本文记录 2026-12-18 两次提权实机测试（启动 → 领奖励 → 清体力进副本 → 自动战斗）的全部现象、
 量化证据与未解决问题，供后续修复与复测使用。**本文不是实机验证通过单**；通过/未通过口径见
 `docs/validation.md`。文中截图与抓帧因含账号 UID 已随临时目录清理，未入库；日志原文保留在
@@ -214,25 +221,24 @@
   `SilverPalaceClient-Win64-Shipping.exe` 僵尸进程（提权侧检查）。
 - 观察点：`logs/ok-script.log` 搜 `AutoCombatTask`、`combat check not in combat`、
   `切换角色超时`、`could not find char`、`检测到黄光/红光`；`configs/AutoCombatTask.json`
-  保持 `_enabled: true` 与 `Assumed Actions` / `React to Flash` 默认值。
+  在当日保持 `_enabled: true` 与 `Assumed Actions` / `React to Flash` 默认值（现行 UI 配置已中文化精简为 5 项中文键）。
 
 ## 7. 2026-12-18 下午落地修复（离线验证；尚未实机复测）
 
 | 本文问题 | 落地内容 | 文件 |
 | --- | --- | --- |
 | 3.1 一条龙不存在 / 副本流程止于进本 | 新增 `OneDragonTask`：待办 → 邮箱 → 清体力进本 → 副本内驱动 `run_combat_round()` 自动战斗 → 等回主世界 → 收尾确认；复用 `TodoDailyFlowMixin`/`StaminaFlowMixin`/`MailClaimMixin`，进本前 `seed_team_memory()` 预读头像；失败页只识别取证并如实失败，不点「复苏」；`StaminaTask` 保留只开本 | `tasks/one_dragon.py`、`tasks/daily.py`、`tasks/stamina.py`、`config.py` |
-| 3.2 入战检测掉帧 | `in_combat()` 加滞回：`Combat Exit Frames`（默认 3），单帧未命中先 `next_frame()` 复核，连续 N 帧未命中才退出；`run_combat_round` 与 `check_combat()` 共用 | `tasks/combat/base_task.py` |
+| 3.2 入战检测掉帧 | `in_combat()` 加滞回：`Combat Exit Frames`（当日默认 3，2026-12-21 上调为默认 12），单帧未命中先 `next_frame()` 复核，连续 N 帧未命中才退出；`run_combat_round` 与 `check_combat()` 共用 | `tasks/combat/base_task.py` |
 | 3.3 战斗头像丢人 | `_slot_char_memory` 槽位记忆 + `get_char_by_pos(..., fallback_name=)`；主世界可先预读；旧对象有效角色优先沿用 | `tasks/combat/base_task.py`、`char_registry.py` |
 | 3.4 切人超时/暂失队伍 | `SWITCH_TIME_OUT=3.0s`；超时或长时间认不出队伍改为 `Switch Retry Cooldown`（默认 2s）冷却 + 保持当前角色输出，不再抛 `NotInCombatException` 结束整轮 | `tasks/combat/base_task.py` |
 | 3.7 输入守卫缺失 | `BaseCombatTask` 改继承 `GameTaskBase`：click/send_key/send_key_down/mouse_down 走 `_authorize_input`，mouse_up/send_key_up 放行；trigger 入口补旧窗口失效重绑 | `tasks/combat/base_task.py`、`tasks/game_base.py` |
 | 3.9 GameAuto 集成 | ok-sp 侧 `config.py` 已注册 `OneDragonTask`；GameAuto 侧同步把 `module_mode.task` 默认值改为 `OneDragonTask`（见 game_auto `games/silver_palace.py` 与 changelog） | 见 game_auto 仓库 |
 
-**仍未解决 / 待实机验证**：
-- 整条链（一条龙、修复后的自动战斗、头像记忆）**未再实机复测**；离线测试全量通过（406 项）。
-- 3.5 读屏（E/Q 可用态、能量/大招充能、处决提示、势能、电锯速度、切换槽数值）仍未校准，
-  E/Q/F 仍是盲发 + 0.5s 冷却；`parry`/`extra` 仍为 False。
-- 3.6 红黄闪光实机仍 0 命中，阈值/排除区/命中留帧未做。
-- 3.8 僵尸进程自动处理、失败页退出路径未做：`Clean Zombie Processes` 默认 False，失败页不自动点
+**当日仍未解决 / 后续演进标注**：
+- 整条链（一条龙、修复后的自动战斗、头像记忆）当日未复测；2026-12-19 已完成提权实机整链复测。
+- 3.5 读屏：当日 E/Q/F 仍盲发；2026-12-19 已校准处决提示（`execute_prompt.py`）并取消 F 盲发，侦探 6 格子弹（`ammo_state.py`）与满能量条也已接入；E/Q CD 与切换槽数值仍待校准。
+- 3.6 红黄闪光当日实机 0 命中（后续已优化阈值并入库提示音主模板，实机音频验收仍待补）。
+- 3.8 僵尸进程默认只检测不自动清理（`自动清理残留进程` 默认关闭）；失败页自动点击「复苏」与通关回沙漏领奖已于 2026-12-20 接入（见文首补注）。
   「复苏」（是否消耗道具未取证）；失败后需人工退出副本。副本结算/领奖页从未到达，不做猜测点击。
 - `daily_parser`（每日进度卡片）无日志源，仍未接入。
 
@@ -310,7 +316,7 @@
   `Flash Audio Yellow/Red Template`（默认 `assets/sounds/flash_yellow.wav` / `flash_red.wav`）、
   `Flash Audio Threshold`（0.55）、`Flash Audio Cooldown`（0.40s）；无窗口/模板缺失/采集不可用只
   告警一次并退回纯视觉；
-- **视频音频取证结论**（`docs/flash_audio_research_20261218.md`，113 例黄/42 例红事件汇总）：
+- **2026-12-18 当日视频音频取证结论（已被 2026-12-19 `docs/flash_audio_research_20261218.md` §7 推翻）**（当日 113 例黄/42 例红汇总）：
   1. B 站 1080p 视频中**分离不出稳定的「闪光前/同时」预警提示音模板**；跨事件平均波形相干度与
      控制窗无差别，BGM/解说/敌人音效污染严重；
   2. 黄光后 `+0.10~+0.20s` 的 5-14kHz 高频爆发是玩家右键化解成功的「打铁声」（晚于闪光 100-200ms），
@@ -338,5 +344,5 @@
   游戏进程实测**，且未在低权限进程下验证提权游戏）；
 - 仍未做：实机复测（视觉新阈值 + 诊断日志 + 轮询盲区修复）、声音模板实机录制标定、
   `docs/validation.md` 验证单更新（需实机复测后填写）；
-- 既有未解决项（3.1 结算/领奖、3.5 E/Q/F 读屏、3.8 僵尸/失败页退出、daily_parser）保持不变。
+- 当日既有未解决项说明（3.1 结算/领奖、3.5 F 处决与侦探资源读屏、3.8 失败页复苏已于 2026-12-19/20 落地，其余状态以 `docs/validation.md` 为准）。
 

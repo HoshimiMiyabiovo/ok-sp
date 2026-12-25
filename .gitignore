@@ -7,14 +7,16 @@ cache/
 output/
 tmp_view/
 tmp_chars2/
+temp/
 
 # 本机运行时状态：含本机绝对路径、窗口句柄、通知密钥，勿提交
 configs/_ok.json
 configs/devices.json
 configs/Notification.json
 configs/*Task.json
-# 全局「Game Install」：安装根/启动器路径是本机绝对路径，运行时生成，勿提交
+# 全局「游戏安装」（旧名 Game Install）：安装目录/启动器路径是本机绝对路径，运行时生成，勿提交
 configs/Game Install.json
+configs/游戏安装.json
 # ok-script Qt 窗口/日志页面状态（运行时生成，非任务配置）
 configs/*_window.json
 configs/tasks_page.json

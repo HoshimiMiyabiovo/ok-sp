@@ -9,24 +9,24 @@
 - training_claim_success.png：「历练成功」结算页——「获得」奖励、「消耗：30」、
   「退出历练」/「再来一次」。
 
-流程（`_claim_training_reward(run_index)`）：
-1. 通关回主世界后，先看当前视角有没有「F 领取奖励」提示；没看到就在原地按
-   `Claim Scan Turn Pixels` 一小步一小步转镜头（最多 `Claim Scan Max Turns` 步），寻找沙漏的
-   `training_claim_marker` 书页徽记或中央区域的「Nm」距离文字（使用者提示「可能需要转一圈寻找」）；
-   镜头转开时只看到 6m/3m 距离文字，看到徽记后先把徽记转到画面中间再靠近；
-2. 看到标记后按 W 小步靠近（`Approach Step Seconds`/`Max Approach Steps`，与开副本同一套步长），
-   出现「F 领取奖励」提示为止；若只识别到「F 开启历练」= 本轮未通关，直接失败取证；
-   转满一圈/超时仍找不到提示也失败取证，不发送任何领奖输入；
+流程（`_claim_training_reward(run_index, ...)`）：
+1. 通关回主世界后，先用局部 ROI 核查当前视角有没有「F 领取奖励」提示；没看到就按
+   `Claim Scan Turn Pixels` 逐步转镜头（最多 `Claim Scan Max Turns` 步）寻找 `training_claim_marker`
+   书页徽记或中央「Nm」距离文字，找到后纠偏对准画面中央（`CLAIM_ALIGN_TOLERANCE_RATIO`）；
+2. 对准后按 W 小步靠近并监测距离变化防停滞（卡住/走过头时后退或侧移恢复），直到出现「F 领取奖励」；
+   若只识别到「F 开启历练」= 本轮未通关，直接失败取证；转满/超时仍找不到提示也失败取证；
 3. 按 F 打开弹窗后，OCR 必须同时确认「可消耗精力」「请确认是否领取」「放弃奖励」
-   与底部「领取奖励」按钮、两档选项与右上角精力「当前/上限」，缺一项就重试到超时后失败；
-4. 按 `Claim Reward Multiplier`（默认 1=消耗 30；2=消耗 60 双倍）选目标档位，并用
+   与底部「领取奖励」按钮、选项与右上角精力「当前/上限」（支持普通本 x1/x2 与周本单档 x1=60），
+   缺一项就重试到超时后失败；
+4. 按 `Training Multiplier`（single/double/auto，兼容旧 `Claim Reward Multiplier`）选目标档位，并用
    `tasks.training_rules.option_highlight_scores` 的蓝底占比判定当前选中态：选错就点目标档位后
    复核；判不出选中态或复核失败直接失败，绝不在未确认档位时点「领取奖励」；
 5. 点「领取奖励」前写 ActionJournal（module_id=stamina, action_id=claim_training_reward），
    点后等「历练成功」结算页并核对「消耗：N」等于所选档位消耗、领奖前精力足够；通过才 confirm，
    否则 mark_uncertain + 截图/OCR 如实失败，不重复点击；
-6. 点「退出历练」回主世界（**不点「再来一次」**：其消耗/语义未取证；多轮由一条龙循环走原
-   传送链路）。
+6. 默认点「退出历练」回主世界（多轮由一条龙走原传送链路）；仅当显式开启 `repeat=True`
+   （`StaminaTask`「结算直接再来一次」/ `Training Repeat In Place=True`，默认关闭）时调用
+   `_repeat_training_success` 点「再来一次」原地续战。
 
 只读进度：副本内 `_update_dungeon_progress()` 解析「击败所有敌人：N/10」与顶部倒计时，
 写日志并进入失败取证说明本轮打没打通，不参与任何放宽判定。宿主类需提供 GameTaskBase 的
@@ -50,11 +50,27 @@ REPEAT_TRAINING_TEXT = "再来一次"
 # 沙漏上方的「历练」书页徽记模板（源图 ok_templates/training_claim_world.png）
 CLAIM_MARKER_FEATURE = "training_claim_marker"
 CLAIM_MARKER_THRESHOLD = 0.70
-# 距离文字「6m」「3m」：只在镜头朝向沙漏且未近到出提示时出现，用来兜底定位
-DISTANCE_PATTERN = re.compile(r"^\s*\d{1,2}\s*[mM]\s*$")
+# 距离文字「6m」「3m」「14m」：只在镜头朝向沙漏且未近到出提示时出现，用来兜底定位与闭环测距
+DISTANCE_PATTERN = re.compile(r"^\s*(\d{1,2})\s*[mM]\s*$")
+# 交互提示小区域 OCR（覆盖画面中下部 F 键帽 + 「领取奖励」/「开启历练」）
+CLAIM_PROMPT_ROI = (0.35, 0.35, 0.85, 0.85)
+# 距离文字兜底区域 OCR（仅在模板未命中时扫中央区域）
+CLAIM_DISTANCE_ROI = (0.25, 0.10, 0.75, 0.65)
+# 闭环对准与逼近参数
+CLAIM_ALIGN_TOLERANCE_RATIO = 0.04  # 1080p 下 ±77px（旧值 0.10=±192px，14m 处会斜向走偏）
+CLAIM_EDGE_MARKER_RATIO = 0.25      # 偏移 ≥25% 屏宽（离屏箭头标）时直接用整步 turn_px 快转
+CLAIM_ALIGN_GAIN = 2.0              # 比例对准系数（鼠标单位/屏幕像素；兼顾常规 ~0.09 与放大 ~0.40 px/count 无震荡）
+CLAIM_ALIGN_MIN_DX = 200            # 比例微调最小鼠标单位（受 turn_px 上限约束）
+CLAIM_ALIGN_MAX_TURNS = 12          # 单轮对准最大转向次数（与 scan_turns 独立计数）
+CLAIM_STALL_STEPS = 3               # 连续 N 步距离未缩短则判定受阻/走偏
+CLAIM_RETREAT_STEPS = 2             # 恢复时小幅后退步数（不再盲退 12 步）
+CLAIM_STRAFE_STEPS = 2              # 距离停滞恢复时小幅侧移步数（绕开 NPC/台阶）
+CLAIM_MAX_RECOVERY_CYCLES = 2       # 最多恢复重试轮数
+CLAIM_LOST_SETTLE_SEC = 0.25        # 逼近时标记突然消失先等一帧确认提示是否弹出
+DEFAULT_CLAIM_MAX_WALK_STEPS = 24   # 闭环逼近单轮最大 W 步数（不低于 Max Approach Steps）
 DEFAULT_CLAIM_MULTIPLIER = 1
-DEFAULT_CLAIM_LOCATE_TIMEOUT = 45
-DEFAULT_CLAIM_SCAN_TURN_PIXELS = 260
+DEFAULT_CLAIM_LOCATE_TIMEOUT = 60
+DEFAULT_CLAIM_SCAN_TURN_PIXELS = 1800
 DEFAULT_CLAIM_SCAN_MAX_TURNS = 36
 DEFAULT_CLAIM_TURN_SETTLE_SEC = 0.25
 DEFAULT_CLAIM_EXIT_TIMEOUT = 30
@@ -83,11 +99,11 @@ TRAINING_CLAIM_CONFIG_DESCRIPTION = {
         "通关后回沙漏「领取奖励」选哪档精力：1=消耗 x30 领奖励（默认，实机弹窗默认选中）；"
         "2=消耗 x60 领 2 倍奖励。选错档位会先点目标档位并复核选中态，判不出选中态/复核失败"
         "直接失败取证，不在未确认档位时点「领取奖励」"),
-    "Claim Locate Timeout": "回到主世界后寻找沙漏「领取奖励」提示的总超时秒数（默认 45）",
+    "Claim Locate Timeout": "回到主世界后寻找沙漏「领取奖励」提示的总超时秒数（默认 60）",
     "Claim Scan Turn Pixels": (
-        "寻找沙漏时每次相对移动鼠标的像素数（默认 260；实机镜头灵敏度需按这个键校准，"
-        "走 SendInput 相对位移并经过输入守卫）"),
-    "Claim Scan Max Turns": "寻找沙漏时最多转向/对准多少步（默认 36，覆盖一整圈；含对准步数）",
+        "寻找沙漏时每次横向转镜头的鼠标相对单位数（默认 1800；按半窗宽拆段、每段前归中/锚定并经 "
+        "mouse_event 相对位移与输入守卫发送，实机灵敏度差异可按此键微调）"),
+    "Claim Scan Max Turns": "寻找沙漏时扫描转镜头的最大步数（默认 36，覆盖一整圈；对准步数独立计数）",
     "Claim Turn Settle Seconds": "每次转镜头后的等待秒数（默认 0.25）",
     "Claim Exit Timeout": "点击「退出历练」后等待确认回到主世界的秒数（默认 30）",
     "Training Stamina Tolerance": (
@@ -248,8 +264,66 @@ class TrainingClaimFlowMixin:
                     return box
         return None
 
-    def _find_claim_marker(self, frame, boxes=None):
-        """找沙漏上方的「历练」徽记（模板全帧搜索）或中央区域「Nm」距离文字。"""
+    @classmethod
+    def _parse_distance_m(cls, box):
+        match = DISTANCE_PATTERN.match(cls._box_text(box))
+        if not match:
+            return None
+        try:
+            return int(match.group(1))
+        except (TypeError, ValueError):
+            return None
+
+    def _find_distance_box(self, boxes, frame, marker_box=None):
+        """从 OCR 框提取中央区域「Nm」距离框；若给了 marker_box 则优先选其下方最近的框。"""
+        if frame is None or getattr(frame, "ndim", 0) < 2:
+            return None, None
+        height, width = frame.shape[:2]
+        if width <= 0 or height <= 0:
+            return None, None
+        candidates = []
+        for box in boxes or []:
+            dist = self._parse_distance_m(box)
+            if dist is None:
+                continue
+            cx, cy = self._box_center(box)
+            if marker_box is not None:
+                mcx, _ = self._box_center(marker_box)
+                mb = marker_box.y + marker_box.height
+                if abs(cx - mcx) <= 0.08 * width and (mb - 0.02 * height) <= cy <= (mb + 0.12 * height):
+                    candidates.append((abs(cx - mcx) + abs(cy - mb), box, dist))
+            elif 0.25 * width <= cx <= 0.75 * width and 0.10 * height <= cy <= 0.65 * height:
+                candidates.append((abs(cx - width / 2.0), box, dist))
+        if not candidates:
+            return None, None
+        _, best_box, best_dist = min(candidates, key=lambda item: item[0])
+        return best_box, best_dist
+
+    def _read_distance_under_marker(self, frame, marker_box):
+        """模板命中后只在徽记正下方小裁剪区做 OCR 读距离（避开全帧 OCR 开销与左侧任务距离干扰）。"""
+        if frame is None or getattr(frame, "ndim", 0) < 2 or marker_box is None:
+            return None
+        height, width = frame.shape[:2]
+        if width <= 0 or height <= 0:
+            return None
+        mcx, _ = self._box_center(marker_box)
+        mb = marker_box.y + marker_box.height
+        x1 = max(0.0, (mcx - 0.045 * width) / width)
+        x2 = min(1.0, (mcx + 0.045 * width) / width)
+        y1 = max(0.0, (mb - 0.01 * height) / height)
+        y2 = min(1.0, (mb + 0.09 * height) / height)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        try:
+            boxes = self.ocr(x=x1, y=y1, to_x=x2, to_y=y2, log=False) or []
+        except Exception as exc:
+            self.log_info(f"读取沙漏下方距离失败（忽略）: {exc}")
+            return None
+        _, dist_m = self._find_distance_box(boxes, frame, marker_box=marker_box)
+        return dist_m
+
+    def _find_claim_marker_template(self, frame):
+        """仅跑沙漏书页徽记全帧模板匹配（不触发 OCR）。"""
         if frame is None or getattr(frame, "ndim", 0) < 2:
             return None
         try:
@@ -259,34 +333,59 @@ class TrainingClaimFlowMixin:
                 robust_fallback=False)
         except Exception as exc:
             self.log_info(f"查找沙漏标记模板失败（改用距离文字）: {exc}")
-            matches = []
-        if matches:
-            return max(matches, key=lambda box: getattr(box, "confidence", 0.0))
-        height, width = frame.shape[:2]
-        if width <= 0 or height <= 0:
             return None
-        for box in boxes or []:
-            if not DISTANCE_PATTERN.match(self._box_text(box)):
-                continue
-            cx, cy = self._box_center(box)
-            if 0.25 * width <= cx <= 0.75 * width and 0.10 * height <= cy <= 0.65 * height:
-                return box
-        return None
+        if not matches:
+            return None
+        return max(matches, key=lambda box: getattr(box, "confidence", 0.0))
+
+    def _find_claim_marker_detail(self, frame, boxes=None):
+        """返回 (box, source, dist_m)；source 为 'template' / 'distance' / None。"""
+        marker = self._find_claim_marker_template(frame)
+        if marker is not None:
+            _, dist_m = self._find_distance_box(boxes, frame, marker_box=marker)
+            return marker, "template", dist_m
+        dist_box, dist_m = self._find_distance_box(boxes, frame)
+        if dist_box is not None:
+            return dist_box, "distance", dist_m
+        return None, None, None
+
+    def _find_claim_marker(self, frame, boxes=None):
+        """找沙漏上方的「历练」徽记（模板全帧搜索）或中央区域「Nm」距离文字。"""
+        marker, _, _ = self._find_claim_marker_detail(frame, boxes)
+        return marker
+
+    def _read_claim_world_info(self, need_distance=False):
+        """取一帧并做局部 OCR/模板识别，返回 state/box/source/dist_m。
+
+        P1 优化：先查交互提示小区域 OCR（中下部）与沙漏徽记模板；
+        模板已命中且暂不需要测距时跳过距离区 OCR；模板未命中才扫中央距离区 OCR 兜底。
+        """
+        self._foreground_frame()
+        px1, py1, px2, py2 = CLAIM_PROMPT_ROI
+        prompt_boxes = self.ocr(x=px1, y=py1, to_x=px2, to_y=py2, log=False) or []
+        prompt = self._interaction_prompt(prompt_boxes, self._claim_prompt_text())
+        if prompt is not None:
+            return {"state": "claim_prompt", "box": prompt, "source": "ocr", "dist_m": None}
+        open_prompt = self._interaction_prompt(prompt_boxes, OPEN_PROMPT_TEXT)
+        if open_prompt is not None:
+            return {"state": "open_prompt", "box": open_prompt, "source": "ocr", "dist_m": None}
+        marker = self._find_claim_marker_template(self.frame)
+        if marker is not None:
+            dist_m = None
+            if need_distance:
+                dist_m = self._read_distance_under_marker(self.frame, marker)
+            return {"state": "marker", "box": marker, "source": "template", "dist_m": dist_m}
+        dx1, dy1, dx2, dy2 = CLAIM_DISTANCE_ROI
+        dist_boxes = self.ocr(x=dx1, y=dy1, to_x=dx2, to_y=dy2, log=False) or []
+        dist_box, dist_m = self._find_distance_box(dist_boxes, self.frame)
+        if dist_box is not None:
+            return {"state": "marker", "box": dist_box, "source": "distance", "dist_m": dist_m}
+        return {"state": "none", "box": None, "source": None, "dist_m": None}
 
     def _read_claim_world_state(self):
         """取一帧，返回 (state, box)：claim_prompt / open_prompt / marker / none。"""
-        self._foreground_frame()
-        boxes = self.ocr(log=False) or []
-        prompt = self._interaction_prompt(boxes, self._claim_prompt_text())
-        if prompt is not None:
-            return "claim_prompt", prompt
-        open_prompt = self._interaction_prompt(boxes, OPEN_PROMPT_TEXT)
-        if open_prompt is not None:
-            return "open_prompt", open_prompt
-        marker = self._find_claim_marker(self.frame, boxes)
-        if marker is not None:
-            return "marker", marker
-        return "none", None
+        info = self._read_claim_world_info(need_distance=False)
+        return info["state"], info["box"]
 
     # ---------------- 副本内只读进度 ----------------
 
@@ -339,74 +438,197 @@ class TrainingClaimFlowMixin:
     def _turn_camera_step(self, dx):
         settle = self._cfg_float("Claim Turn Settle Seconds", DEFAULT_CLAIM_TURN_SETTLE_SEC)
         self._ensure_foreground()
-        sent = self.move_mouse_relative(int(dx), 0)
+        turn = getattr(self, "turn_camera_horizontal", None)
+        sent = turn(int(dx)) if callable(turn) else self.move_mouse_relative(int(dx), 0)
         if not sent:
             self._fail_with_evidence(
                 f"发送相对鼠标移动失败，无法转动镜头寻找「{CLAIM_PROMPT_TEXT}」提示",
                 "training_claim_turn_failed")
         self._safe_sleep(settle)
 
+    def _compute_align_dx(self, error, width, turn_px):
+        """根据水平像素偏移计算本步相对转镜头的 dx（离屏边缘标记快转，近中线比例微调）。"""
+        if abs(error) >= CLAIM_EDGE_MARKER_RATIO * width:
+            return turn_px if error > 0 else -turn_px
+        min_dx = min(CLAIM_ALIGN_MIN_DX, turn_px)
+        dx = int(max(-turn_px, min(turn_px, error * CLAIM_ALIGN_GAIN)))
+        if abs(dx) < min_dx:
+            dx = min_dx if error > 0 else -min_dx
+        return dx
+
+    def _recover_claim_approach(self, step_sec, stalled, recoveries):
+        """逼近受阻/走偏后的小幅恢复：退 2 步，停滞时交替小幅侧移绕开 NPC/台阶。"""
+        for _ in range(CLAIM_RETREAT_STEPS):
+            self._step_key("s", step_sec)
+        strafe_key = None
+        if stalled:
+            strafe_key = "d" if recoveries % 2 == 1 else "a"
+            for _ in range(CLAIM_STRAFE_STEPS):
+                self._step_key(strafe_key, step_sec)
+        self.log_info(
+            f"沙漏逼近恢复第 {recoveries} 轮：后退 {CLAIM_RETREAT_STEPS} 步"
+            + (f" + 侧移 {strafe_key.upper()} {CLAIM_STRAFE_STEPS} 步" if strafe_key else "")
+            + "，重新对准")
+
     def _locate_claim_prompt(self, run_index):
-        """回到主世界后找到「F 领取奖励」提示框；必要时转镜头/靠近，失败如实取证。"""
+        """回到主世界后闭环定位「F 领取奖励」：局部 OCR/模板 → 对准纠偏 → 测距逼近 → 受阻恢复。"""
+        prompt_text = self._claim_prompt_text()
         timeout = max(1.0, self._cfg_float("Claim Locate Timeout", DEFAULT_CLAIM_LOCATE_TIMEOUT))
-        deadline = time.time() + timeout
+        started = time.time()
+        deadline = started + timeout
         turn_px = max(20, self._cfg_int("Claim Scan Turn Pixels", DEFAULT_CLAIM_SCAN_TURN_PIXELS))
-        max_turns = max(1, self._cfg_int("Claim Scan Max Turns", DEFAULT_CLAIM_SCAN_MAX_TURNS))
+        max_scan_turns = max(1, self._cfg_int("Claim Scan Max Turns", DEFAULT_CLAIM_SCAN_MAX_TURNS))
         step_sec = self._cfg_float("Approach Step Seconds", APPROACH_STEP_SEC)
         max_steps = max(1, self._cfg_int("Max Approach Steps", APPROACH_STEPS))
-        turns = 0
-        walk_phase = None
-        walk_done = 0
+        max_walk_steps = max(DEFAULT_CLAIM_MAX_WALK_STEPS, max_steps * 2)
+
+        scan_turns = 0
+        align_turns = 0
+        total_turns = 0
+        walk_steps = 0
+        total_walks = 0
+        walking = False
+        lost_frames = 0
+        last_dist = None
+        stall_steps = 0
+        recoveries = 0
+        last_diag = "无标记"
+        last_scan_dir = 1
+
         while time.time() < deadline:
-            state, box = self._read_claim_world_state()
+            info = self._read_claim_world_info(need_distance=walking)
+            state = info["state"]
+            box = info["box"]
+            source = info["source"]
+            dist_m = info["dist_m"]
+
             if state == "claim_prompt":
                 self.log_info(
-                    f"识别到「{CLAIM_PROMPT_TEXT}」交互提示（转向 {turns} 步，行走 {walk_done} 步）: {box}")
+                    f"识别到「{prompt_text}」交互提示（转向 {total_turns} 步，行走 {total_walks} 步，"
+                    f"耗时 {time.time() - started:.1f}s）: {box}")
                 return box
             if state == "open_prompt":
                 self._fail_with_evidence(
                     f"第 {run_index} 轮回到主世界后，沙漏处只识别到「{OPEN_PROMPT_TEXT}」而不是"
-                    f"「{CLAIM_PROMPT_TEXT}」（副本进度：{self._dungeon_progress_text()}）；"
+                    f"「{prompt_text}」（副本进度：{self._dungeon_progress_text()}）；"
                     "本轮未通关/不可领奖，未发送领奖输入",
                     "training_claim_not_cleared")
             if state == "marker":
-                if walk_phase is None:
-                    size = self._frame_size()
-                    if size is not None:
-                        width, _ = size
-                        marker_cx, _ = self._box_center(box)
-                        error = marker_cx - width / 2.0
-                        if abs(error) > 0.10 * width and turns < max_turns:
-                            dx = int(max(-turn_px, min(turn_px, error * 0.35)))
-                            if abs(dx) < 20:
-                                dx = 20 if error > 0 else -20
-                            self._turn_camera_step(dx)
-                            turns += 1
+                lost_frames = 0
+                size = self._frame_size()
+                error = None
+                if size is not None:
+                    width, _ = size
+                    marker_cx, marker_cy = self._box_center(box)
+                    error = marker_cx - width / 2.0
+                    last_scan_dir = 1 if error >= 0 else -1
+                    tol = width * CLAIM_ALIGN_TOLERANCE_RATIO
+                    last_diag = (
+                        f"src={source}, pos=({marker_cx:.0f},{marker_cy:.0f}), "
+                        f"err={error:+.0f}px, dist={dist_m if dist_m is not None else '?'}m, "
+                        f"recoveries={recoveries}"
+                    )
+                    if abs(error) > tol:
+                        if align_turns >= CLAIM_ALIGN_MAX_TURNS:
+                            if recoveries >= CLAIM_MAX_RECOVERY_CYCLES:
+                                self.log_info(f"沙漏对准耗尽且无恢复额度：{last_diag}")
+                                break
+                            recoveries += 1
+                            self._recover_claim_approach(step_sec, stalled=False, recoveries=recoveries)
+                            align_turns = 0
+                            walk_steps = 0
+                            stall_steps = 0
+                            last_dist = None
+                            walking = False
                             continue
-                    walk_phase = "w"
-                    walk_done = 0
-                if walk_phase == "w" and walk_done < max_steps:
-                    self._step_key("w", step_sec)
-                    walk_done += 1
+                        dx = self._compute_align_dx(error, width, turn_px)
+                        self._turn_camera_step(dx)
+                        align_turns += 1
+                        total_turns += 1
+                        if align_turns == 1 or align_turns % 3 == 0:
+                            self.log_info(
+                                f"沙漏对准({align_turns}/{CLAIM_ALIGN_MAX_TURNS}): "
+                                f"{last_diag}, dx={dx}")
+                        continue
+                else:
+                    last_diag = (
+                        f"src={source}, dist={dist_m if dist_m is not None else '?'}m, "
+                        f"recoveries={recoveries}"
+                    )
+
+                # 已对准：结合距离变化判断是否受阻/走偏，不再盲走固定 12 步后倒退
+                if dist_m is not None:
+                    if last_dist is not None:
+                        if dist_m < last_dist:
+                            stall_steps = 0
+                            align_turns = 0
+                            last_dist = dist_m
+                        else:
+                            stall_steps += 1
+                    else:
+                        last_dist = dist_m
+
+                stalled = stall_steps >= CLAIM_STALL_STEPS
+                if stalled or walk_steps >= max_walk_steps:
+                    if recoveries >= CLAIM_MAX_RECOVERY_CYCLES:
+                        self.log_info(
+                            f"沙漏逼近停止（stalled={stalled}, walk_steps={walk_steps}）：{last_diag}")
+                        break
+                    recoveries += 1
+                    self._recover_claim_approach(step_sec, stalled=stalled, recoveries=recoveries)
+                    align_turns = 0
+                    walk_steps = 0
+                    stall_steps = 0
+                    last_dist = None
+                    walking = False
                     continue
-                if walk_phase == "w":
-                    walk_phase = "s"
-                    walk_done = 0
-                    continue
-                if walk_phase == "s" and walk_done < max_steps:
-                    self._step_key("s", step_sec)
-                    walk_done += 1
-                    continue
+
+                prev_dist = dist_m
+                self._step_key("w", step_sec)
+                walk_steps += 1
+                total_walks += 1
+                walking = True
+                if total_walks == 1 or total_walks % 4 == 0 or (
+                    prev_dist is not None and last_dist == prev_dist and stall_steps > 0
+                ):
+                    self.log_info(
+                        f"沙漏逼近 W #{total_walks}（本轮 {walk_steps}/{max_walk_steps}，"
+                        f"停滞 {stall_steps}/{CLAIM_STALL_STEPS}）：{last_diag}")
+                continue
+
+            # state == "none"
+            if walking and lost_frames == 0:
+                # 刚靠近时标记可能短暂超出视锥或贴脸，先等一帧确认提示是否弹出
+                lost_frames += 1
+                self._safe_sleep(CLAIM_LOST_SETTLE_SEC)
+                continue
+            if walking and lost_frames == 1 and recoveries < CLAIM_MAX_RECOVERY_CYCLES:
+                lost_frames += 1
+                recoveries += 1
+                self._recover_claim_approach(step_sec, stalled=False, recoveries=recoveries)
+                align_turns = 0
+                walk_steps = 0
+                stall_steps = 0
+                last_dist = None
+                walking = False
+                continue
+
+            walking = False
+            if scan_turns >= max_scan_turns:
                 break
-            # state == "none"：重新进入转镜头扫描
-            walk_phase = None
-            if turns >= max_turns:
-                break
-            self._turn_camera_step(turn_px)
-            turns += 1
+            dx = last_scan_dir * turn_px
+            self._turn_camera_step(dx)
+            scan_turns += 1
+            total_turns += 1
+            if scan_turns == 1 or scan_turns % 6 == 0:
+                self.log_info(
+                    f"沙漏扫描({scan_turns}/{max_scan_turns}): dx={dx}, "
+                    f"耗时 {time.time() - started:.1f}s")
+
         self._fail_with_evidence(
-            f"第 {run_index} 轮回到主世界后，原地转向 {turns} 步、行走 {walk_done} 步仍未识别到"
-            f"「{CLAIM_PROMPT_TEXT}」交互提示（副本进度：{self._dungeon_progress_text()}）；"
+            f"第 {run_index} 轮回到主世界后，原地转向 {total_turns} 步、行走 {total_walks} 步仍未识别到"
+            f"「{prompt_text}」交互提示（最后定位：{last_diag}；"
+            f"副本进度：{self._dungeon_progress_text()}）；"
             "未发送领奖输入",
             "training_claim_prompt_not_found")
 

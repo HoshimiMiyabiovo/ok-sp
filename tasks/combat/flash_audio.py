@@ -32,14 +32,14 @@ Windows 上通过 ``ActivateAudioInterfaceAsync`` + ``AUDIOCLIENT_ACTIVATION_PAR
 - ``stop()`` 幂等且 join 限时；``reset_cooldown()`` 清空冷却/去重锁存；``reset()`` 同时清事件队列。
 
 离线测试见 ``tests/test_flash_audio.py``（不打开真实音频设备、不启动游戏）。本模块只做音频
-采集与判定，不发送任何游戏输入。接入 ``BaseCombatTask`` 的建议：
-- 在任务初始化时按配置构造 ``FlashAudioMonitor(templates={"yellow": 黄WAV, "red": 红WAV},
-  process_name="SilverPalaceClient-Win64-Shipping.exe", ...)``；
-- 进入战斗回合前 ``start()``（失败仅记录 ``available``/``reason`` 并继续走视觉闪光判定），
-  回合结束/异常在 ``finally`` 里 ``stop()``；
-- 主循环与 ``combat_sleep`` 里调用 ``poll_nowait()``：``yellow`` → ``send_action_key('parry')``、
-  ``red`` → ``send_action_key('dodge')``（走输入守卫，未知 kind 如 ``'cue'`` 忽略）；
-- 与现有 ``CombatFlashDetector`` 视觉判定并行，谁先命中谁按键，按键冷却避免重复触发。
+采集与判定，不发送任何游戏输入。当前在 ``BaseCombatTask`` 中的接入方式：
+- ``run_combat_round()`` 入口由 ``_start_flash_audio()`` 按需构造并启动 ``FlashAudioMonitor``
+  （16kHz / window=0.16s / hop=0.02s / threshold=0.45 / bandpass=(1500,6000) / 17 档 pitch_ratios /
+  ``spectral_fallback=False``；模板默认 ``assets/sounds/flash_yellow.wav`` 与 ``flash_red.wav``），
+  失败仅告警一次并继续走视觉闪光判定，回合结束/异常在 ``finally`` 里 ``stop()``；
+- 主循环与 ``combat_sleep`` 里通过 ``poll_flash()`` 并行消费音频队列与视觉检测：
+  ``yellow`` → ``parry``、``red`` → ``dodge``（走输入守卫，未知 kind 如 ``'cue'`` 忽略），
+  视觉与声音共用 ``Flash Action Cooldown``（0.35s）防止重复按键。
 """
 
 from __future__ import annotations
@@ -689,7 +689,7 @@ class AudioCueDetector:
     每 hop 评估一次；冷却与去重按音频时间轴（累计样本数/采样率）计算，离线喂数据也确定。
     ``bandpass`` 与 ``pitch_ratios`` 均为可选参数：白银之城实测黄/红提示音均带 ±2%~3% 随机
     变调（Wwise/UE RandomPitch），开启带通 (1500, 6000) 与 pitch_ratios 变体库可把召回从
-    ~5% 提升到 84%~97% 且保持跨视频零串色；未传入时保持原样全频单模板 NCC。
+    ~5% 提升到黄 75.3% / 红 97.0%（5 段录像流式验证，跨色误报 0）；未传入时保持原样全频单模板 NCC。
     非线程安全：单线程调用；FlashAudioMonitor 内部用锁串行化访问。
     """
 
@@ -1493,7 +1493,7 @@ def resolve_target_pid(
     """解析目标 PID：显式 ``pid`` > ``hwnd`` > ``process_name`` > 当前前台窗口。
 
     ``exe_path_prefix`` 只在按 ``process_name`` 匹配时做同名进程消歧：只接受可执行文件位于
-    该目录前缀下的进程（例如全局设置页「Install Root」）；取不到 exe 路径的进程按不匹配处理。
+    该目录前缀下的进程（例如全局设置页「游戏安装」的「游戏安装目录」）；取不到 exe 路径的进程按不匹配处理。
     """
     if pid is not None:
         value = int(pid)
@@ -2048,9 +2048,9 @@ class FlashAudioMonitor:
 
     典型用法：
         monitor = FlashAudioMonitor(
-            templates={"yellow": "assets/sounds/yellow.wav", "red": "assets/sounds/red.wav"},
+            templates={"yellow": "assets/sounds/flash_yellow.wav", "red": "assets/sounds/flash_red.wav"},
             process_name="SilverPalaceClient-Win64-Shipping.exe",
-            threshold=0.55,
+            threshold=0.45,
         )
         monitor.start()  # 内部解析 PID、起后台线程；失败返回 False 并给出 status/error
         hits = monitor.poll_nowait()  # 自上次调用以来命中的 kind 列表

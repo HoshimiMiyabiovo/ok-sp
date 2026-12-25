@@ -663,7 +663,8 @@ class TrainingSessionTest(unittest.TestCase):
         cfg = TRAINING_SESSION_DEFAULT_CONFIG
         self.assertEqual(set(TRAINING_SESSION_CONFIG_DESCRIPTION), set(cfg))
         for key in ("Training Category", "Training Dungeon", "Training Difficulty",
-                    "Training Multiplier", "Training Max Runs", "Training Stamina Budget",
+                    "Training Multiplier", "Training Drain All", "Training Max Runs",
+                    "Training Stamina Budget",
                     "Training Reserve Stamina", "Training Queue", "Training Repeat In Place",
                     "Training Max Unlocked Tier", "Training Difficulty Option X",
                     "Weekly Start Text", "Claim Reward Multiplier"):
@@ -938,6 +939,59 @@ class TrainingSessionTest(unittest.TestCase):
         open_tab.assert_called_once()
         select.assert_not_called()
         shot.assert_called_once_with("training_stamina_unreadable")
+
+    def test_drain_all_disables_legacy_and_runs_until_empty(self):
+        task = FakeTrainingTask({
+            "Training Drain All": True,
+            "Training Multiplier": "auto",
+            "Training Max Runs": 1,
+            "Training Stamina Budget": 0,
+        })
+        self.assertFalse(task._is_legacy_training_config())
+        claims = []
+
+        def fake_claim(run_index, repeat=False):
+            ledger = task._training_ledger
+            cost = 60 if run_index <= 2 else 30
+            ledger["spent"] += cost
+            ledger["rounds_claimed"] += 1
+            ledger["expected_stamina"] -= cost
+            claims.append((run_index, cost))
+            return {"run": run_index, "multiplier": 2 if cost == 60 else 1, "cost": cost}
+
+        with mock.patch.object(task, "_open_training_tab") as open_tab, \
+                mock.patch.object(task, "_read_training_scene_stamina",
+                                  side_effect=[(150, 240), (90, 240), (30, 240)]), \
+                mock.patch.object(task, "_select_training_category"), \
+                mock.patch.object(task, "_open_dungeon_entry"), \
+                mock.patch.object(task, "_approach_open_prompt"), \
+                mock.patch.object(task, "_press_open_prompt"), \
+                mock.patch.object(task, "_enter_dungeon") as enter, \
+                mock.patch.object(task, "_wait_training_dungeon_finished", return_value="cleared"), \
+                mock.patch.object(task, "_claim_training_reward", side_effect=fake_claim), \
+                mock.patch.object(task, "_training_return_to_main_world") as back_home:
+            result = task.run_training_session()
+        self.assertFalse(result["legacy"])
+        self.assertFalse(result["skipped"])
+        self.assertTrue(result["plan"]["drain_all"])
+        self.assertEqual(claims, [(1, 60), (2, 60), (3, 30)])
+        self.assertEqual(open_tab.call_count, 3)
+        self.assertEqual(enter.call_count, 3)
+        back_home.assert_called_once()
+
+    def test_drain_all_zero_round_returns_to_main_world_from_training_tab(self):
+        task = FakeTrainingTask({"Training Drain All": True})
+        task.main_world_now = False
+        with mock.patch.object(task, "_open_training_tab") as open_tab, \
+                mock.patch.object(task, "_read_training_scene_stamina", return_value=(20, 240)), \
+                mock.patch.object(task, "_enter_dungeon") as enter, \
+                mock.patch.object(task, "_training_return_to_main_world") as back_home:
+            result = task.run_training_session()
+        open_tab.assert_called_once()
+        enter.assert_not_called()
+        back_home.assert_called_once()
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["rounds"], 0)
 
 
 if __name__ == "__main__":

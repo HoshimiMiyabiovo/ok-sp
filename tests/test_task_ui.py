@@ -96,7 +96,7 @@ class TaskUiMetadataTest(unittest.TestCase):
         )
         self.assertEqual(
             visible_onetime,
-            sorted(["一条龙", "启动游戏", "皇家骑术竞技赛"]),
+            sorted(["一条龙", "历练清体力", "启动游戏", "皇家骑术竞技赛"]),
         )
         visible_trigger = sorted(
             task.name for class_name, task in tasks
@@ -112,7 +112,7 @@ class TaskUiMetadataTest(unittest.TestCase):
         )
         self.assertEqual(hidden, sorted([
             "自动拉起游戏",
-            "待办事项日常", "邮箱领取日常", "城市地产收益", "清体力", "侦探行令收取",
+            "待办事项日常", "邮箱领取日常", "城市地产收益", "侦探行令收取",
             "商城月度采购",
             "当前画面 OCR（只读）", "日常只读巡检",
             "城市地产收益（骨架）", "活动签到（骨架）", "漫游足迹礼盒（骨架）",

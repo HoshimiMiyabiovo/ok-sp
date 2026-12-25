@@ -123,7 +123,7 @@ ACTIVE_BOOST_CONFIG_DESCRIPTION = {
     "Bag Slot Click Height": "点击绿色消耗品格位时方框高度占屏高比例（默认 0.05）",
     "Bag Detail Title Region": "右侧物品详情标题/分类区域比例 x1,y1,x2,y2（参考 (929,91)-(1145,151)@1280x720）",
     "Bag Detail Amount Region": "右侧物品详情数量区域比例 x1,y1,x2,y2（参考 (929,180)-(1026,226)@1280x720）",
-    "Bag Green Hsv Low": "绿色品质底色 HSV 下限 R,G,B（OpenCV H 0..179，默认 57,55,46）",
+    "Bag Green Hsv Low": "绿色品质底色 HSV 下限 H,S,V（OpenCV H 0..179，默认 57,55,46）",
     "Bag Green Hsv High": "绿色品质底色 HSV 上限（默认 86,180,172）",
     "Bag Green Min Pixels": "色带命中绿色像素数下限（默认 285，按帧面积缩放）",
     "Bag Green Strip Max Median": "库存暗条 V 通道中位数上限（默认 76，用于排除空位/背景）",

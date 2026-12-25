@@ -7,10 +7,9 @@
 - 导航/菜单/结算页文案（「城中动向」「万能事务」「咖啡工坊」「快速移动」「F 咖啡工坊」、
   「日常营业」「峰值营业」「开始制作」「理论与实践」「营业完成」「经营评分」「完成订单数量」
   「点击空白处继续」「领取奖励」「跳过并退出」「重新挑战」「退出」「已获得」「营业失败」）
-  以及「跳过并退出」的确认弹窗语义，来自 ok-spa / Els00Qan ok-sp 的公开说明与行为流程参考
-  （只作行为参考，未复制代码/素材）；**这些页面路径在本工程尚未实机取证**（offline/planned），
-  默认关闭（`Run Coffee Workshop=False` / `Claim Coffee Reward=False`），只以 OCR 文案定位按钮，
-  不写猜测坐标。
+  以及「跳过并退出」的确认弹窗语义，参考公开说明与行为流程；**导航与营业菜单页已于 2026-12-24 实机取证**
+  （夹具 coffee_map/prompt/menu.png），**局内制作与结算/领奖路径仍待实机验收**，
+  默认关闭（UI 键 `启用咖啡工坊=False` / `结算处理="跳过不领奖"`，兼容旧英文键），只以 OCR 文案定位按钮。
 - 「F + 文案」交互提示的定位（F 键帽在左、文案在右，画面中下部）沿用本仓库
   `TrainingClaimFlowMixin._interaction_prompt` 的已取证口径。
 """
@@ -57,6 +56,69 @@ SKIP_DIALOG_FORBIDDEN_TOKENS = (
 )
 SKIP_DIALOG_CONFIRM_TEXTS = ("确定", "确认", "跳过", "放弃领取")
 
+# 结算/评分页误选/重做提示文案（未在 ok-sp 实机取证 → offline/planned）
+WRONG_ORDER_TEXTS = ("送错", "制作错误", "配方错误", "订单错误", "重新制作", "倒掉重做", "重做")
+REDO_BUTTON_TEXTS = ("重新制作", "倒掉重做", "重做")
+
+# ---------------------------------------------------------------------------
+# 咖啡分数目标 / 领奖三态 / 牛奶打发模式 / 换单预读 / 送错重做
+# ---------------------------------------------------------------------------
+
+SCORE_TARGET_15000 = "15000"
+SCORE_TARGET_25000 = "25000"
+SCORE_TARGET_MAX = "max"
+VALID_SCORE_TARGETS = (SCORE_TARGET_15000, SCORE_TARGET_25000, SCORE_TARGET_MAX)
+SCORE_TARGET_VALUES = {
+    SCORE_TARGET_15000: 15000,
+    SCORE_TARGET_25000: 25000,
+    SCORE_TARGET_MAX: None,
+}
+SCORE_TARGET_LABELS = {
+    SCORE_TARGET_15000: "15000 分",
+    SCORE_TARGET_25000: "25000 分上限",
+    SCORE_TARGET_MAX: "冲最高分",
+}
+DEFAULT_SCORE_TARGET = SCORE_TARGET_MAX
+# 合理经营评分上限（防 OCR 把时间戳/长数字误解析成评分）
+MAX_VALID_SCORE = 999999
+MAX_VALID_ORDERS = 999
+
+# 领奖三态：跳过并退出 / 领取奖励 / 停在结算页
+CLAIM_MODE_SKIP = "skip"
+CLAIM_MODE_CLAIM = "claim"
+CLAIM_MODE_STAY = "stay"
+VALID_CLAIM_MODES = (CLAIM_MODE_SKIP, CLAIM_MODE_CLAIM, CLAIM_MODE_STAY)
+CLAIM_MODE_LABELS = {
+    CLAIM_MODE_SKIP: "跳过并退出",
+    CLAIM_MODE_CLAIM: "领取奖励",
+    CLAIM_MODE_STAY: "停在结算页",
+}
+DEFAULT_CLAIM_MODE = CLAIM_MODE_SKIP
+
+# 牛奶打发三种策略：精准 / 黄区连打 / 黄区连点+延迟补偿
+MILK_MODE_PRECISE = "precise"
+MILK_MODE_YELLOW_MASH = "yellow_mash"
+MILK_MODE_YELLOW_TAP_COMP = "yellow_tap_comp"
+VALID_MILK_MODES = (MILK_MODE_PRECISE, MILK_MODE_YELLOW_MASH, MILK_MODE_YELLOW_TAP_COMP)
+MILK_MODE_LABELS = {
+    MILK_MODE_PRECISE: "精准",
+    MILK_MODE_YELLOW_MASH: "黄区连打",
+    MILK_MODE_YELLOW_TAP_COMP: "黄区连点+延迟补偿",
+}
+DEFAULT_MILK_MODE = MILK_MODE_PRECISE
+DEFAULT_MILK_MASH_INTERVAL = 0.08
+MIN_MILK_MASH_INTERVAL = 0.03
+MAX_MILK_MASH_INTERVAL = 1.0
+DEFAULT_MILK_LATENCY_MS = 35
+MIN_MILK_LATENCY_MS = 0
+MAX_MILK_LATENCY_MS = 250
+MAX_ARROW_VELOCITY_PX_PER_SEC = 4000.0
+DEFAULT_ORDER_PREREAD = True
+DEFAULT_PREREAD_WINDOW_SECONDS = 2.0
+DEFAULT_REDO_ON_WRONG = True
+DEFAULT_MAX_REDO = 2
+MAX_REDO_LIMIT = 10
+
 # ---------------------------------------------------------------------------
 # 营业模式 / 局数 / 预算
 # ---------------------------------------------------------------------------
@@ -89,7 +151,7 @@ DEFAULT_MARKER_CONFIRM_SECONDS = 1.0
 DEFAULT_SCORE_BLANK_POINT = "0.5,0.77"
 
 COFFEE_DEFAULT_CONFIG = {
-    # 独立任务壳（CoffeeWorkshopFlowTask）的入口开关；默认关闭（offline/planned，未实机取证）
+    # 内部英文兼容开关（独立壳 UI 键为「启用咖啡工坊」，一条龙为「实验性活动项目→咖啡工坊」，默认关闭）
     "Run Coffee Workshop": False,
     "Coffee Mode": DEFAULT_COFFEE_MODE,
     "Max Coffee Rounds": DEFAULT_MAX_ROUNDS,
@@ -109,6 +171,20 @@ COFFEE_DEFAULT_CONFIG = {
     "Coffee Score Blank Point": DEFAULT_SCORE_BLANK_POINT,
     # True=最后一局停在结算页不跳过；False=点「跳过并退出」并回大世界（默认）
     "Coffee Leave At Settlement": False,
+    # 咖啡分数目标：15000 / 25000（上限） / max（冲最高分，默认）
+    "Coffee Score Target": DEFAULT_SCORE_TARGET,
+    # 领奖三态：skip=跳过并退出（默认）/ claim=领取奖励 / stay=停在结算页
+    "Coffee Claim Mode": DEFAULT_CLAIM_MODE,
+    # 牛奶打发策略：precise=精准（默认）/ yellow_mash=黄区连打 / yellow_tap_comp=黄区连点+延迟补偿
+    "Coffee Milk Mode": DEFAULT_MILK_MODE,
+    "Coffee Milk Mash Interval": DEFAULT_MILK_MASH_INTERVAL,
+    "Coffee Milk Latency Ms": DEFAULT_MILK_LATENCY_MS,
+    # 换单动画预读
+    "Coffee Order Preread": DEFAULT_ORDER_PREREAD,
+    "Coffee Preread Window Seconds": DEFAULT_PREREAD_WINDOW_SECONDS,
+    # 送错/误选重做
+    "Coffee Redo On Wrong": DEFAULT_REDO_ON_WRONG,
+    "Coffee Max Redo": DEFAULT_MAX_REDO,
 }
 
 COFFEE_CONFIG_DESCRIPTION = {
@@ -142,7 +218,33 @@ COFFEE_CONFIG_DESCRIPTION = {
         "评分页点「空白处继续」的备用屏幕比例坐标（默认 0.5,0.77，行为参考 720p (640,554)；"
         "优先点击 OCR 识别到的「点击空白处继续」）"),
     "Coffee Leave At Settlement": (
-        "最后一局停在结算页（True，不消掉未领奖励）还是在最后一局点「跳过并退出」并回大世界（False，默认）"),
+        "最后一局停在结算页（True，不消掉未领奖励）还是在最后一局点「跳过并退出」并回大世界（False，默认）"
+        "；兼容旧开关，推荐使用 Coffee Claim Mode 三态"),
+    "Coffee Score Target": (
+        "咖啡分数目标：15000=达到 15000 分后不再继续开新局；25000=达到 25000 分上限后停下；"
+        "max=冲最高分（默认，按 Max Coffee Rounds 跑满并记录最高经营评分）；OCR 评分待实机复核"),
+    "Coffee Claim Mode": (
+        "领奖三态：skip=不领奖跳过并退出（默认）；claim=领取奖励（需 Coffee Claim Budget>0 且走账本核验）；"
+        "stay=最后一局/达标后停在结算页不跳过。兼容旧布尔键 Claim Coffee Reward / Coffee Leave At Settlement"),
+    "Coffee Milk Mode": (
+        "step4 牛奶打发策略：precise=精准单次触发（默认，沿用上游 armed 锁）；"
+        "yellow_mash=黄区连打（箭头在黄/亮区内按连打间隔连按 Space）；"
+        "yellow_tap_comp=黄区连点+延迟补偿（根据箭头速度预测提前量后按 Space）。"
+        "黄区 HSV 与延迟补偿为 offline/planned，待实机校准"),
+    "Coffee Milk Mash Interval": (
+        "牛奶打发黄区连打/连点模式的最小按键间隔秒数（默认 0.08，范围 0.03~1.0）"),
+    "Coffee Milk Latency Ms": (
+        "牛奶打发黄区连点+延迟补偿模式的提前补偿毫秒数（默认 35ms，范围 0~250ms）"),
+    "Coffee Order Preread": (
+        "换单动画预读开关（默认 True）：在上一杯 step3/step4 尾声与 step1 行移除过渡期预读下一行排队订单，"
+        "实帧完整出现时始终优先使用实时识别结果"),
+    "Coffee Preread Window Seconds": (
+        "换单过渡期允许使用下一行预读槽位的时间窗口秒数（默认 2.0，范围 0.5~8.0）"),
+    "Coffee Redo On Wrong": (
+        "送错/误选重做开关（默认 True）：step1/step2 检测到非目标候选项点亮时尝试取消/重做，"
+        "避免直接按 Space 提交错单；遇到唯一 OCR「重做/重新制作/倒掉重做」按钮时按上限重做"),
+    "Coffee Max Redo": (
+        "单杯送错/误选最多重做次数（默认 2，范围 0~10；0=只检测不重做）；超出上限计入失败杯数"),
 }
 
 
@@ -402,31 +504,421 @@ def plan_settlement_action(
     max_rounds,
     claim_enabled,
     leave_at_settlement=False,
+    claim_mode=None,
+    target_reached=False,
 ):
     """结算页下一步动作（纯逻辑，供流程与测试共用）。
 
     - score → score_continue（点空白处继续）
     - claim（待领奖）：
-        * 开启领奖 → claim
-        * 关闭领奖且还有局数 → replay（「重新挑战」）
-        * 关闭领奖且已到最后一局 → stay（停在结算页）或 skip_exit（「跳过并退出」）
-    - receipt（已领奖）：还有局数 → exit_restart（「退出」回营业菜单再开局），否则 exit
-    - failed（营业失败，算一局）：还有局数 → exit_restart，否则 exit
+        * 开启领奖（claim_mode=claim 或 claim_enabled=True）→ claim
+        * 未领奖且还有局数且未达分数目标 → replay（「重新挑战」）
+        * 否则 → stay（停在结算页）或 skip_exit（「跳过并退出」）
+    - receipt（已领奖）：还有局数且未达分数目标 → exit_restart，否则 exit
+    - failed（营业失败，算一局）：还有局数且未达分数目标 → exit_restart，否则 exit
     - 其它 → unknown
     """
 
     page = str(page or "unknown")
     if page == "score":
         return "score_continue"
+    if claim_mode is not None:
+        resolved = normalize_claim_mode(claim_mode)
+        use_claim = bool(resolved == CLAIM_MODE_CLAIM and claim_enabled)
+        stay = resolved == CLAIM_MODE_STAY or (resolved == CLAIM_MODE_CLAIM and not claim_enabled and leave_at_settlement)
+    else:
+        use_claim = bool(claim_enabled)
+        stay = bool(leave_at_settlement)
+    can_continue = rounds_done < max_rounds and not target_reached
     if page == "claim":
-        if claim_enabled:
+        if use_claim:
             return "claim"
-        if rounds_done < max_rounds:
+        if can_continue:
             return "replay"
-        return "stay" if leave_at_settlement else "skip_exit"
+        return "stay" if stay else "skip_exit"
     if page in ("receipt", "failed"):
-        return "exit_restart" if rounds_done < max_rounds else "exit"
+        return "exit_restart" if can_continue else "exit"
     return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# 分数目标 / 领奖三态 / 经营评分 OCR 解析
+# ---------------------------------------------------------------------------
+
+
+def normalize_score_target(value):
+    """归一化咖啡分数目标：15000 / 25000 / max（冲最高分）。"""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = int(value)
+        if number == 15000:
+            return SCORE_TARGET_15000
+        if number == 25000:
+            return SCORE_TARGET_25000
+        return SCORE_TARGET_MAX
+    raw = normalize_text(value).lower()
+    if raw in (SCORE_TARGET_15000, "15000分", "1.5w", "1.5万", "保底", "达标"):
+        return SCORE_TARGET_15000
+    if raw in (SCORE_TARGET_25000, "25000分", "25000上限", "25000分上限", "2.5w", "2.5万", "上限"):
+        return SCORE_TARGET_25000
+    return SCORE_TARGET_MAX
+
+
+def score_target_limit(target):
+    """返回目标分数整数值；max（冲最高分）返回 None。"""
+
+    return SCORE_TARGET_VALUES.get(normalize_score_target(target), None)
+
+
+def score_target_label(target):
+    return SCORE_TARGET_LABELS.get(normalize_score_target(target), SCORE_TARGET_LABELS[SCORE_TARGET_MAX])
+
+
+def score_reached_target(score, target):
+    """是否已达到配置的分数目标；score 为 None 或 target=max 时返回 False。"""
+
+    if score is None:
+        return False
+    limit = score_target_limit(target)
+    if limit is None:
+        return False
+    try:
+        return int(score) >= int(limit)
+    except (TypeError, ValueError):
+        return False
+
+
+def _parse_int_token(text):
+    """从单个文本里提取纯整数（允许逗号分隔）；非数字或越界返回 None。"""
+
+    clean = normalize_text(text).replace(",", "").replace("，", "")
+    match = re.fullmatch(r"(\d{1,7})(?:分|杯|单)?", clean)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _parse_labeled_number(texts, label, max_value):
+    """从 OCR 文本序列里读取 `label` 对应的数值（支持同行与相邻下一项；冲突返回 None）。"""
+
+    if not texts:
+        return None
+    label_norm = normalize_text(label)
+    items = [normalize_text(item) for item in texts]
+    readings = set()
+    for index, text in enumerate(items):
+        if label_norm not in text:
+            continue
+        after = text.split(label_norm, 1)[1].lstrip(":： ")
+        if "/" in after:
+            continue
+        match = re.match(r"([\d,，]{1,9})(?!\d)", after)
+        if match:
+            value = int(match.group(1).replace(",", "").replace("，", ""))
+            if 0 <= value <= max_value:
+                readings.add(value)
+                continue
+        if after == "" and index + 1 < len(items):
+            next_value = _parse_int_token(items[index + 1])
+            if next_value is not None and 0 <= next_value <= max_value:
+                readings.add(next_value)
+    if len(readings) != 1:
+        return None
+    return readings.pop()
+
+
+def _parse_labeled_number_from_boxes(boxes, label, max_value):
+    """同行 OCR 框定位：标签右侧最近且水平对齐的纯数字框（无或冲突返回 None）。"""
+
+    if not boxes:
+        return None
+    label_boxes = find_boxes(boxes, label, exact=False)
+    if len(label_boxes) != 1:
+        return None
+    anchor = label_boxes[0]
+    if not hasattr(anchor, "x") or not hasattr(anchor, "y"):
+        return None
+    a_cx, a_cy = box_center(anchor)
+    a_right = anchor.x + anchor.width
+    candidates = []
+    for box in boxes:
+        if box is anchor or not hasattr(box, "x") or not hasattr(box, "y"):
+            continue
+        value = _parse_int_token(box_text(box))
+        if value is None or not (0 <= value <= max_value):
+            continue
+        cx, cy = box_center(box)
+        if cx <= a_right:
+            continue
+        row_tol = max(24.0, float(anchor.height) * 1.2)
+        if abs(cy - a_cy) > row_tol:
+            continue
+        candidates.append((box.x - a_right, value))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    # 若最近的与次近的距离几乎相同且数值不同，判为歧义返回 None
+    if len(candidates) >= 2 and candidates[1][0] - candidates[0][0] <= 10.0 and candidates[1][1] != candidates[0][1]:
+        return None
+    return candidates[0][1]
+
+
+def parse_business_score(texts, boxes=None):
+    """读取评分页「经营评分」数值（0~999999）；缺失/冲突返回 None。"""
+
+    score = _parse_labeled_number(texts, SETTLEMENT_SCORE_LABEL, MAX_VALID_SCORE)
+    if score is not None:
+        return score
+    return _parse_labeled_number_from_boxes(boxes, SETTLEMENT_SCORE_LABEL, MAX_VALID_SCORE)
+
+
+def parse_completed_orders(texts, boxes=None):
+    """读取评分页「完成订单数量」数值（0~999）；缺失/冲突返回 None。"""
+
+    count = _parse_labeled_number(texts, SETTLEMENT_SCORE_ORDERS, MAX_VALID_ORDERS)
+    if count is not None:
+        return count
+    return _parse_labeled_number_from_boxes(boxes, SETTLEMENT_SCORE_ORDERS, MAX_VALID_ORDERS)
+
+
+def normalize_claim_mode(value):
+    """归一化领奖三态：skip / claim / stay。"""
+
+    raw = normalize_text(value).lower()
+    if raw in (CLAIM_MODE_CLAIM, "领奖", "领取", "领取奖励"):
+        return CLAIM_MODE_CLAIM
+    if raw in (CLAIM_MODE_STAY, "停在结算页", "停留", "保留", "暂停", "pause", "keep"):
+        return CLAIM_MODE_STAY
+    return CLAIM_MODE_SKIP
+
+
+def claim_mode_label(mode):
+    return CLAIM_MODE_LABELS.get(normalize_claim_mode(mode), CLAIM_MODE_LABELS[CLAIM_MODE_SKIP])
+
+
+def resolve_claim_mode(claim_mode_raw=None, claim_reward_bool=False, leave_at_settlement_bool=False):
+    """合并三态配置与旧布尔键（向后兼容 Claim Coffee Reward / Coffee Leave At Settlement）。"""
+
+    raw = normalize_text(claim_mode_raw).lower()
+    if raw in (CLAIM_MODE_CLAIM, "领奖", "领取", "领取奖励"):
+        return CLAIM_MODE_CLAIM
+    if raw in (CLAIM_MODE_STAY, "停在结算页", "停留", "保留", "暂停", "pause", "keep"):
+        return CLAIM_MODE_STAY
+    if claim_reward_bool:
+        return CLAIM_MODE_CLAIM
+    if leave_at_settlement_bool:
+        return CLAIM_MODE_STAY
+    return CLAIM_MODE_SKIP
+
+
+# ---------------------------------------------------------------------------
+# 牛奶打发：精准 / 黄区连打 / 黄区连点 + 延迟补偿
+# ---------------------------------------------------------------------------
+
+
+def normalize_milk_mode(value):
+    """归一化牛奶打发模式：precise / yellow_mash / yellow_tap_comp。"""
+
+    raw = normalize_text(value).lower()
+    if raw in (MILK_MODE_YELLOW_MASH, "黄区连打", "连打", "mash"):
+        return MILK_MODE_YELLOW_MASH
+    if raw in (
+        MILK_MODE_YELLOW_TAP_COMP,
+        "黄区连点+延迟补偿",
+        "黄区连点",
+        "延迟补偿",
+        "tap_comp",
+        "comp",
+    ):
+        return MILK_MODE_YELLOW_TAP_COMP
+    return MILK_MODE_PRECISE
+
+
+def milk_mode_label(mode):
+    return MILK_MODE_LABELS.get(normalize_milk_mode(mode), MILK_MODE_LABELS[MILK_MODE_PRECISE])
+
+
+def clamp_milk_mash_interval(value, default=DEFAULT_MILK_MASH_INTERVAL):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_MILK_MASH_INTERVAL, min(MAX_MILK_MASH_INTERVAL, number))
+
+
+def clamp_milk_latency_seconds(ms_value, default_ms=DEFAULT_MILK_LATENCY_MS):
+    try:
+        number = float(ms_value)
+    except (TypeError, ValueError):
+        number = float(default_ms)
+    clamped_ms = max(MIN_MILK_LATENCY_MS, min(MAX_MILK_LATENCY_MS, number))
+    return clamped_ms / 1000.0
+
+
+def clamp_preread_window(value, default=DEFAULT_PREREAD_WINDOW_SECONDS):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.5, min(8.0, number))
+
+
+def clamp_max_redo(value, default=DEFAULT_MAX_REDO):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(MAX_REDO_LIMIT, number))
+
+
+def estimate_arrow_velocity(history, max_age_seconds=0.35):
+    """根据 (timestamp, arrow_y) 历史估计箭头竖直速度（px/s），抑制单帧跳变。"""
+
+    if not history or len(history) < 2:
+        return 0.0
+    latest_t, latest_y = history[-1]
+    samples = [
+        (float(t), float(y))
+        for t, y in history
+        if latest_t - float(t) <= max_age_seconds and latest_t >= float(t)
+    ]
+    if len(samples) < 2:
+        return 0.0
+    first_t, first_y = samples[0]
+    dt = float(latest_t) - first_t
+    if dt < 0.01:
+        return 0.0
+    velocity = (float(latest_y) - first_y) / dt
+    if abs(velocity) > MAX_ARROW_VELOCITY_PX_PER_SEC:
+        return MAX_ARROW_VELOCITY_PX_PER_SEC if velocity > 0 else -MAX_ARROW_VELOCITY_PX_PER_SEC
+    return velocity
+
+
+def predict_arrow_y(arrow_y, velocity, latency_seconds):
+    """按速度与延迟补偿预测未来箭头 y 坐标。"""
+
+    if arrow_y is None:
+        return None
+    if latency_seconds <= 0.0:
+        return float(arrow_y)
+    return float(arrow_y) + float(velocity) * float(latency_seconds)
+
+
+def decide_milk_press(
+    *,
+    mode,
+    arrow_y,
+    target_range,
+    margin,
+    armed,
+    pressed_target_center,
+    target_change_pixels,
+    now,
+    last_press_time,
+    min_interval,
+    mash_interval=DEFAULT_MILK_MASH_INTERVAL,
+    velocity=0.0,
+    latency_seconds=0.0,
+):
+    """step4 牛奶打发按键决策：返回 (should_press, next_armed, predicted_y, reason)。"""
+
+    resolved_mode = normalize_milk_mode(mode)
+    target_start, target_end = target_range
+    target_center = (target_start + target_end) // 2
+    low = target_start - margin
+    high = target_end + margin
+    inside_now = low <= arrow_y <= high
+    predicted_y = float(arrow_y)
+    if resolved_mode == MILK_MODE_PRECISE:
+        next_armed = armed
+        if not inside_now:
+            next_armed = True
+        if (
+            pressed_target_center is not None
+            and abs(target_center - pressed_target_center) >= target_change_pixels
+        ):
+            next_armed = True
+        should_press = bool(
+            next_armed and inside_now and (now - last_press_time >= min_interval)
+        )
+        return should_press, (False if should_press else next_armed), predicted_y, "precise"
+
+    if resolved_mode == MILK_MODE_YELLOW_MASH:
+        should_press = bool(inside_now and (now - last_press_time >= mash_interval))
+        return should_press, True, predicted_y, "yellow_mash"
+
+    # yellow_tap_comp：当前帧或延迟补偿预测帧进入黄区即触发连点
+    predicted_y = predict_arrow_y(arrow_y, velocity, latency_seconds)
+    inside_pred = predicted_y is not None and (low <= predicted_y <= high)
+    in_window = inside_now or inside_pred
+    should_press = bool(in_window and (now - last_press_time >= mash_interval))
+    reason = "yellow_tap_comp_pred" if (inside_pred and not inside_now) else "yellow_tap_comp"
+    return should_press, True, predicted_y, reason
+
+
+# ---------------------------------------------------------------------------
+# 送错重做 / 失败杯数统计
+# ---------------------------------------------------------------------------
+
+
+def unexpected_lit_candidates(observation):
+    """找出「选中标记已点亮但不在本步目标匹配列表内」的候选项（误选检测）。
+
+    仅在 target_matches 非空且 marker_states 非空时判定，避免过渡空帧误报。
+    """
+
+    matches = tuple(getattr(observation, "target_matches", ()) or ())
+    states = tuple(getattr(observation, "marker_states", ()) or ())
+    step = getattr(observation, "step", None)
+    candidates = tuple(getattr(step, "candidates", ()) or ())
+    if not matches or not states:
+        return ()
+    expected = {match.candidate_index for match in matches}
+    unexpected = []
+    for index, is_lit in enumerate(states):
+        if is_lit and index not in expected and index < len(candidates):
+            unexpected.append((index, candidates[index]))
+    return tuple(unexpected)
+
+
+def has_wrong_order_signal(texts):
+    """OCR 是否出现送错/制作错误/重做信号（排除营业失败结算页）。"""
+
+    if not texts or texts_contain(texts, SETTLEMENT_FAILED):
+        return False
+    return any(texts_contain(texts, token) for token in WRONG_ORDER_TEXTS)
+
+
+def find_redo_button(boxes):
+    """查找唯一的重做按钮 OCR 框（重新制作 / 倒掉重做 / 重做）；0 或 >1 个返回 None。"""
+
+    if not boxes:
+        return None
+    for token in REDO_BUTTON_TEXTS:
+        matches = find_boxes(boxes, token, exact=True)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return None
+    return None
+
+
+def summarize_cup_stats(*, cups_attempted, cups_failed, cups_redone=0, orders_completed_ocr=None):
+    """汇总杯数统计；若有 OCR 完成订单数则优先采用。"""
+
+    attempted = max(0, int(cups_attempted or 0))
+    failed = max(0, int(cups_failed or 0))
+    redone = max(0, int(cups_redone or 0))
+    if orders_completed_ocr is not None:
+        succeeded = max(0, int(orders_completed_ocr))
+    else:
+        succeeded = max(0, attempted - failed)
+    return {
+        "cups_attempted": attempted,
+        "cups_failed": failed,
+        "cups_redone": redone,
+        "cups_succeeded": succeeded,
+    }
 
 
 def unselected_matches(observation):

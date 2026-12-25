@@ -1,72 +1,43 @@
-"""白银之城「一条龙」：启动时检测商城月度采购，再按顺序完成 待办领取 → 邮箱领取 → 城市地产 →
-清体力进本/战斗/领奖 → 侦探行令。
+"""白银之城「一条龙」：启动时检测商城月度采购，再按顺序完成日常、历练、侦探行令与可选活动。
 
 背景（2026-12-18）：ok-sp 此前只有分散的 `TodoDailyTask` / `MailDailyTask` / `StaminaTask`
-与 trigger 型的 `AutoCombatTask`，没有整合的一条龙任务；而 ok-script 的 onetime 任务在
-`run()` 阻塞期间不会调度 trigger 任务，所以在临时驱动里串起任务后自动战斗无法在副本内展开。
-本任务把已实机跑通的日常流程与战斗回合整合到同一个 `run()` 里：
+与 trigger 型的 `AutoCombatTask`；而 ok-script 的 onetime 任务在 `run()` 阻塞期间不会调度
+trigger 任务，所以本任务把日常流程与副本内 `BaseCombatTask.run_combat_round()` 整合到同一个 `run()` 里：
 
-0. 商城月度采购检测（复用 `MallFlowMixin`，受 `Run Mall Monthly` 开关控制，默认开，
-   2026-12-20 晚使用者要求「放在启动一条龙的时候检测执行」）：主世界确认后先读
-   `configs/mall-monthly-state.json` 的 `purchased_month`；等于当前系统月份就只打日志跳过
-   （不打开商城、不点击）；否则走 ESC 商城 → 思绪兑换 → 思维砂砾 → 只买满审视弹/解谜弹 →
-   回主世界，成功后写入当前月份；失败不写月份，下次一条龙重试；
-1. 待办事项领取（复用 `TodoDailyFlowMixin`）：主世界 → ESC → 待办事项 → 城中漫游 → 领取；
-2. 邮箱领取（复用 `MailClaimMixin`，受 `Claim Mail` 开关控制）：ESC → 邮件图标 →「领取全部」；
-3. 城市地产收益（复用 `EstateFlowMixin`，受 `Run Estate` 开关控制，2026-12-19 实机接入）：
-   ESC → 菜单「地产」→ 读余额/可领取/速率/冷却/里程碑 → 可领取时点「当前可领取/已达上限」
-   → 核对余额增量与冷却回执 → ESC 回主世界；冷却中/里程碑就绪时只跳过不点；
-4. 清体力（复用 `StaminaFlowMixin` + `TrainingClaimFlowMixin` + `BaseCombatTask.run_combat_round`）：
-   主世界 → 待办 → 历练 → 日常筹备 → 实战锻炼「前往」→ 快速移动 → F 开启历练 →
-   进入历练 → 副本内自动战斗（与 `AutoCombatTask` 同一套队伍识别/切人/闪光/E/Q/F 逻辑）→
-   等副本结束回到主世界 → 回沙漏「F 领取奖励」→ 弹窗选档（默认 x1 消耗 30 精力）→
-   核验「历练成功」结算页与「消耗：N」→ 点「退出历练」回主世界；可配置
-   `Max Dungeon Runs` 连续多轮（每轮都走原传送链路，不点未取证的「再来一次」）；
-5. 侦探行令收取（复用 `DetectivePassFlowMixin`，2026-12-19 按使用者要求排在最后）：
-   ESC → 侦探行令 → 顶部中间页签「纪事」→「一键收取」→ 点回「行录」→「一键收取」；
-   当日记事的任务项要靠日常做完才可领（登录/消耗精力/盘币/施放技能），所以必须在
-   待办/邮箱/城市地产/清体力之后；刚领到的任务经验会推行令等级，「行录」的等级奖励正好接着收；
+默认开启的主链路（均已中文化为中文开关，兼容旧英文键）：
+0. 商城月度采购（`商城月度采购` / 旧 `Run Mall Monthly`，默认开）：主世界确认后先读
+   `configs/mall-monthly-state.json` 的 `purchased_month`；当月已购跳过不打开商城，
+   未购则走 ESC 商城 → 思绪兑换 → 思维砂砾 → 只买满审视弹/解谜弹并写入月份；
+1. 待办事项（`待办事项` / 旧 `Run Todo Daily`，默认开）：ESC → 待办事项 → 城中漫游 → 领取；
+2. 邮箱领取（`邮箱领取` / 旧 `Claim Mail`，默认开）：ESC → 邮件图标 →「领取全部」；
+3. 城市地产收益（`城市地产收益` / 旧 `Run Estate`，默认开）：ESC →「地产」→ 领取并核验余额与冷却；
+4. 历练清体力（`历练清体力` / 旧 `Run Stamina`，默认开）：读取 `StaminaTask`（历练配置）与
+   `AutoCombatTask`（自动战斗配置），默认旧配置（非周本、单倍、1 场、无预算/预留/队列/清空/续战）
+   走旧循环，启用增强参数时走 `TrainingFlowMixin.run_training_session()`；每轮通关回主世界后由
+   `TrainingClaimFlowMixin` 回沙漏按 F「领取奖励」并核验「历练成功」+「消耗：N」；
+5. 侦探行令（`侦探行令` / 旧 `Run Detective Pass`，默认开，排在所有日常之后）：ESC → 侦探行令 →
+   「纪事」一键收取（含周经验上限守卫）→「行录」一键收取；
 6. 收尾再次确认主世界。
 
-任务页口径（2026-12-19，2026-12-20 晚起）：本任务是任务页唯一的日常入口；上面步骤分别是配置页里的
-`Run Mall Monthly`（最前，默认开；一条龙启动时检测本月是否已购）/ `Run Todo Daily` / `Claim Mail` /
-`Run Estate` / `Run Stamina` / `Run Detective Pass` 开关（默认全开），
-五个独立任务壳（TodoDailyTask / MailDailyTask / EstateDailyTask / StaminaTask / DetectivePassDailyTask）
-只在离线测试/隔离调试时保留，任务页默认隐藏（visible=False）。
+任务页与主从配置口径（`tasks/ui_config.py`）：
+- `OneDragonTask` 配置页仅暴露 6 项默认开启的中文布尔开关 + 2 项默认空的多选列表
+  （`实验性日常项目`：`漫游足迹礼盒`/`活动签到`/`一键派遣`/`阶段计划`/`补活跃`；
+  `实验性活动项目`：`咖啡工坊`/`红藤秘弈`/`希尔伯特旅馆`），历练/自动战斗/活动细项由各自任务配置承载。
+- 任务页手动区当前可见 4 项：`一条龙`、`历练清体力`（`StaminaTask`，供配置副本与倍率）、
+  `启动游戏`、`皇家骑术竞技赛`；其余子流程壳（`TodoDailyTask`/`MailDailyTask`/
+  `EstateDailyTask`/`DetectivePassDailyTask`/`MallMonthlyTask` 及 2026-12-21 新增子流程壳）默认隐藏。
 
 边界（与既有取证口径一致，不猜按钮）：
-- 进入副本的「进入历练」写 `ActionJournal`（沿用 StaminaFlowMixin），待办/邮箱/城市地产/侦探行令
-  的收取同样走账本；
-- 通关后回主世界必须去沙漏处按 F「领取奖励」并选 30/60 精力才扣体力（2026-12-20 使用者截图
-   取证：主世界沙漏标记 6m/3m →「F 领取奖励」→「领取奖励」弹窗 x1 消耗 x30 / x2 消耗 x60
-   →「历练成功」结算页「消耗：30」、「退出历练」/「再来一次」）；流程见 `tasks/training_claim.py`，
-   领奖点击前写账本、核对「消耗：N」= 所选档位消耗；**不点「再来一次」**（消耗/语义未取证）；
-- 副本内只读 OCR「击败所有敌人：N/10」与倒计时写日志；回世界后只看到「开启历练」= 未通关，
-   如实失败、不发送领奖输入；
-- 2026-12-20 使用者确认「复苏」不消耗任何道具并授权直接点击（同日一次性取证：点后 ≤3s 回主世界、
-  无弹窗/无可见消耗提示）。副本内出现「战斗失败」结算页（顶部标题 + 下方「复苏」按钮，ESC 无效）
-  时识别两者后直接点击「复苏」并等待回主世界；不写 ActionJournal（无消耗）、本轮不领奖，继续
-  后续配置轮次/步骤。失败标题在但按钮识别不到、或点击后超时未回主世界，仍截图 + 全量 OCR 如实失败；
-  文案默认「战斗失败」/「复苏」，可用 `Failure Page Text` / `Revive Button Text` 改；
-- 自动战斗沿用 `BaseCombatTask` 的当前口径（E/Q 按 `Assumed Actions` 盲发、F 处决识别到提示才按、红黄闪光轮询、
-  入战滞回/头像槽位记忆/切人失败冷却回退），读屏校准后再升级。
-
-2026-12-21 参考其他 ok-sp 项目补齐的功能（全部默认关闭、离线/合成帧验证，未实机取证）：
-- 日常：漫游足迹礼盒（Run Roam Gifts）/活动签到（Run Sign In）/一键派遣（Run Estate Dispatch）/
-  阶段计划（Run Stage Plan）/补活跃（Run Active Boost；峰值咖啡回调走现有咖啡流程）/邮件「领取全部」
-  亮灰多状态（Verify Mail Button State，默认关）/侦探行令周经验上限守卫（Pass Weekly Cap Guard，默认开）；
-  启动阶段一键登录/小月卡在 LauncherTask（EntryFlowMixin，`启用一键登录`/`自动领取小月卡` 默认关）。
-- 历练增强（TrainingFlowMixin + training_plan）：自选分类/副本/难度、预算/倍率/预留、多场续战、
-  队列、周本重案回顾；旧配置（分类/副本/难度等全默认且无队列）仍走已验证的 `Max Dungeon Runs` 链路。
-- 活动：咖啡工坊（Run Coffee Workshop，MIT sp-auto-coffee 识别核心）、红藤秘弈（Run Vine Gambit，
-  MIT silverpalace-auto 策略移植）、希尔伯特旅馆（`启用希尔伯特旅馆`）、皇家骑术竞技赛
-  （独立任务 RoyalRaceFlowTask，无入口导航，需手动到赛前页；默认开关关）。
-- 常驻触发：自动推进剧情（QuestFlowTask）/自动收集线索（CluesFlowTask）注册在 trigger_tasks，
-  任务页触发区可见但默认 _enabled=False。
-- 基础设施：每步 `_step_resilient`（普通异常 5 秒重试、连续 5 次暂停 + 通知）；诊断包 CLI
-  `tools/export_diagnostics.py`；预览/保存截图左下 UID 马赛克（config.screenshot_processor）。
-- 所有页面坐标/文案来自参考实现/文档，未经本工程实机校准：未实机验证前保持默认关闭，按
-  docs/validation.md 的校准顺序补夹具后再启用。
+- 进入副本、通关领奖、待办/邮箱/城市地产/侦探行令/商城采购的领取或消耗动作均走 `ActionJournal`；
+- 通关领奖默认点「退出历练」回主世界（仅当 `StaminaTask` 显式打开「结算直接再来一次」时才走续战分支）；
+- 副本内只读 OCR「击败所有敌人：N/10」与倒计时写日志；回主世界后只看到「开启历练」= 未通关，如实失败；
+- 2026-12-20 使用者确认「复苏」不消耗道具并授权直接点击：识别「战斗失败」标题 + 下方「复苏」按钮后
+  点击并等回主世界，不写 ActionJournal、本轮不领奖，继续后续轮次/步骤（文案默认「战斗失败」/「复苏」，
+  旧英文键 `Failure Page Text` / `Revive Button Text` 仍兼容单测注入）；
+- 副本内自动战斗沿用 `BaseCombatTask` 口径（E/Q 按 `Assumed Actions` 盲发、F 处决提示读屏门控、红黄闪光与提示音）；
+- 每步经 `_step_resilient` 执行（普通异常默认 5 秒重试、连续 5 次失败暂停+通知；重试参数支持旧英文键注入）。
+- 2026-12-21 扩展步骤均默认不勾选（2026-12-24 已对活动签到/漫游足迹/咖啡工坊/红藤秘弈/希尔伯特旅馆
+  做了入口/首阶段实机取证，完整局内与闭环仍待验收，详见 `docs/validation.md`）。
 """
 
 import time
@@ -74,42 +45,36 @@ import time
 from ok import TaskDisabledException
 from ok.util.process import is_admin
 
-from tasks.active_boost import (
-    ACTIVE_BOOST_CONFIG_DESCRIPTION,
-    ACTIVE_BOOST_DEFAULT_CONFIG,
-    ActiveBoostFlowMixin,
-)
-from tasks.coffee_flow import CoffeeFlowMixin
-from tasks.coffee_rules import COFFEE_CONFIG_DESCRIPTION, COFFEE_DEFAULT_CONFIG
-from tasks.combat.base_task import DEFAULT_COMBAT_CONFIG, BaseCombatTask
-from tasks.daily import TODO_DAILY_DEFAULT_CONFIG, TodoDailyFlowMixin
-from tasks.dispatch import DISPATCH_CONFIG_DESCRIPTION, DISPATCH_DEFAULT_CONFIG, DispatchFlowMixin
-from tasks.hotel import HOTEL_CONFIG_DESCRIPTION, HOTEL_DEFAULT_CONFIG, HotelFlowMixin
-from tasks.mail import (
-    MAIL_STATE_CONFIG_DESCRIPTION,
-    MAIL_STATE_DEFAULTS,
-    MailClaimMixin,
-)
-from tasks.roam import ROAM_EXTRA_DEFAULTS, ROAM_EXTRA_DESCRIPTIONS, RoamGiftFlowMixin
-from tasks.signin import SIGNIN_EXTRA_DEFAULTS, SIGNIN_EXTRA_DESCRIPTIONS, SignInFlowMixin
-from tasks.stage_plan import STAGE_PLAN_CONFIG_DESCRIPTION, STAGE_PLAN_DEFAULT_CONFIG, StagePlanFlowMixin
-from tasks.detective_pass import PASS_DEFAULT_CONFIG, DetectivePassFlowMixin
-from tasks.estate import ESTATE_DEFAULT_CONFIG, EstateFlowMixin
-from tasks.mall import MALL_CONFIG_DESCRIPTION, MALL_DEFAULT_CONFIG, MallFlowMixin
-from tasks.resilience import (
-    RESILIENCE_CONFIG_DESCRIPTION,
-    RESILIENCE_DEFAULT_CONFIG,
-    ResilienceMixin,
-)
-from tasks.stamina import STAMINA_DEFAULT_CONFIG, StaminaFlowMixin
-from tasks.training_flow import TRAINING_SESSION_CONFIG_DESCRIPTION, TrainingFlowMixin
-from tasks.vine_flow import VINE_CONFIG_DESCRIPTION, VINE_DEFAULT_CONFIG, VineFlowMixin
+from tasks.active_boost import ActiveBoostFlowMixin
+from tasks.coffee_flow import CoffeeFlowMixin, CoffeeWorkshopFlowTask
+from tasks.combat.auto_combat import AutoCombatTask
+from tasks.combat.base_task import BaseCombatTask
+from tasks.daily import TodoDailyFlowMixin
+from tasks.detective_pass import DetectivePassFlowMixin
+from tasks.dispatch import DispatchFlowMixin
+from tasks.estate import EstateFlowMixin
+from tasks.hotel import HilbertHotelFlowTask, HotelFlowMixin
+from tasks.mail import MailClaimMixin
+from tasks.mall import MallFlowMixin
+from tasks.resilience import ResilienceMixin
+from tasks.roam import RoamGiftFlowMixin
+from tasks.signin import SignInFlowMixin
+from tasks.stage_plan import StagePlanFlowMixin
+from tasks.stamina import StaminaFlowMixin, StaminaTask
 from tasks.task_ui import apply_task_ui
-from tasks.training_claim import (
-    TRAINING_CLAIM_CONFIG_DESCRIPTION,
-    TRAINING_CLAIM_DEFAULT_CONFIG,
-    TrainingClaimFlowMixin,
+from tasks.training_claim import TrainingClaimFlowMixin
+from tasks.training_flow import TrainingFlowMixin
+from tasks.ui_config import (
+    cfg_bool,
+    coffee_config_to_runtime,
+    combat_config_to_runtime,
+    hotel_config_to_runtime,
+    lookup_registered_task,
+    merged_task_config,
+    stamina_config_to_runtime,
+    vine_config_to_runtime,
 )
+from tasks.vine_flow import ScarletGambitFlowTask, VineFlowMixin
 
 # 实机 2026-12-18：副本全员力竭后弹出的失败结算页标题（底部按钮「复苏」，ESC 无效）；
 # 2026-12-20 使用者确认「复苏」不消耗道具并授权直接点击，一次性取证点后 ≤3s 回主世界。
@@ -121,27 +86,50 @@ DEFAULT_REVIVE_RETURN_TIMEOUT = 10
 # 副本结束轮询间隔（不在战斗时检查主世界/失败页/超时的频率）
 DUNGEON_POLL_SEC = 0.5
 
+EXPERIMENTAL_DAILY_OPTIONS = [
+    "漫游足迹礼盒",
+    "活动签到",
+    "一键派遣",
+    "阶段计划",
+    "补活跃",
+]
+EXPERIMENTAL_ACTIVITY_OPTIONS = [
+    "咖啡工坊",
+    "红藤秘弈",
+    "希尔伯特旅馆",
+]
+
 ONEDRAGON_DEFAULT_CONFIG = {
-    "Run Mall Monthly": True,
-    "Run Todo Daily": True,
-    "Claim Mail": True,
-    "Run Estate": True,
-    "Run Stamina": True,
-    "Run Detective Pass": True,
-    "Run Roam Gifts": False,
-    "Run Sign In": False,
-    "Run Estate Dispatch": False,
-    "Run Stage Plan": False,
-    "Run Active Boost": False,
-    "Run Coffee Workshop": False,
-    "Run Vine Gambit": False,
-    "启用希尔伯特旅馆": False,
-    "Max Dungeon Runs": 1,
-    "Fight In Dungeon": True,
-    "Dungeon Timeout": 600,
-    "Failure Page Text": FAILURE_PAGE_TEXT,
-    "Revive Button Text": REVIVE_BUTTON_TEXT,
-    "Revive Return Timeout": DEFAULT_REVIVE_RETURN_TIMEOUT,
+    "商城月度采购": True,
+    "待办事项": True,
+    "邮箱领取": True,
+    "城市地产收益": True,
+    "历练清体力": True,
+    "侦探行令": True,
+    "实验性日常项目": [],
+    "实验性活动项目": [],
+}
+
+ONEDRAGON_CONFIG_DESCRIPTION = {
+    "商城月度采购": "每月 1 号刷新后，自动买满思维砂砾里的审视弹和解谜弹；本月已买会自动跳过",
+    "待办事项": "领取待办事项「城中漫游」的日常奖励",
+    "邮箱领取": "进入邮箱一键领取全部邮件奖励",
+    "城市地产收益": "收取城市地产累计收益（冷却中或里程碑就绪时跳过）",
+    "历练清体力": "按「历练清体力」任务里的副本、倍率与场次打本领奖，战斗参数读取「自动战斗」",
+    "侦探行令": "一键收取侦探行令「纪事」与「行录」奖励（排在日常之后）",
+    "实验性日常项目": "尚未实机校准的扩展日常步骤，默认不勾选",
+    "实验性活动项目": "尚未实机校准的活动步骤，默认不勾选；勾选后按对应任务配置执行",
+}
+
+ONEDRAGON_CONFIG_TYPE = {
+    "实验性日常项目": {
+        "type": "multi_selection",
+        "options": list(EXPERIMENTAL_DAILY_OPTIONS),
+    },
+    "实验性活动项目": {
+        "type": "multi_selection",
+        "options": list(EXPERIMENTAL_ACTIVITY_OPTIONS),
+    },
 }
 
 
@@ -150,115 +138,69 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
                     StagePlanFlowMixin, StaminaFlowMixin, MailClaimMixin, TrainingClaimFlowMixin,
                     TrainingFlowMixin, DetectivePassFlowMixin, CoffeeFlowMixin, VineFlowMixin,
                     HotelFlowMixin, BaseCombatTask):
-    """一条龙：商城月度检测 → 待办领取 → 邮箱 → 城市地产 → 清体力进本 + 自动战斗 + 等回主世界 → 侦探行令 → 收尾确认。"""
+    """一条龙：商城月度检测 → 日常（待办/邮箱/城市地产等）→ 历练清体力（进本+自动战斗+领奖）→ 侦探行令 → 可选实验性活动 → 收尾确认。"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         apply_task_ui(
             self,
             name="一条龙",
-            description="月购→日常→历练→活动（可选）",
+            description="月购→日常→历练→行令",
             icon="bolt",
             group="日常",
         )
-        defaults = {}
-        # 步骤开关排在配置页最前面；子流程默认值随后合并（已有键保持位置）。
-        defaults.update(ONEDRAGON_DEFAULT_CONFIG)
-        defaults.update(MALL_DEFAULT_CONFIG)
-        defaults.update(TODO_DAILY_DEFAULT_CONFIG)
-        defaults.update(MAIL_STATE_DEFAULTS)
-        defaults.update(SIGNIN_EXTRA_DEFAULTS)
-        defaults.update(ROAM_EXTRA_DEFAULTS)
-        defaults.update(STAGE_PLAN_DEFAULT_CONFIG)
-        defaults.update(DISPATCH_DEFAULT_CONFIG)
-        defaults.update(ACTIVE_BOOST_DEFAULT_CONFIG)
-        defaults.update(ESTATE_DEFAULT_CONFIG)
-        defaults.update(STAMINA_DEFAULT_CONFIG)
-        defaults.update(TRAINING_CLAIM_DEFAULT_CONFIG)
-        defaults.update(DEFAULT_COMBAT_CONFIG)
-        defaults.update(PASS_DEFAULT_CONFIG)
-        defaults.update(COFFEE_DEFAULT_CONFIG)
-        defaults.update(VINE_DEFAULT_CONFIG)
-        defaults.update(HOTEL_DEFAULT_CONFIG)
-        defaults.update(RESILIENCE_DEFAULT_CONFIG)
-        self.default_config.update(defaults)
-        self.config_description.update({
-            "Run Mall Monthly": (
-                "一条龙启动时先检测商城月度采购：本月尚未成功采购（configs/mall-monthly-state.json）"
-                "则自动走 ESC 商城 → 思绪兑换 → 思维砂砾 → 只买满审视弹/解谜弹并记录月份；"
-                "本月已采购则直接跳过（不打开商城）；关闭则不执行商城步骤"),
-            "Run Todo Daily": "是否执行待办事项「城中漫游」领取",
-            "Claim Mail": "是否执行邮箱「领取全部」（独立于待办步骤；关闭则跳过邮箱）",
-            "Run Estate": (
-                "是否执行城市地产收益领取（ESC → 地产 → 可领取时点「当前可领取/已达上限」→ "
-                "余额增量/冷却回执核验；冷却中或里程碑就绪时跳过，不点里程碑/计划阶段）"),
-            "Run Stamina": (
-                "是否执行清体力/历练：默认（日常筹备/实战锻炼/单倍/1 场/预算 0/无队列/不续战）走已验证"
-                "旧链路（进本→自动战斗→回沙漏「领取奖励」→核验「历练成功」→退出历练）；配置下方 "
-                "Training 分类/副本/难度/预算/预留/队列等任一项后走增强会话（TrainingFlowMixin."
-                "run_training_session），支持多场、周本与续战（未实机验证处会停下取证）"),
-            "Run Detective Pass": (
-                "是否执行侦探行令收取（ESC → 侦探行令 →「纪事」一键收取 → 「行录」一键收取）；"
-                "当日记事要日常做完才可领，所以排在清体力/补活跃之后"),
-            "Run Coffee Workshop": (
-                "是否执行咖啡工坊自动营业（默认关闭，未实机取证）：ESC 菜单/城中动向/万能事务→咖啡工坊→"
-                "快速移动→F→选模式→开始制作→局内制作→结算；领奖默认关闭，最多局数/模式等见下方 Coffee 配置"),
-            "Run Vine Gambit": (
-                "是否执行红藤秘弈自动闯关（默认关闭，未实机验证）：自动导航到牌桌、逐关挑战/切角色、"
-                "按策略出牌/弃牌/商店购买、末回合只点「结算」、永不点「红藤尽头」；领奖默认关闭"),
-            "启用希尔伯特旅馆": (
-                "是否执行希尔伯特旅馆（默认关闭，未实机验证）：导航/登记入住或续订、自动选卡/过门、"
-                "自动战斗、可选住宿激励领取与退房离店；商店/随机事件/教学停下交还手动"),
-            "Run Roam Gifts": (
-                "是否领取城中漫游左侧 20/40/60/80/100 足迹礼盒（默认关闭，未实机验证；需先在 "
-                "Roam Ready/Checked 文案或模板键里配置亮/已领取识别）"),
-            "Run Sign In": (
-                "是否执行活动签到 7 格领奖（默认关闭，未实机验证；需配置 Sign Entry Texts/Point 入口与 "
-                "Sign Done/Ready/Wait 文案）"),
-            "Run Estate Dispatch": (
-                "是否执行一键派遣（默认关闭，未实机验证：城市地产页领收益 → 协助总览 → 一键协助或选两名"
-                "空闲角色 12 小时；遇「召回」跳过）"),
-            "Run Stage Plan": (
-                "是否执行阶段计划奖励领取（默认关闭，未实机验证：ESC→阶段计划，只领最左可领并核对回执）"),
-            "Run Active Boost": (
-                "是否执行补活跃（默认关闭，未实机验证：活跃<100 且今日精力消耗<150 时至多一局峰值咖啡或"
-                "使用 1 个绿色消耗品；峰值咖啡需咖啡回调可用）"),
-            "Max Dungeon Runs": (
-                "旧配置兼容：单次一条龙连续进同一副本的轮数上限（默认 1；仅在 Training 分类/副本/难度/预算/"
-                "倍率/预留/队列/续战全为默认时生效）。进副本本身不扣精力，每轮通关后回沙漏「领取奖励」时按 "
-                "Claim Reward Multiplier 扣 30 或 60 精力；增强配置改用 Training Max Runs/Stamina Budget"),
-            "Fight In Dungeon": (
-                "副本内是否驱动自动战斗；关闭时只等待副本倒计时结束回主世界（用于只验证流程）"
-            ),
-            "Dungeon Timeout": "单轮副本从进入后到回到主世界的超时秒数（默认 600）",
-            "Failure Page Text": (
-                "副本失败结算页标题 OCR 文案（默认「战斗失败」；需与下方「复苏」按钮同时命中才点击）"
-            ),
-            "Revive Button Text": (
-                "副本失败结算页「复苏」按钮 OCR 文案（默认「复苏」；只点位于失败标题下方的该按钮；"
-                "使用者已确认复苏不消耗道具，直接点击、不写 ActionJournal）"
-            ),
-            "Revive Return Timeout": (
-                "点击「复苏」后等待确认回到主世界的秒数（默认 10；实机一次性取证 ≤3s 回到主世界）"
-            ),
-            **TRAINING_CLAIM_CONFIG_DESCRIPTION,
-            **TRAINING_SESSION_CONFIG_DESCRIPTION,
-            **MALL_CONFIG_DESCRIPTION,
-            **MAIL_STATE_CONFIG_DESCRIPTION,
-            **SIGNIN_EXTRA_DESCRIPTIONS,
-            **ROAM_EXTRA_DESCRIPTIONS,
-            **STAGE_PLAN_CONFIG_DESCRIPTION,
-            **DISPATCH_CONFIG_DESCRIPTION,
-            **ACTIVE_BOOST_CONFIG_DESCRIPTION,
-            **COFFEE_CONFIG_DESCRIPTION,
-            **VINE_CONFIG_DESCRIPTION,
-            **HOTEL_CONFIG_DESCRIPTION,
-            **RESILIENCE_CONFIG_DESCRIPTION,
+        # 一条龙只保留步骤勾选；历练、战斗及活动细项在各自任务卡片中配置，运行时自动读取。
+        self.default_config.update({
+            key: list(value) if isinstance(value, list) else value
+            for key, value in ONEDRAGON_DEFAULT_CONFIG.items()
+        })
+        self.config_description.update(ONEDRAGON_CONFIG_DESCRIPTION)
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({
+            key: dict(spec) for key, spec in ONEDRAGON_CONFIG_TYPE.items()
         })
         # 补活跃的峰值咖啡回调：ActiveBoostFlowMixin 满足阈值时以 (task, plan) 调用。
         self.set_coffee_runner(self._run_peak_coffee_for_boost)
         self._todo_claimed = 0
         self._training_claims = []
+        self._training_revives = []
+
+    # ---------------- 主从配置读取与步骤开关 ----------------
+
+    def _step_enabled(self, chinese_key: str, legacy_key: str, default: bool = True) -> bool:
+        return cfg_bool(self.config, chinese_key, legacy_key, default)
+
+    def _experimental_enabled(self, group_key: str, label: str, legacy_key: str) -> bool:
+        selected = (self.config or {}).get(group_key)
+        if isinstance(selected, (list, tuple, set)):
+            if label in selected:
+                return True
+        return cfg_bool(self.config, legacy_key, None, False)
+
+    def _subtask_runtime_overlay(self, task_class, converter) -> dict:
+        sub = lookup_registered_task(self, task_class)
+        if sub is None:
+            return {}
+        return converter(getattr(sub, "config", None) or {})
+
+    def _stamina_combat_overlays(self):
+        return (
+            self._subtask_runtime_overlay(StaminaTask, stamina_config_to_runtime),
+            self._subtask_runtime_overlay(AutoCombatTask, combat_config_to_runtime),
+        )
+
+    def _coffee_overlay(self):
+        return self._subtask_runtime_overlay(CoffeeWorkshopFlowTask, coffee_config_to_runtime)
+
+    def _vine_overlay(self):
+        return self._subtask_runtime_overlay(ScarletGambitFlowTask, vine_config_to_runtime)
+
+    def _hotel_overlays(self):
+        return (
+            self._subtask_runtime_overlay(HilbertHotelFlowTask, hotel_config_to_runtime),
+            self._subtask_runtime_overlay(AutoCombatTask, combat_config_to_runtime),
+        )
 
     # ---------------- 主流程 ----------------
 
@@ -298,7 +240,7 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
         self._return_to_main_world()
 
     def _step_resilient(self, label, action):
-        """按 Retry Delay Seconds / Max Consecutive Failures 执行步骤：
+        """按弹性重试策略执行步骤（默认 5s 重试、连续 5 次失败暂停，兼容 Retry Delay Seconds / Max Consecutive Failures 注入）：
 
         普通运行时异常等待后重试；连续失败达到上限时暂停 + 托盘通知，并抛
         TaskDisabledException 终止本次一条龙（有意中止/停止/待核验账本错误不重试）。
@@ -319,73 +261,75 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
         self._training_revives = []
 
         summary = []
-        if self._cfg_bool("Run Mall Monthly", True):
+        if self._step_enabled("商城月度采购", "Run Mall Monthly", True):
             self.log_info("一条龙：先检测商城月度采购（本月未购才执行，已购则跳过）")
             summary.append(self._step_resilient("商城月度采购", self._run_mall_monthly_once))
-        if self._cfg_bool("Run Todo Daily", True):
+        if self._step_enabled("待办事项", "Run Todo Daily", True):
             self._step_resilient("待办事项领取", self._run_todo_step)
             summary.append(f"待办领取 {self._todo_claimed} 项")
-        if self._cfg_bool("Run Roam Gifts", False):
+        if self._experimental_enabled("实验性日常项目", "漫游足迹礼盒", "Run Roam Gifts"):
             self.log_info("一条龙：开始城中漫游足迹礼盒（最高亮档，20/40/60/80/100）")
             roam_result = self._step_resilient(
                 "漫游足迹礼盒", lambda: self.run_roam_flow(respect_enable_flag=False))
             summary.append(f"漫游足迹礼盒 {getattr(roam_result, 'note', roam_result)}")
-        if self._cfg_bool("Claim Mail", True):
+        if self._step_enabled("邮箱领取", "Claim Mail", True):
             self.log_info("一条龙：开始邮箱领取（ESC → 邮件图标 →「领取全部」）")
             self._step_resilient("邮箱领取", self._claim_mail_rewards)
             summary.append("邮箱领取完成")
-        if self._cfg_bool("Run Sign In", False):
+        if self._experimental_enabled("实验性日常项目", "活动签到", "Run Sign In"):
             self.log_info("一条龙：开始活动签到（7 格唯一待领取）")
             sign_result = self._step_resilient(
                 "活动签到", lambda: self.run_signin_flow(respect_enable_flag=False))
             summary.append(f"活动签到 {getattr(sign_result, 'note', sign_result)}")
-        if self._cfg_bool("Run Estate", True):
+        if self._step_enabled("城市地产收益", "Run Estate", True):
             self.log_info("一条龙：开始城市地产收益（ESC → 地产 → 可领则点标签）")
             estate_result = self._step_resilient("城市地产收益", self._claim_city_estate)
             summary.append(f"城市地产{estate_result}")
-        if self._cfg_bool("Run Estate Dispatch", False):
+        if self._experimental_enabled("实验性日常项目", "一键派遣", "Run Estate Dispatch"):
             self.log_info("一条龙：开始一键派遣（城市地产 → 协助 → 一键协助/两名空闲角色）")
             dispatch_result = self._step_resilient("一键派遣", self._claim_estate_dispatch)
             summary.append(f"一键派遣 {dispatch_result}")
-        if self._cfg_bool("Run Stage Plan", False):
+        if self._experimental_enabled("实验性日常项目", "阶段计划", "Run Stage Plan"):
             self.log_info("一条龙：开始阶段计划奖励（只领最左可领）")
             stage_result = self._step_resilient("阶段计划", self._claim_stage_plan)
             summary.append(f"阶段计划 {stage_result}")
-        if self._cfg_bool("Run Stamina", True):
-            if self._is_legacy_training_config():
-                # 旧配置兼容：分类/副本/难度/预算/倍率/预留/队列/续战都未启用时，
-                # 沿用已验证的「Max Dungeon Runs」多轮链路。
-                runs = max(1, self._cfg_int("Max Dungeon Runs", 1))
-                for index in range(1, runs + 1):
-                    self.log_info(f"一条龙：开始第 {index}/{runs} 轮历练副本")
-                    result = self._step_resilient(
-                        f"历练副本第 {index} 轮", lambda i=index: self._run_dungeon_round(i))
-                    if isinstance(result, dict):
-                        if result.get("revived"):
-                            self._training_revives.append(index)
-                        else:
-                            self._training_claims.append(result)
-                summary.append(self._training_summary(runs))
-            else:
-                self.log_info("一条龙：开始增强历练会话（自选副本/难度/预算/队列/周本）")
-                session = self._step_resilient("历练会话", self.run_training_session)
-                if isinstance(session, dict):
-                    self._training_claims.extend(session.get("claims") or [])
-                    self._training_revives.extend(session.get("revives") or [])
-                    rounds = int(session.get("rounds") or 0)
-                    if session.get("skipped"):
-                        summary.append(f"历练跳过（{session.get('reason') or '无场次'}）")
-                    elif session.get("weekly_trial"):
-                        summary.append("历练周本无奖励试炼完成（未领奖）")
-                    else:
-                        summary.append(self._training_summary(max(1, rounds)))
+        if self._step_enabled("历练清体力", "Run Stamina", True):
+            with merged_task_config(self, *self._stamina_combat_overlays()):
+                if self._is_legacy_training_config():
+                    # 旧配置兼容：分类/副本/难度/预算/倍率/预留/队列/续战都未启用时，
+                    # 沿用已验证的「Max Dungeon Runs」多轮链路。
+                    runs = max(1, self._cfg_int("Max Dungeon Runs", 1))
+                    for index in range(1, runs + 1):
+                        self.log_info(f"一条龙：开始第 {index}/{runs} 轮历练副本")
+                        result = self._step_resilient(
+                            f"历练副本第 {index} 轮", lambda i=index: self._run_dungeon_round(i))
+                        if isinstance(result, dict):
+                            if result.get("revived"):
+                                self._training_revives.append(index)
+                            else:
+                                self._training_claims.append(result)
+                    summary.append(self._training_summary(runs))
                 else:
-                    summary.append("历练会话已执行")
-        if self._cfg_bool("Run Active Boost", False):
+                    self.log_info("一条龙：开始增强历练会话（自选副本/难度/清空体力/预算/队列/周本）")
+                    session = self._step_resilient("历练会话", self.run_training_session)
+                    if isinstance(session, dict):
+                        self._training_claims.extend(session.get("claims") or [])
+                        self._training_revives.extend(session.get("revives") or [])
+                        rounds = int(session.get("rounds") or 0)
+                        if session.get("skipped"):
+                            summary.append(f"历练跳过（{session.get('reason') or '无场次'}）")
+                        elif session.get("weekly_trial"):
+                            summary.append("历练周本无奖励试炼完成（未领奖）")
+                        else:
+                            summary.append(self._training_summary(max(1, rounds)))
+                    else:
+                        summary.append("历练会话已执行")
+        if self._experimental_enabled("实验性日常项目", "补活跃", "Run Active Boost"):
             self.log_info("一条龙：开始补活跃（活跃<100 且精力消耗<150 时，峰值咖啡/绿色消耗品）")
-            boost_result = self._step_resilient("补活跃", self._run_active_boost)
+            with merged_task_config(self, self._coffee_overlay()):
+                boost_result = self._step_resilient("补活跃", self._run_active_boost)
             summary.append(f"补活跃 {boost_result}")
-        if self._cfg_bool("Run Detective Pass", True):
+        if self._step_enabled("侦探行令", "Run Detective Pass", True):
             # 放在最后：当日记事的任务项（登录/消耗精力/盘币/施放技能）要靠前面的日常做完
             self.log_info(
                 "一条龙：最后一步，侦探行令收取（ESC → 侦探行令 →「纪事」一键收取 → "
@@ -393,20 +337,23 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             chron, track = self._step_resilient("侦探行令", self._claim_detective_pass)
             summary.append(
                 f"侦探行令 纪事{'已收' if chron else '无可收'}/行录{'已收' if track else '无可收'}")
-        if self._cfg_bool("Run Coffee Workshop", False):
+        if self._experimental_enabled("实验性活动项目", "咖啡工坊", "Run Coffee Workshop"):
             self.log_info("一条龙：开始咖啡工坊自动营业（默认不领奖）")
-            coffee_result = self._step_resilient("咖啡工坊", self._run_coffee_workshop)
+            with merged_task_config(self, self._coffee_overlay()):
+                coffee_result = self._step_resilient("咖啡工坊", self._run_coffee_workshop)
             if isinstance(coffee_result, dict):
                 summary.append(f"咖啡工坊 {coffee_result.get('summary') or '已执行'}")
             else:
                 summary.append("咖啡工坊已执行")
-        if self._cfg_bool("Run Vine Gambit", False):
+        if self._experimental_enabled("实验性活动项目", "红藤秘弈", "Run Vine Gambit"):
             self.log_info("一条龙：开始红藤秘弈自动闯关（默认不领奖）")
-            self._step_resilient("红藤秘弈", self._run_vine_gambit_step)
+            with merged_task_config(self, self._vine_overlay(), {"Run Vine Gambit": True}):
+                self._step_resilient("红藤秘弈", self._run_vine_gambit_step)
             summary.append("红藤秘弈已执行")
-        if self._cfg_bool("启用希尔伯特旅馆", False):
+        if self._experimental_enabled("实验性活动项目", "希尔伯特旅馆", "启用希尔伯特旅馆"):
             self.log_info("一条龙：开始希尔伯特旅馆（默认不领住宿激励）")
-            hotel_result = self._step_resilient("希尔伯特旅馆", self._run_hilbert_hotel)
+            with merged_task_config(self, *self._hotel_overlays()):
+                hotel_result = self._step_resilient("希尔伯特旅馆", self._run_hilbert_hotel)
             summary.append(f"希尔伯特旅馆 {hotel_result}")
 
         self._ensure_main_world("一条龙收尾", "onedragon_return_main_world_failed")

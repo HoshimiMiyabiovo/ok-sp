@@ -1,16 +1,17 @@
 """内置角色注册入口（对应 ok-ww 的 src/char/CharFactory.py 的 _char_dict_raw）。
 
-2026-12-17 用 1080p 队伍轮盘实机帧（ok_templates/party_hud.png，另用 main_world.png /
-daily_training_open_prompt.png / combat_hud_full_ammo.png 交叉验证）注册四个角色：
+已用 1080p 队伍轮盘实机帧（2026-12-17 ok_templates/party_hud.png 等 + 2026-12-20
+ok_templates/party_hud_firtho.png）注册 6 个角色：
 - 侦探（女）：5★ 重力·直伤主C（初始主角）→ char_detective / Detective / MAIN_DPS
 - 劳伦：4★ 电激·谐振压制（环河警局警长）→ char_lorin / Lorin / SUB_DPS
 - 阿芙：4★ 燃烧·副C（女仆协会第 49 号女仆）→ char_afu / Afu / SUB_DPS
 - 考狄莱：4★ 燃烧·直伤压制（坏学生）→ char_cordelia / Cordelia / SUB_DPS
- - 馨西亚二世：5★ 纯化·战技辅助（朔那家族千金）→ char_cynthia_ii / CynthiaII / SUB_DPS（2026-12-20 实机 1080p 轮盘补裁：ok_templates/party_hud_firtho.png）
- - 法索：4★ 辐射·生存治疗（斜角诊所医生）→ char_firtho / Firtho / HEALER（2026-12-20 实机 1080p 轮盘补裁：ok_templates/party_hud_firtho.png）
+- 馨西亚二世：5★ 纯化·战技辅助（朔那家族千金）→ char_cynthia_ii / CynthiaII / SUB_DPS
+- 法索：4★ 辐射·生存治疗（斜角诊所医生）→ char_firtho / Firtho / HEALER
 头像模板名来自 `FeatureSet.generate_templates` 导出的切片（见 ok_templates/coco_annotations.json）。
-输出轴见 tasks/combat/chars/ 与 docs/silver_palace_combat_rotations.md；满弹药/满能量条已按实机帧定标
-（is_player_ammo_full / is_player_energy_full），势能数值、技能 CD 等读屏未校准，
+输出轴见 tasks/combat/chars/ 与 docs/silver_palace_combat_rotations.md；侦探满弹药/6 格子弹计数
+（is_player_ammo_full / get_player_ammo_count）、满能量条（is_player_energy_full）与处决提示
+（is_execute_prompt_visible）已按实机帧定标，势能数值、技能 CD 等读屏未校准，
 AutoCombatTask 仍默认关闭。后续补角色照此注册，不要在没有模板证据的情况下注册假角色或猜模板名。
 """
 

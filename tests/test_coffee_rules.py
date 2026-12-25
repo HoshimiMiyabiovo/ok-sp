@@ -496,6 +496,149 @@ class CoffeeRulesTest(unittest.TestCase):
         self.assertEqual(rules.parse_point("2,0.5"), (0.5, 0.77))
         self.assertEqual(rules.parse_point(""), (0.5, 0.77))
 
+    def test_score_target_and_score_ocr_parsing(self):
+        self.assertEqual(rules.normalize_score_target("15000"), "15000")
+        self.assertEqual(rules.normalize_score_target(15000), "15000")
+        self.assertEqual(rules.normalize_score_target("1.5万"), "15000")
+        self.assertEqual(rules.normalize_score_target("25000"), "25000")
+        self.assertEqual(rules.normalize_score_target("25000上限"), "25000")
+        self.assertEqual(rules.normalize_score_target("max"), "max")
+        self.assertEqual(rules.normalize_score_target("冲最高分"), "max")
+        self.assertEqual(rules.normalize_score_target("unknown"), "max")
+        self.assertEqual(rules.score_target_limit("15000"), 15000)
+        self.assertEqual(rules.score_target_limit("25000"), 25000)
+        self.assertIsNone(rules.score_target_limit("max"))
+        self.assertTrue(rules.score_reached_target(15000, "15000"))
+        self.assertFalse(rules.score_reached_target(14999, "15000"))
+        self.assertTrue(rules.score_reached_target(26000, "25000"))
+        self.assertFalse(rules.score_reached_target(99999, "max"))
+        self.assertFalse(rules.score_reached_target(None, "15000"))
+
+        self.assertEqual(rules.parse_business_score(["经营评分：18,500"]), 18500)
+        self.assertEqual(rules.parse_business_score(["经 营 评 分", "25000分"]), 25000)
+        self.assertIsNone(rules.parse_business_score(["经营评分 15000", "经营评分 18000"]))
+        self.assertIsNone(rules.parse_business_score(["经营评分 120/300"]))
+        score_boxes = [box("经营评分", 500, 300, 120, 36), box("21,300", 660, 300, 120, 36)]
+        self.assertEqual(rules.parse_business_score(["经营评分", "21,300"], score_boxes), 21300)
+
+        self.assertEqual(rules.parse_completed_orders(["完成订单数量：6"]), 6)
+        self.assertEqual(rules.parse_completed_orders(["完成订单数量", "4杯"]), 4)
+        self.assertIsNone(rules.parse_completed_orders(["完成订单数量 3", "完成订单数量 5"]))
+        order_boxes = [box("完成订单数量", 500, 360, 160, 36), box("7", 700, 360, 40, 36)]
+        self.assertEqual(rules.parse_completed_orders(["完成订单数量", "7"], order_boxes), 7)
+
+    def test_claim_mode_three_states_and_legacy_compat(self):
+        self.assertEqual(rules.normalize_claim_mode("skip"), "skip")
+        self.assertEqual(rules.normalize_claim_mode("claim"), "claim")
+        self.assertEqual(rules.normalize_claim_mode("领取奖励"), "claim")
+        self.assertEqual(rules.normalize_claim_mode("stay"), "stay")
+        self.assertEqual(rules.normalize_claim_mode("停在结算页"), "stay")
+        self.assertEqual(rules.resolve_claim_mode("stay", False, False), "stay")
+        self.assertEqual(rules.resolve_claim_mode("claim", False, False), "claim")
+        self.assertEqual(rules.resolve_claim_mode("skip", True, False), "claim")
+        self.assertEqual(rules.resolve_claim_mode("skip", False, True), "stay")
+        self.assertEqual(rules.resolve_claim_mode(None, False, False), "skip")
+
+        plan = rules.plan_settlement_action
+        self.assertEqual(
+            plan("claim", rounds_done=1, max_rounds=3, claim_enabled=False,
+                 claim_mode="skip", target_reached=True),
+            "skip_exit")
+        self.assertEqual(
+            plan("claim", rounds_done=1, max_rounds=3, claim_enabled=False,
+                 claim_mode="stay", target_reached=True),
+            "stay")
+        self.assertEqual(
+            plan("claim", rounds_done=1, max_rounds=3, claim_enabled=True,
+                 claim_mode="claim", target_reached=True),
+            "claim")
+        self.assertEqual(
+            plan("receipt", rounds_done=1, max_rounds=3, claim_enabled=True,
+                 claim_mode="claim", target_reached=True),
+            "exit")
+        self.assertEqual(
+            plan("failed", rounds_done=1, max_rounds=3, claim_enabled=False,
+                 claim_mode="skip", target_reached=True),
+            "exit")
+
+    def test_milk_modes_velocity_and_latency_compensation(self):
+        self.assertEqual(rules.normalize_milk_mode("precise"), "precise")
+        self.assertEqual(rules.normalize_milk_mode("黄区连打"), "yellow_mash")
+        self.assertEqual(rules.normalize_milk_mode("黄区连点+延迟补偿"), "yellow_tap_comp")
+        self.assertEqual(rules.normalize_milk_mode("bad"), "precise")
+        self.assertAlmostEqual(rules.clamp_milk_mash_interval(0.001), 0.03)
+        self.assertAlmostEqual(rules.clamp_milk_mash_interval(5.0), 1.0)
+        self.assertAlmostEqual(rules.clamp_milk_latency_seconds(50), 0.05)
+        self.assertAlmostEqual(rules.clamp_milk_latency_seconds(999), 0.25)
+
+        # 速度估计与极值截断
+        vel = rules.estimate_arrow_velocity([(1.0, 500), (1.1, 460)])
+        self.assertAlmostEqual(vel, -400.0, places=3)
+        self.assertEqual(rules.estimate_arrow_velocity([(0.0, 100), (1.0, 500)]), 0.0)
+        self.assertEqual(rules.estimate_arrow_velocity([(1.0, 500), (1.02, 0)]), -4000.0)
+        self.assertAlmostEqual(rules.predict_arrow_y(400, -500, 0.04), 380.0, places=3)
+
+        # 精准模式：armed=False 且箭头仍在色块内不重复按
+        press, next_armed, _, reason = rules.decide_milk_press(
+            mode="precise", arrow_y=230, target_range=(200, 260), margin=4,
+            armed=False, pressed_target_center=230, target_change_pixels=15,
+            now=10.5, last_press_time=10.0, min_interval=0.12)
+        self.assertFalse(press)
+        self.assertFalse(next_armed)
+        self.assertEqual(reason, "precise")
+
+        # 黄区连打：忽略 armed 锁，按 mash_interval 连按
+        press, next_armed, _, reason = rules.decide_milk_press(
+            mode="yellow_mash", arrow_y=230, target_range=(200, 260), margin=4,
+            armed=False, pressed_target_center=230, target_change_pixels=15,
+            now=10.1, last_press_time=10.0, min_interval=0.12, mash_interval=0.08)
+        self.assertTrue(press)
+        self.assertTrue(next_armed)
+        self.assertEqual(reason, "yellow_mash")
+
+        # 黄区连点 + 延迟补偿：当前 y=280 在区外，但速度向上预测 y=250 进入黄区 → 提前按
+        press, _, pred_y, reason = rules.decide_milk_press(
+            mode="yellow_tap_comp", arrow_y=280, target_range=(200, 260), margin=4,
+            armed=True, pressed_target_center=None, target_change_pixels=15,
+            now=10.2, last_press_time=10.0, min_interval=0.12, mash_interval=0.08,
+            velocity=-600.0, latency_seconds=0.05)
+        self.assertTrue(press)
+        self.assertAlmostEqual(pred_y, 250.0, places=3)
+        self.assertEqual(reason, "yellow_tap_comp_pred")
+
+    def test_wrong_order_redo_and_cup_stats_helpers(self):
+        step1 = CFG.steps[0]
+        match = core.TargetMatch(
+            slot_index=0, candidate_index=0, candidate=step1.candidates[0],
+            good_matches=50, runner_up_matches=10)
+        obs = core.Observation(
+            step=step1, step_scores={"step1": 90}, end_score=0, is_end=False,
+            target_matches=(match,),
+            marker_states=(True, True, False, False, False, False))
+        unexpected = rules.unexpected_lit_candidates(obs)
+        self.assertEqual(len(unexpected), 1)
+        self.assertEqual(unexpected[0][0], 1)
+        self.assertEqual(unexpected[0][1].name, step1.candidates[1].name)
+        # 空目标匹配不误报
+        empty_obs = core.Observation(
+            step=step1, step_scores={"step1": 90}, end_score=0, is_end=False,
+            target_matches=(), marker_states=(True, False, False, False, False, False))
+        self.assertEqual(rules.unexpected_lit_candidates(empty_obs), ())
+
+        self.assertTrue(rules.has_wrong_order_signal(["订单错误", "请重做"]))
+        self.assertFalse(rules.has_wrong_order_signal(["营业失败", "重做"]))
+        redo_btn = box("重新制作", 900, 600, 140, 40)
+        self.assertIs(rules.find_redo_button([box("订单错误", 700, 400), redo_btn]), redo_btn)
+        self.assertIsNone(rules.find_redo_button([box("重做", 100, 100), box("重做", 300, 100)]))
+
+        stats = rules.summarize_cup_stats(
+            cups_attempted=5, cups_failed=2, cups_redone=1, orders_completed_ocr=None)
+        self.assertEqual(stats, {
+            "cups_attempted": 5, "cups_failed": 2, "cups_redone": 1, "cups_succeeded": 3})
+        stats_ocr = rules.summarize_cup_stats(
+            cups_attempted=5, cups_failed=1, cups_redone=2, orders_completed_ocr=4)
+        self.assertEqual(stats_ocr["cups_succeeded"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

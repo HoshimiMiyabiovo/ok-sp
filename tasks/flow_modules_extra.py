@@ -74,14 +74,14 @@ class CoffeeWorkshopTask(PageSkeletonTask):
     order = 50
     evidence = EvidenceLevel.PLANNED
     page_name = "咖啡工坊"
-    page_unavailable_reason = "营业/结算流程与读数尚未实机取证"
+    page_unavailable_reason = "2026-12-24 已实机取证导航/F提示/菜单页（spcoffee detect_entry 命中 103/75；夹具 coffee_map/prompt/menu.png）；局内制作与结算待实机取证"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         apply_task_ui(
             self,
             name="咖啡工坊（骨架）",
-            description="咖啡工坊骨架（未取证，默认禁用）",
+            description="咖啡工坊骨架（待局内取证）",
             icon="coffee",
             group="骨架",
         )
@@ -103,14 +103,14 @@ class ScarletGambitTask(PageSkeletonTask):
     order = 60
     evidence = EvidenceLevel.PLANNED
     page_name = "红藤秘弈"
-    page_unavailable_reason = "牌面识别/出牌策略与结算读屏尚未实机取证"
+    page_unavailable_reason = "2026-12-24 已实机取证导航/F提示/选角/选关（实为已通关 0/8 与难度 I–VIII，已导出 vine_role_next；夹具 vine_map/prompt/menu/stage_select.png）；牌桌对局待实机取证"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         apply_task_ui(
             self,
             name="红藤秘弈（骨架）",
-            description="红藤秘弈骨架（未取证，默认禁用）",
+            description="红藤秘弈骨架（待牌桌取证）",
             icon="layers",
             group="骨架",
         )
@@ -130,7 +130,7 @@ class HilbertHotelTask(PageSkeletonTask):
     order = 70
     evidence = EvidenceLevel.PLANNED
     page_name = "希尔伯特旅馆"
-    page_unavailable_reason = "路线/战斗读屏与结算流程尚未实机取证"
+    page_unavailable_reason = "2026-12-24 实机待办「通关1次希尔伯特旅馆→前往」提示「功能暂未解锁」（夹具 hotel_locked_toast.png）；账号解锁后再采集"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

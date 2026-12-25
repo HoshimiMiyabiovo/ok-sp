@@ -333,6 +333,83 @@ class DecideShopTest(unittest.TestCase):
         self.assertEqual(role05.offer, "同心拉格")
         self.assertEqual(role05.kind, "lager")
 
+    def test_e_s_sell_decision_requires_all_guards(self):
+        # 5 槽已满；偶合之冠(权 7, 可卖) 与 双射之冠(商店权 16, 花费 8)
+        full_knowers = [
+            {"id": "named", "name": "偶合之冠", "sellable": True},
+            {"id": "named", "name": "金月之冠", "sellable": False, "fated": True},
+            {"id": "named", "name": "霜雪之冠"},  # sellable=None 未知
+            {"id": "named", "name": "未知知情者", "sellable": True},
+            {"id": "kuxiu", "name": "苦修", "sellable": True, "mult": 2.2},  # 成长高
+        ]
+        state = {
+            "role_id": "01", "cur_round": "5/14", "slots": 5,
+            "knowers": full_knowers, "seals": [],
+        }
+        offers = [vr.ShopOffer("双射之冠", 8)]
+        # 默认 allow_sell=False：不卖
+        self.assertEqual(vr.decide_shop(state, offers=offers, money=12,
+                                        strategy="e_s").action, "leave")
+        # 非 e_s：不卖
+        self.assertEqual(vr.decide_shop(state, offers=offers, money=12,
+                                        strategy="enhanced", allow_sell=True).action, "leave")
+        # 非 14 回合：不卖
+        short = dict(state, cur_round="2/3")
+        self.assertEqual(vr.decide_shop(short, offers=offers, money=12,
+                                        strategy="e_s", allow_sell=True).action, "leave")
+        # 计数不可见：不卖
+        self.assertEqual(vr.decide_shop(state, offers=offers, money=12,
+                                        strategy="e_s", allow_sell=True,
+                                        count_known=False).action, "leave")
+        # 钱不够且没有已知卖价：不卖
+        self.assertEqual(vr.decide_shop(state, offers=offers, money=5,
+                                        strategy="e_s", allow_sell=True).action, "leave")
+        # 达到单局卖卡上限：不卖
+        self.assertEqual(vr.decide_shop(state, offers=offers, money=12,
+                                        strategy="e_s", allow_sell=True,
+                                        sells_done=2, max_sells=2).action, "leave")
+        # 全部满足：精准挑中可卖、非占位符、非高成长的「偶合之冠」
+        sell = vr.decide_shop(state, offers=offers, money=12,
+                              strategy="e_s", allow_sell=True)
+        self.assertEqual((sell.action, sell.offer, sell.kind), ("sell", "偶合之冠", "knower"))
+        self.assertEqual(sell.effects["replace_with"], "双射之冠")
+        self.assertGreaterEqual(sell.effects["gain"], vr.E_S_MIN_SELL_GAIN)
+        # 净增量不够：不卖
+        self.assertEqual(vr.decide_shop(state, offers=offers, money=12,
+                                        strategy="e_s", allow_sell=True,
+                                        sell_min_gain=20).action, "leave")
+        # 有空槽时直接 buy，不 sell
+        not_full = dict(state, knowers=full_knowers[:4])
+        buy = vr.decide_shop(not_full, offers=offers, money=12,
+                             strategy="e_s", allow_sell=True)
+        self.assertEqual((buy.action, buy.offer), ("buy", "双射之冠"))
+        # 仅剩不可卖/未知/占位符：不卖
+        unsafe_only = dict(state, knowers=[
+            {"id": "named", "name": "金月之冠", "fated": True, "sellable": True},
+            {"id": "named", "name": "霜雪之冠"},
+            {"id": "named", "name": "未知知情者", "sellable": True},
+            {"id": "named", "name": "长风之冠", "desc": "无法卖出"},
+            {"id": "named", "name": "血蔷之冠", "sellable": False},
+        ])
+        self.assertEqual(vr.decide_shop(unsafe_only, offers=offers, money=12,
+                                        strategy="e_s", allow_sell=True).action, "leave")
+
+    def test_e_s_stage_and_growth_weight_helpers(self):
+        self.assertTrue(vr.is_14_round_stage({"cur_round": "1/14"}))
+        self.assertTrue(vr.is_14_round_stage({"cur_round": "14/14"}))
+        self.assertTrue(vr.is_14_round_stage({"round_index": 8, "round_total": 14}))
+        self.assertFalse(vr.is_14_round_stage({"cur_round": "1/10"}))
+        self.assertFalse(vr.is_14_round_stage({"cur_round": "15/14"}))
+        self.assertFalse(vr.is_14_round_stage({}))
+        w = vr.merge_shop_weights("01")
+        base = vr.effective_knower_weight({"name": "苦修"}, w)
+        grown = vr.effective_knower_weight({"name": "苦修", "blue": 50, "joy": 1.5, "mult": 1.9}, w)
+        self.assertGreater(grown, base + 10)
+        applied = vr.apply_role_to_state({"role_id": "01"}, strategy="e_s")
+        self.assertTrue(applied["e_s"])
+        self.assertTrue(applied["enhanced"])
+        self.assertTrue(applied["offline_eval"])
+
 
 class PageParsingTest(unittest.TestCase):
     def test_parse_progress_and_role_number(self):
@@ -454,6 +531,68 @@ class PageParsingTest(unittest.TestCase):
         self.assertEqual(vr.decide_progress(0, 0).action, "stop")
         next_role = vr.decide_progress(3, 3, mode="advance", role_id="01", next_role="02")
         self.assertIn("02", next_role.reason)
+        self.assertEqual(vr.next_role_id("01"), "02")
+        self.assertEqual(vr.next_role_id("05"), "06")
+        self.assertEqual(vr.next_role_id("06"), "")
+        self.assertEqual(vr.next_role_id("99"), "")
+        loop_stop = vr.decide_progress(3, 3, mode="advance", role_id="02",
+                                       visited_full={"01", "02", "03"})
+        self.assertEqual((loop_stop.action, loop_stop.locked), ("stop", True))
+
+    def test_parse_sell_dialog(self):
+        ok_boxes = [B("偶合之冠", 900, 300), B("偶数传闻+4可信度", 900, 360),
+                    B("出售 3", 860, 700), B("取消", 1040, 700)]
+        info = vr.parse_sell_dialog(ok_boxes, "偶合之冠")
+        self.assertTrue(info.name_matched)
+        self.assertIs(info.sellable, True)
+        self.assertEqual((info.price, info.sell_button_text, info.cancel_button_text),
+                         (3, "出售3", "取消"))
+        fated = vr.parse_sell_dialog([B("偶合之冠", 900, 300), B("宿命：无法卖出", 900, 360),
+                                      B("出售", 860, 700), B("取消", 1040, 700)], "偶合之冠")
+        self.assertIs(fated.sellable, False)
+        wrong = vr.parse_sell_dialog([B("金月之冠", 900, 300), B("出售", 860, 700)], "偶合之冠")
+        self.assertFalse(wrong.name_matched)
+        self.assertIs(wrong.sellable, False)
+        no_btn = vr.parse_sell_dialog([B("偶合之冠", 900, 300), B("取消", 1040, 700)], "偶合之冠")
+        self.assertIsNone(no_btn.sellable)
+        dup_btn = vr.parse_sell_dialog([B("偶合之冠", 900, 300), B("出售", 860, 700),
+                                        B("卖出", 960, 700)], "偶合之冠")
+        self.assertIsNone(dup_btn.sellable)
+
+    def test_reward_multiplier_rules_and_parsers(self):
+        self.assertEqual(vr.normalize_multiplier_mode("auto"), "auto")
+        self.assertEqual(vr.normalize_multiplier_mode("x2"), "2")
+        self.assertEqual(vr.normalize_multiplier_mode("3倍"), "3")
+        self.assertEqual(vr.normalize_multiplier_mode("bad"), "1")
+        # auto 按余额与剩余上限挑最大
+        self.assertEqual(vr.resolve_reward_multiplier(120, 5, mode="auto")[0], 3)
+        self.assertEqual(vr.resolve_reward_multiplier(120, 2, mode="auto")[0], 2)
+        self.assertEqual(vr.resolve_reward_multiplier(12, 5, mode="auto")[0], 2)
+        self.assertEqual(vr.resolve_reward_multiplier(12, 5, mode="auto", reserve_stamina=5)[0], 1)
+        self.assertEqual(vr.resolve_reward_multiplier(12, 5, mode="auto", reserve_stamina=10)[0], 0)
+        # 固定倍数降档 vs 严格跳过
+        self.assertEqual(vr.resolve_reward_multiplier(12, 5, mode="3", auto_downgrade=True)[0], 2)
+        self.assertEqual(vr.resolve_reward_multiplier(12, 5, mode="3", auto_downgrade=False)[0], 0)
+        self.assertEqual(vr.resolve_reward_multiplier(20, 5, mode="3", auto_downgrade=True,
+                                                      available_multipliers=(1, 2))[0], 2)
+        # decide_result 联动
+        win = ["领取奖励", "跳过并退出", "12/300"]
+        d_auto = vr.decide_result(win, auto_claim=True, max_claim=5, stamina=12,
+                                  multiplier="auto", available_multipliers=(1, 2, 3))
+        self.assertEqual((d_auto.action, d_auto.claim_count, d_auto.stamina_cost, d_auto.multiplier),
+                         ("claim", 2, 10, 2))
+        d_strict = vr.decide_result(win, auto_claim=True, max_claim=5, stamina=12,
+                                    multiplier="3", auto_downgrade=False,
+                                    available_multipliers=(1, 2, 3))
+        self.assertEqual(d_strict.action, "skip")
+        # OCR 倍数与消耗解析
+        mult_boxes = [B("x1", 500, 800), B("×2", 600, 800), B("3倍", 700, 800),
+                      B("消耗x30", 800, 800), B("x2", 900, 800)]  # x2 重复歧义应剔除
+        parsed = vr.parse_reward_multipliers(mult_boxes)
+        self.assertEqual(sorted(parsed), [1, 3])
+        self.assertEqual(vr.parse_reward_cost(["消耗 10", "120/300"]), 10)
+        self.assertEqual(vr.parse_reward_cost(["消耗：15"]), 15)
+        self.assertIsNone(vr.parse_reward_cost(["消耗 10", "消耗 15"]))
 
     def test_decide_final_round_only_settles_on_last_round(self):
         texts = ["回合 4/4", "红藤尽头", "结算"]

@@ -31,4 +31,4 @@ Copyright (c) 2026 千）向 `ok-sp`（白银之城 ok-script 3.0.13 自动化�
 - `game_window.py` / `main.py` 及上游循环状态机：ok-sp 里由 `tasks/coffee_flow.py` 的页面
   状态机接管（导航、营业菜单、多局、结算页、ActionJournal 领奖账本）。
 - 上游「只制作不领奖、到结算页即退出」的行为在本工程扩展为可选的跳过/重挑战/领奖（默认仍关闭
-  领奖、页面路径未在 ok-sp 实机验证，见 `tasks/coffee_flow.py` docstring）。
+  领奖；导航与营业菜单页已于 2026-12-24 实机取证，局内制作与结算领奖待实机验证，见 `tasks/coffee_flow.py` docstring）。

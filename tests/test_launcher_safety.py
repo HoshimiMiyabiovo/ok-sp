@@ -66,8 +66,8 @@ class ZombieProcessTest(unittest.TestCase):
                 task._check_existing_game_process()
         message = str(ctx.exception)
         self.assertIn("僵尸游戏进程", message)
-        self.assertIn("Clean Zombie Processes", message)
-        self.assertIn("Game Install", message)
+        self.assertIn("自动清理残留进程", message)
+        self.assertIn("游戏安装", message)
         self.assertIn("PID 42", message)
         detect.assert_called_once()
 

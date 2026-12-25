@@ -51,7 +51,7 @@ from tasks.task_ui import apply_task_ui
 
 # ESC 菜单入口文案（2026-12-19 截图，与「待办事项」同排）
 PASS_ENTRY_TEXT = "侦探行令"
-# 进入侦探行令页的判据：标题 + 底部按钮同时命中（ESC 菜单里只有标题、没有「一键收取」）
+# 进入侦探行令页的判据：标题 +（「一键收取」或常驻锚点「真理的信标」），ESC 菜单只有标题没有底部按钮
 PASS_PAGE_MARKERS = (PASS_ENTRY_TEXT, "一键收取")
 # 底部全页收取按钮（截图 2026-12-19：「一键收取」，右侧另有「解锁「真理的信标」」）
 PASS_CLAIM_TEXT = "一键收取"
@@ -113,7 +113,7 @@ class DetectivePassFlowMixin:
     """侦探行令子流程：ESC → 侦探行令 → 纪事一键收取 → 行录一键收取 → 回主世界。
 
     宿主类需要提供 GameTaskBase 的公共工具（ESC/取帧/点击/OCR/失败取证/账本/配置读取）；
-    OneDragonTask 与 DetectivePassTask 都满足。
+    OneDragonTask 与 DetectivePassDailyTask 均满足。
     """
 
     def _claim_detective_pass(self):
@@ -525,7 +525,7 @@ class DetectivePassDailyTask(DetectivePassFlowMixin, GameTaskBase):
         )
         defaults = dict(PASS_DEFAULT_CONFIG)
         self.default_config.update(defaults)
-        # 任务页唯一日常入口是「一条龙」；本类保留为子流程调试壳（一条龙用 Run Detective Pass 开关）
+        # 日常执行统一走「一条龙」的「侦探行令」开关（兼容旧 Run Detective Pass）；本类保留为子流程调试壳
         self.visible = False
         self.config_description.update({
             "Pass Entry Text": "ESC 菜单里的入口文案（默认「侦探行令」）",

@@ -133,55 +133,25 @@ class RegistrationAndDefaultsTest(unittest.TestCase):
 
         with mock.patch.object(BaseTask, "__init__", fake_base_init):
             task = OneDragonTask()
-        for key in ("Run Mall Monthly", "Run Todo Daily", "Claim Mail", "Run Estate", "Run Stamina", "Max Dungeon Runs",
-                    "Fight In Dungeon", "Dungeon Timeout", "Failure Page Text",
-                    "Revive Button Text", "Revive Return Timeout",
-                    "Run Detective Pass", "Pass Entry Text", "Pass Claim Text",
-                    "Pass Chron Tab X", "Pass Track Tab X", "Pass Tab Gold Threshold",
-                    "Combat Features", "Combat Feature Threshold", "Combat Exit Frames",
-                    "Max Combat Seconds", "Assumed Actions", "React to Flash",
-                    "Main World Features", "UI Timeout", "Approach Step Seconds",
-                    "Allow Single Column Extra", "Estate Page Timeout", "Estate Claim Timeout",
-                    "Mall Purchase Timeout",
-                    "Claim Reward Multiplier", "Claim Locate Timeout",
-                    "Claim Scan Turn Pixels", "Claim Scan Max Turns",
-                    "Claim Turn Settle Seconds", "Claim Exit Timeout"):
-            self.assertIn(key, task.default_config, key)
-        self.assertTrue(task.default_config["Run Mall Monthly"])
-        self.assertTrue(task.default_config["Run Todo Daily"])
-        self.assertTrue(task.default_config["Claim Mail"])
-        self.assertTrue(task.default_config["Run Estate"])
-        self.assertTrue(task.default_config["Run Stamina"])
-        self.assertTrue(task.default_config["Run Detective Pass"])
-        self.assertEqual(task.default_config["Max Dungeon Runs"], 1)
-        self.assertTrue(task.default_config["Fight In Dungeon"])
-        self.assertEqual(task.default_config["Dungeon Timeout"], 600)
-        self.assertEqual(task.default_config["Failure Page Text"], FAILURE_PAGE_TEXT)
-        self.assertEqual(task.default_config["Revive Button Text"], REVIVE_BUTTON_TEXT)
-        self.assertEqual(task.default_config["Revive Return Timeout"], DEFAULT_REVIVE_RETURN_TIMEOUT)
-        self.assertEqual(task.default_config["Combat Exit Frames"], 3)
-        self.assertEqual(task.default_config["Claim Reward Multiplier"], 1)
-        self.assertEqual(task.default_config["Claim Exit Timeout"], 30)
+        expected_steps = [
+            "商城月度采购", "待办事项", "邮箱领取", "城市地产收益", "历练清体力", "侦探行令",
+            "实验性日常项目", "实验性活动项目",
+        ]
+        self.assertEqual(list(task.default_config), expected_steps)
+        for key in expected_steps[:6]:
+            self.assertTrue(task.default_config[key], key)
+            self.assertIn(key, task.config_description, key)
+        self.assertEqual(task.default_config["实验性日常项目"], [])
+        self.assertEqual(task.default_config["实验性活动项目"], [])
+        self.assertEqual(task.config_type["实验性日常项目"]["type"], "multi_selection")
+        self.assertEqual(task.config_type["实验性活动项目"]["type"], "multi_selection")
         self.assertEqual(task.name, "一条龙")
-        self.assertIn("Failure Page Text", task.config_description)
-        self.assertIn("Revive Button Text", task.config_description)
-        self.assertIn("Revive Return Timeout", task.config_description)
-        self.assertIn("Claim Reward Multiplier", task.config_description)
-        self.assertIn("回沙漏", task.config_description["Run Stamina"])
-        self.assertIn("Claim Reward Multiplier", task.config_description["Max Dungeon Runs"])
-        self.assertIn("Run Mall Monthly", task.config_description)
-        self.assertIn("商城月度采购", task.config_description["Run Mall Monthly"])
-        self.assertIn("Mall Purchase Timeout", task.config_description)
-        # 步骤开关是任务页唯一入口「一条龙」配置页最前面的开关；商城月度检测排第一
-        # （城市地产插在邮箱与清体力之间）
-        self.assertEqual(
-            list(task.default_config)[:6],
-            ["Run Mall Monthly", "Run Todo Daily", "Claim Mail", "Run Estate", "Run Stamina",
-             "Run Detective Pass"],
-        )
-        for key in ("Run Mall Monthly", "Run Todo Daily", "Claim Mail", "Run Estate", "Run Stamina",
-                    "Run Detective Pass"):
-            self.assertIn(key, task.config_description)
+        self.assertIn("历练清体力", task.config_description["历练清体力"])
+        self.assertIn("自动战斗", task.config_description["历练清体力"])
+        self.assertIn("审视弹", task.config_description["商城月度采购"])
+        # 主从拆分后，子模块底层参数不再堆进一条龙
+        for removed in ("Combat Features", "Stage Plan Dot Offset X", "Hotel Card Point", "Max Dungeon Runs"):
+            self.assertNotIn(removed, task.default_config)
 
 
 class RunFlowTest(unittest.TestCase):
@@ -598,6 +568,15 @@ class ReviveTest(unittest.TestCase):
         shot.assert_called_once_with("onedragon_dungeon_revive_failed")
         wait.assert_called_once_with(5)
         slow_click.assert_called_once_with(revive, hold=0.15)
+
+    def test_mail_and_mall_close_reward_overlay_do_not_collide_in_mro(self):
+        from tasks.mail import MailClaimMixin
+        from tasks.mall import MallFlowMixin
+        self.assertIs(OneDragonTask._close_reward_overlay, MailClaimMixin._close_reward_overlay)
+        self.assertIs(
+            OneDragonTask._close_mall_reward_overlay,
+            MallFlowMixin._close_mall_reward_overlay,
+        )
 
 
 if __name__ == "__main__":

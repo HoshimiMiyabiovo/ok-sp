@@ -65,6 +65,7 @@ class PlanDefaultsAndConfigTest(unittest.TestCase):
         self.assertEqual(cfg["Training Difficulty"], "auto")
         self.assertFalse(cfg["Training Select Difficulty"])
         self.assertEqual(cfg["Training Multiplier"], "single")
+        self.assertFalse(cfg["Training Drain All"])
         self.assertEqual(cfg["Training Max Runs"], 1)
         self.assertEqual(cfg["Training Stamina Budget"], 0)
         self.assertEqual(cfg["Training Reserve Stamina"], 0)
@@ -509,6 +510,106 @@ class VerifyAndSummaryTest(unittest.TestCase):
         invalid = training_plan.plan_rounds(stamina=120, budget=0, max_runs=2)
         self.assertIn("历练计划非法", training_plan.plan_summary(invalid))
         self.assertEqual(training_plan.plan_summary(None), "无历练计划")
+
+
+class DrainAllTest(unittest.TestCase):
+    def test_drain_all_single_double_and_auto_until_unaffordable(self):
+        # 单倍：240 精力打满 8 场
+        plan = training_plan.plan_rounds(stamina=240, drain_all=True, multiplier="single")
+        self.assertTrue(plan.ok)
+        self.assertTrue(plan.drain_all)
+        self.assertEqual(plan.max_runs, 0)
+        self.assertIsNone(plan.effective_budget)
+        self.assertEqual(plan.planned_rounds, 8)
+        self.assertEqual(plan.total_cost, 240)
+        self.assertEqual(plan.stamina_after, 0)
+        self.assertEqual(plan.stop_code, "insufficient_stamina")
+
+        # 溢出体力（>240）：不受 8 场 / 240 预算限制，打到不能打为止
+        plan = training_plan.plan_rounds(stamina=350, drain_all=True, multiplier="single")
+        self.assertTrue(plan.ok)
+        self.assertEqual(plan.planned_rounds, 11)
+        self.assertEqual(plan.total_cost, 330)
+        self.assertEqual(plan.stamina_after, 20)
+        self.assertEqual(plan.stop_code, "insufficient_stamina")
+
+        # 双倍：不降级，150 精力只打 2 场 x2，剩 30 停止
+        plan = training_plan.plan_rounds(stamina=150, drain_all=True, multiplier="double")
+        self.assertTrue(plan.ok)
+        self.assertEqual([(r.multiplier, r.cost) for r in plan.rounds], [(2, 60), (2, 60)])
+        self.assertEqual(plan.stamina_after, 30)
+        self.assertEqual(plan.stop_code, "insufficient_stamina")
+
+        # 自动：优先双倍，剩余 30 自动降单倍清零
+        plan = training_plan.plan_rounds(stamina=150, drain_all=True, multiplier="auto")
+        self.assertTrue(plan.ok)
+        self.assertEqual([(r.multiplier, r.cost) for r in plan.rounds], [(2, 60), (2, 60), (1, 30)])
+        self.assertEqual(plan.stamina_after, 0)
+        self.assertEqual(plan.stop_code, "insufficient_stamina")
+
+    def test_drain_all_ignores_max_runs_and_budget_but_respects_reserve(self):
+        # 即使配置了 max_runs=1、budget=30（或 budget=0），清空体力仍忽略两者
+        plan = training_plan.plan_rounds(
+            stamina=240, drain_all=True, max_runs=1, budget=30, multiplier="auto", reserve=30)
+        self.assertTrue(plan.ok)
+        self.assertEqual([(r.multiplier, r.cost) for r in plan.rounds],
+                         [(2, 60), (2, 60), (2, 60), (1, 30)])
+        self.assertEqual(plan.total_cost, 210)
+        self.assertEqual(plan.stamina_after, 30)
+        self.assertEqual(plan.stop_code, "reserve_protected")
+
+        # 余额本来就不够打一场时返回 0 场且 ok=True
+        plan0 = training_plan.plan_rounds(stamina=20, drain_all=True, multiplier="single")
+        self.assertTrue(plan0.ok)
+        self.assertEqual(plan0.rounds, ())
+        self.assertEqual(plan0.stop_code, "insufficient_stamina")
+
+    def test_drain_all_weekly_stops_when_quota_exhausted(self):
+        # 周本清空体力：最多打满本周剩余次数，不追加 0 消耗无奖励试炼
+        plan = training_plan.plan_rounds(
+            stamina=240, category="重案回顾", dungeon="永恒与瞬息",
+            drain_all=True, multiplier="single", weekly_reward_remaining=3)
+        self.assertTrue(plan.ok)
+        self.assertEqual([(r.cost, r.trial) for r in plan.rounds],
+                         [(60, False), (60, False), (60, False)])
+        self.assertFalse(plan.weekly_trial)
+        self.assertEqual(plan.stamina_after, 60)
+        self.assertEqual(plan.stop_code, "weekly_quota_exhausted")
+
+        # 周本次数已用完：返回 0 场直接跳过
+        plan0 = training_plan.plan_rounds(
+            stamina=240, category="重案回顾", dungeon="永恒与瞬息",
+            drain_all=True, multiplier="single", weekly_reward_remaining=0)
+        self.assertTrue(plan0.ok)
+        self.assertEqual(plan0.rounds, ())
+        self.assertFalse(plan0.weekly_trial)
+        self.assertEqual(plan0.stop_code, "weekly_quota_exhausted")
+
+        # 周本 double 仍判非法
+        bad = training_plan.plan_rounds(
+            stamina=240, category="重案回顾", dungeon="永恒与瞬息",
+            drain_all=True, multiplier="double", weekly_reward_remaining=2)
+        self.assertFalse(bad.ok)
+        self.assertIn("不降级", bad.reason)
+
+    def test_drain_all_queue_and_summary(self):
+        # 队列开启清空体力：先刷前序项，剩下精力用最后一项刷完，且不要求填预算
+        plan = training_plan.plan_queue(
+            "实战锻炼x2;动机分析x1", stamina=150, drain_all=True, budget=0, multiplier="single")
+        self.assertTrue(plan.ok)
+        self.assertEqual([r.dungeon for r in plan.rounds],
+                         ["实战锻炼", "实战锻炼", "动机分析", "动机分析", "动机分析"])
+        self.assertEqual(plan.stamina_after, 0)
+
+        # plan_from_config 走配置键 Training Drain All
+        plan_cfg = training_plan.plan_from_config(
+            {"Training Drain All": True, "Training Multiplier": "auto"}, stamina=150)
+        self.assertTrue(plan_cfg.ok)
+        self.assertTrue(plan_cfg.drain_all)
+        self.assertEqual(plan_cfg.planned_rounds, 3)
+        summary = training_plan.plan_summary(plan_cfg)
+        self.assertIn("清空体力模式", summary)
+        self.assertIn("实战锻炼×清空", summary)
 
 
 class RulesParsingTest(unittest.TestCase):

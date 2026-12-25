@@ -1,8 +1,7 @@
 """一键登录与小月卡流程（登录页 / 小月卡领取 / 奖励页关闭）。
 
-定位：供启动链路（tasks/launcher.py）或一条龙（tasks/one_dragon.py）后续接入的
-可复用 mixin + 独立调试任务壳；本文件不改 launcher.py / one_dragon.py / 任务页注册，
-接线方式见报告。
+定位：已以 EntryFlowMixin 接入启动链路（tasks/launcher.py 的 LauncherTask._handle_entry_flow），
+同时以 EntryFlowTask（visible=False）注册在 config.py 供隔离调试与单测。
 
 行为依据（参考，未在本工程实机复核）：
 - Els00Qan/ok-sp 的 entry.py 与 使用说明.md 的「启动并进入游戏 / 小月卡」段：
@@ -22,7 +21,7 @@
 - entry_rows_from_boxes(boxes, width, height) 把 ok-script OCR Box 转成归一化行；
 - EntryFlowController 纯两帧状态机（plan / mark_clicked，可注入时钟）；
 - EntryFlowMixin.run_entry_flow(...) 操作真实窗口（走宿主 click / 输入守卫 / ActionJournal）；
-- EntryFlowTask(EntryFlowMixin, GameTaskBase) 独立调试壳（hidden，未注册）。
+- EntryFlowTask(EntryFlowMixin, GameTaskBase) 独立调试壳（visible=False，已注册于 config.py）。
 
 隐私：脱敏手机号只在 classify_entry_rows 内用于校验与计算 account_key（hash），
 EntryCue 不保存也不打印原始脱敏手机号，日志只写「已保存脱敏手机号」。
@@ -599,7 +598,7 @@ class EntryFlowMixin:
 
 
 class EntryFlowTask(EntryFlowMixin, GameTaskBase):
-    """独立调试壳（visible=False，未在 config.py 注册）：供单跑/测试，接线由 lead 决定。"""
+    """独立调试壳（visible=False，已注册于 config.py；正式执行由 LauncherTask 驱动）。"""
 
     module_id = ENTRY_MODULE_ID
     title = "一键登录与小月卡"

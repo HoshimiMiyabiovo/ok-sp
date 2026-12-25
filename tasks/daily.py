@@ -9,12 +9,12 @@
 边界：
 - 只处理「城中漫游」页签当前可见列表里的「领取」；不点「前往/进行中」、不滚动列表、
   不切换「历练/作战范式」页签。
-- 领取后的界面还没有实机截图：用 OCR 的「领取」数量减少验证生效；验证不过就保存截图 +
+- 2026-12-17/19 实机已跑通领取与空列表：用 OCR 的「领取」数量减少验证生效；验证不过就保存截图 +
   全量 OCR 并报错，不放宽口径凑成功。
 - 邮箱领取默认跟着日常一起做（`Claim Mail` 默认 True），关掉就只做待办事项。
 
 结构：流程方法收在 `TodoDailyFlowMixin`，`TodoDailyTask` 是独立调试壳（任务页隐藏）；
-「一条龙」（tasks/one_dragon.py）复用同一个混入，日常入口统一走一条龙的 `Run Todo Daily` 开关。
+「一条龙」（tasks/one_dragon.py）复用同一个混入，日常入口统一走一条龙的 `待办事项` 开关（兼容旧 `Run Todo Daily`）。
 """
 
 import time
@@ -188,7 +188,7 @@ class TodoDailyTask(TodoDailyFlowMixin, MailClaimMixin, GameTaskBase):
             group="日常",
         )
         self.default_config.update(dict(TODO_DAILY_DEFAULT_CONFIG))
-        # 任务页唯一日常入口是「一条龙」；本类保留为子流程调试壳
+        # 日常执行统一走「一条龙」的「待办事项」开关；本类保留为子流程调试壳
         self.visible = False
 
     def run(self):

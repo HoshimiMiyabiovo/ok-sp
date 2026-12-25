@@ -27,15 +27,15 @@
   / `"buy_puzzle"`）；回执缺失/数量不符/异常都 mark_uncertain 保留 pending 并失败，
   不重复点击；浮层关闭后若回退到商城首页，下次购买前会重新走「思绪兑换 → 思维砂砾」；
 - 结束后 ESC 逐级退回并确认主世界（最多 4 次）；
-- 使用说明：限购**每月 1 号刷新**；本任务不放进每日一条龙（一条龙是每日流程，
-  不应每天尝试购买月度限购商品）。
+- 使用说明：限购**每月 1 号刷新**；默认作为一条龙启动时的月度状态检测步骤（本月未购才执行），
+  不每天重复进入商城。
 
-2026-12-20 晚使用者要求「放在启动一条龙的时候检测执行」：
+2026-12-20 晚起按使用者要求并入一条龙启动检测：
 - 不再单独占任务页/不再做成触发任务；改为一条龙（`OneDragonTask`）配置页最前面的
-  `Run Mall Monthly` 开关（默认开）。一条龙启动时先检测
+  `商城月度采购` 开关（兼容旧 `Run Mall Monthly`，默认开）。一条龙启动时先检测
   `configs/mall-monthly-state.json` 的 `purchased_month`：本月尚未成功采购 → 自动走同一套
   购买流程（仍走 `_attach_game` / 输入守卫 / 账本 / 回执核验），成功后写入当前月份；
-  本月已采购 → 直接跳过，不打开商城、不点击；关闭 `Run Mall Monthly` 则完全不做商城步骤；
+  本月已采购 → 直接跳过，不打开商城、不点击；关闭该开关则完全不做商城步骤；
 - 失败（含取证失败）不写月份，下一次运行一条龙会重新检测执行（仍受 ActionJournal pending 门控）；
 - 同月想强制重跑：人工删除 `configs/mall-monthly-state.json`；
 - `MallMonthlyTask` 退居 `visible=False` 的调试壳（单独手跑时无条件走流程、不读写月度状态）；
@@ -96,6 +96,12 @@ MALL_SIDEBAR_REGION = (40, 350, 300, 470)
 THOUGHT_TAB_REGION = (300, 110, 950, 190)
 # 商品卡片名称（只取内容区，避免左侧栏/顶部区域误命中）
 MALL_CARD_REGION = (270, 300, 1800, 850)
+# 「已售罄」标记（2026-12-21 实机：限购耗尽的商品会挪到列表末尾、名称被「已售罄」覆盖，
+# 卡片可能落到 y≈936，所以搜索区比 MALL_CARD_REGION 更高；x 仍从 270 起避开左侧栏）
+SOLD_OUT_TEXT = "已售罄"
+MALL_SOLD_OUT_REGION = (270, 180, 1900, 1080)
+# 商品名缺失但看到「已售罄」时，再读几帧复核（防 OCR 瞬时漏读商品名）
+MALL_SOLD_OUT_RECHECKS = 2
 # 道具详情弹窗整体区域
 DIALOG_REGION = (400, 230, 1520, 830)
 # 弹窗内商品名（实机「审视弹」框 (838,333)-(930,369)）
@@ -209,7 +215,7 @@ class MallFlowMixin:
     """商城月度采购子流程：主世界 → ESC 商城 → 思绪兑换 → 思维砂砾 → 买满两件 → 回主世界。
 
     宿主类需要提供 GameTaskBase 的公共工具（前台/取帧/点击/发送按键/OCR/模板匹配/
-    失败取证/配置读取/ActionJournal）。MallMonthlyTask 满足。
+    失败取证/配置读取/ActionJournal）。OneDragonTask 与 MallMonthlyTask 均满足。
     """
 
     def _purchase_monthly_mall(self):
@@ -429,7 +435,13 @@ class MallFlowMixin:
 
     def _purchase_mall_item(self, item_name, action_id):
         self._ensure_thought_gravel_page()
-        self._open_item_dialog(item_name)
+        item_box, sold_out = self._locate_target_card(item_name)
+        if sold_out:
+            self.log_info(
+                f"思维砂砾页未识别到「{item_name}」商品名，但连续 {1 + MALL_SOLD_OUT_RECHECKS} 次"
+                f"读到「{SOLD_OUT_TEXT}」标记（限购耗尽的商品名称会被覆盖），按本月已售罄跳过，不点击")
+            return f"{item_name} 已售罄（跳过）"
+        self._open_item_dialog(item_name, item_box)
         view = self._wait_dialog_view(item_name)
         if view is None or not view.complete:
             self._fail_with_evidence(
@@ -464,24 +476,39 @@ class MallFlowMixin:
         self._confirm_mall_purchase(item_name, view, target, action_id)
         return f"{item_name} x{target}（消耗 {view.cost}）"
 
-    def _open_item_dialog(self, item_name):
-        self._foreground_frame()
-        frame = self.frame
-        boxes = self._mall_ocr(frame)
-        if not self._is_thought_exchange_page(boxes):
-            self._fail_with_evidence(
-                "准备打开商品详情时不在思绪兑换页", "mall_thought_page_lost")
-        tab, gravel_hits, shards_hits = self._thought_tab_state(boxes)
-        if tab != "gravel":
-            self._fail_with_evidence(
-                f"准备打开「{item_name}」时页签不是思维砂砾（独有物品判定={tab}，"
-                f"砂砾 {gravel_hits}/碎片 {shards_hits}），不点击商品",
-                "mall_wrong_tab_before_buy")
-        item_box = self._find_item_box(boxes, item_name, frame)
-        if item_box is None:
-            self._fail_with_evidence(
-                f"思维砂砾页未识别到「{item_name}」商品卡片（只买指定两件，不猜坐标）",
-                "mall_item_missing")
+    def _locate_target_card(self, item_name):
+        """在当前（已确认是思维砂砾页的）网格里定位目标商品卡片。
+
+        返回 ``(item_box, sold_out)``：命中商品名返回 ``(Box, False)``；商品名缺失但多帧都
+        读到「已售罄」标记时按本月已售罄处理，返回 ``(None, True)``；既无商品名也无已售罄
+        证据则失败取证 ``mall_item_missing``（不猜坐标、不点击）。
+        """
+        checks = 1 + MALL_SOLD_OUT_RECHECKS
+        for attempt in range(1, checks + 1):
+            if attempt > 1:
+                self._safe_sleep(0.6)
+            self._foreground_frame()
+            frame = self.frame
+            boxes = self._mall_ocr(frame)
+            if not self._is_thought_exchange_page(boxes):
+                self._fail_with_evidence(
+                    "准备打开商品详情时不在思绪兑换页", "mall_thought_page_lost")
+            tab, gravel_hits, shards_hits = self._thought_tab_state(boxes)
+            if tab != "gravel":
+                self._fail_with_evidence(
+                    f"准备打开「{item_name}」时页签不是思维砂砾（独有物品判定={tab}，"
+                    f"砂砾 {gravel_hits}/碎片 {shards_hits}），不点击商品",
+                    "mall_wrong_tab_before_buy")
+            item_box = self._find_item_box(boxes, item_name, frame)
+            if item_box is not None:
+                return item_box, False
+            if not self._has_sold_out_marker(boxes, frame):
+                self._fail_with_evidence(
+                    f"思维砂砾页未识别到「{item_name}」商品卡片（只买指定两件，不猜坐标）",
+                    "mall_item_missing")
+        return None, True
+
+    def _open_item_dialog(self, item_name, item_box):
         self.log_info(f"点击商品「{item_box.name}」: {item_box}")
         self._ensure_foreground()
         self.click(item_box, after_sleep=DIALOG_SETTLE_SEC)
@@ -592,7 +619,7 @@ class MallFlowMixin:
             f"点击「确认」购买「{item_name}」x{target} 后识别到「{REWARD_OVERLAY_TEXT}」浮层，"
             f"数量 {overlay_count}")
         self.log_info(f"「{item_name}」购买回执核验通过：已获得 x{overlay_count}")
-        self._close_reward_overlay()
+        self._close_mall_reward_overlay()
 
     def _cancel_item_dialog(self, view):
         cancel = view.cancel_box
@@ -665,7 +692,7 @@ class MallFlowMixin:
                 return overlay_seen, None
             self._safe_sleep(RESULT_POLL_SEC)
 
-    def _close_reward_overlay(self):
+    def _close_mall_reward_overlay(self):
         self._foreground_frame()
         boxes = self._mall_ocr(self.frame)
         hints = [box for box in boxes or [] if REWARD_CLOSE_HINT in self._mall_compact(box)]
@@ -677,13 +704,13 @@ class MallFlowMixin:
         self.log_info(f"点击「{hint.name}」关闭奖励浮层: {hint}")
         self._ensure_foreground()
         self.click(hint, after_sleep=OVERLAY_SETTLE_SEC)
-        if not self._wait_overlay_closed():
+        if not self._wait_mall_overlay_closed():
             self._fail_with_evidence(
                 f"点击「{REWARD_CLOSE_HINT}」后「{REWARD_OVERLAY_TEXT}」浮层未关闭或未回到商城页",
                 "mall_reward_close_failed")
         self.log_info("已关闭「已获得」奖励浮层")
 
-    def _wait_overlay_closed(self, timeout=None):
+    def _wait_mall_overlay_closed(self, timeout=None):
         deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
         while True:
             self._foreground_frame()
@@ -815,6 +842,17 @@ class MallFlowMixin:
                 return box
         return None
 
+    def _has_sold_out_marker(self, boxes, frame=None):
+        rect = self._mall_region(MALL_SOLD_OUT_REGION, frame)
+        target = self._mall_compact(SOLD_OUT_TEXT)
+        for box in boxes or []:
+            if self._mall_compact(box) != target:
+                continue
+            cx, cy = self._mall_center(box)
+            if rect[0] <= cx <= rect[2] and rect[1] <= cy <= rect[3]:
+                return True
+        return False
+
     def _find_plus_button(self, frame=None):
         frame = self.frame if frame is None else frame
         if frame is None:
@@ -879,6 +917,41 @@ class MallFlowMixin:
             return None
         return values[0]
 
+    def _ocr_region_number(self, region, frame, scale=3.0):
+        """裁剪 + 放大指定区域做兜底 OCR，只接受唯一数字（空/多个/异常返回 None）。
+
+        2026-12-21 实机：兑换数量点到上限 5 后滑块停在右端，全屏 OCR 漏掉 18x24 的
+        滑条最大数字「5」（滑条最大读成 None → 读数不完整误判失败）；把该区域裁出来
+        放大 3 倍后 onnxocr 稳定读出 5（conf 1.00）。只在全屏读数缺失时兜底。
+        """
+        ocr_fn = getattr(self, "ocr", None)
+        if frame is None or ocr_fn is None or not hasattr(frame, "shape"):
+            return None
+        try:
+            x1, y1, x2, y2 = self._mall_region(region, frame)
+            height, width = frame.shape[:2]
+            x1 = max(0, min(width, int(round(x1))))
+            x2 = max(0, min(width, int(round(x2))))
+            y1 = max(0, min(height, int(round(y1))))
+            y2 = max(0, min(height, int(round(y2))))
+            if x2 <= x1 or y2 <= y1:
+                return None
+            crop = frame[y1:y2, x1:x2]
+            import cv2
+            enlarged = cv2.resize(
+                crop, None, fx=float(scale), fy=float(scale), interpolation=cv2.INTER_CUBIC)
+            boxes = ocr_fn(frame=enlarged, log=False) or []
+            values = set()
+            for box in boxes:
+                value = mall_rules.single_number(getattr(box, "name", None))
+                if value is not None:
+                    values.add(value)
+            if len(values) == 1:
+                return values.pop()
+        except Exception as exc:
+            self.log_info(f"区域兜底 OCR 失败（按未读到处理）: {exc}")
+        return None
+
     def _read_mall_dialog(self, frame, boxes=None):
         """把当前帧读成道具详情弹窗读数；不在弹窗/缺弹窗锚点返回 None。"""
         boxes = self._mall_ocr(frame) if boxes is None else (boxes or [])
@@ -889,13 +962,15 @@ class MallFlowMixin:
         dialog_texts = self._dialog_texts(boxes, frame)
         quantity = mall_rules.parse_quantity(dialog_texts)
         limit = mall_rules.parse_limit(dialog_texts)
+        slider_max = self._single_number_in_region(boxes, DIALOG_SLIDER_MAX_REGION, frame)
+        if slider_max is None:
+            slider_max = self._ocr_region_number(DIALOG_SLIDER_MAX_REGION, frame)
         return MallDialogView(
             item_name=self._read_dialog_item_name(boxes, frame),
             quantity=quantity,
             limit_remaining=limit[0] if limit else None,
             limit_total=limit[1] if limit else None,
-            slider_max=self._single_number_in_region(
-                boxes, DIALOG_SLIDER_MAX_REGION, frame),
+            slider_max=slider_max,
             cost=self._single_number_in_region(boxes, DIALOG_COST_REGION, frame),
             balance=self._single_number_in_region(boxes, DIALOG_BALANCE_REGION, frame),
             confirm_box=self._find_exact_box_in_region(
@@ -909,7 +984,10 @@ class MallFlowMixin:
                 and self._mall_has_containing(boxes, REWARD_CLOSE_HINT))
 
     def _read_reward_count(self, boxes, frame):
-        return self._single_number_in_region(boxes, REWARD_COUNT_REGION, frame)
+        count = self._single_number_in_region(boxes, REWARD_COUNT_REGION, frame)
+        if count is None:
+            count = self._ocr_region_number(REWARD_COUNT_REGION, frame, scale=2.0)
+        return count
 
     def _format_dialog_view(self, view):
         return (f"道具={view.item_name} 兑换数量={view.quantity} "
@@ -918,7 +996,7 @@ class MallFlowMixin:
 
 
 class MallMonthlyTask(MallFlowMixin, GameTaskBase):
-    """商城月度采购的隐藏调试壳（visible=False）；日常入口是一条龙配置里的 `Run Mall Monthly`。
+    """商城月度采购的隐藏调试壳（visible=False）；日常入口是一条龙配置里的 `商城月度采购`（旧 `Run Mall Monthly`）。
 
     单独手跑时无条件走完整购买流程（不读/不写月度状态文件），用于隔离调试与行内测试；
     任务页不再有独立「商城月度采购」入口。

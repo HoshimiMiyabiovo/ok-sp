@@ -17,7 +17,8 @@
 证据状态：本仓库没有剧情对话/确认框/剧情梗概实机截图夹具；规则与流程仅通过离线合成帧/假 OCR
 测试（tests/test_quest_flow.py），**未实机验证**。`Advance Prompt Feature` / `Skip Button Feature`
 默认模板名在当前 assets/templates 中不存在（缺失时自动退回 OCR/颜色形状启发式，不报错也不猜
-硬编码坐标）；实机取证后再补模板/区域配置，默认任务隐藏且未启用（TriggerTask `_enabled=False`）。
+硬编码坐标）；实机取证后再补模板/区域配置。任务页触发区可见（`visible=True`），但默认关闭
+（TriggerTask `_enabled=False`），需使用者手动开启后才会轮询。
 """
 
 import ctypes
@@ -32,6 +33,7 @@ from tasks import quest_rules
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
 from tasks.task_ui import apply_task_ui
+from tasks.ui_config import cfg_bool, cfg_float
 
 TRIGGER_INTERVAL = 0.4
 DEFAULT_CLICK_COOLDOWN = 1.0
@@ -148,8 +150,8 @@ class QuestFlowMixin:
 
         now = time.time() if now is None else float(now)
         state = self._quest_state()
-        auto_advance = self._cfg_bool("Auto Advance", True)
-        skip_story = self._cfg_bool("Skip Story", False)
+        auto_advance = cfg_bool(self.config, "自动推进对话", "Auto Advance", True)
+        skip_story = cfg_bool(self.config, "自动跳过剧情", "Skip Story", False)
         if not self._is_window_foreground():
             return self._quest_result(state, quest_rules.QuestAction(
                 quest_rules.ACTION_IDLE, reason="游戏窗口不在前台，放弃本轮"), False)
@@ -192,7 +194,7 @@ class QuestFlowMixin:
             view, skip_story=skip_story, auto_advance=auto_advance,
             confirm_pending=pending, confirm_clicks=int(state["confirm_clicks"]),
             max_confirm_clicks=max_clicks)
-        cooldown = max(0.0, self._cfg_float("Click Cooldown (s)", DEFAULT_CLICK_COOLDOWN))
+        cooldown = max(0.0, cfg_float(self.config, "点击间隔（秒）", "Click Cooldown (s)", DEFAULT_CLICK_COOLDOWN))
         if action.is_input and now < float(state["cooldown_until"]):
             throttled = replace(action, reason=action.reason + "（点击冷却中）")
             return self._quest_result(state, throttled, False, log=False)
@@ -389,7 +391,7 @@ class QuestFlowMixin:
 
 
 class QuestFlowTask(QuestFlowMixin, GameTaskBase, TriggerTask):
-    """自动推进剧情触发任务（默认隐藏、`_enabled=False`；离线验证，未实机取证）。"""
+    """自动推进剧情触发任务（任务页触发区可见、默认 `_enabled=False`；离线验证，未实机取证）。"""
 
     module_id = "quest_flow"
     title = "自动推进剧情"
@@ -407,8 +409,21 @@ class QuestFlowTask(QuestFlowMixin, GameTaskBase, TriggerTask):
             icon="chat",
             group="日常",
         )
-        self.default_config.update(QUEST_DEFAULT_CONFIG)
-        self.config_description.update(QUEST_CONFIG_DESCRIPTION)
+        self.default_config.update({
+            "自动推进对话": True,
+            "自动跳过剧情": False,
+            "点击间隔（秒）": DEFAULT_CLICK_COOLDOWN,
+        })
+        self.config_description.update({
+            "自动推进对话": "遇到剧情对话时自动点继续或按空格，出现选项时保留手动选择",
+            "自动跳过剧情": "自动点击跳过按钮与无风险确认框（遇奖励或消费提示会停下）",
+            "点击间隔（秒）": "两次自动推进或点击之间的最小间隔",
+        })
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({
+            "点击间隔（秒）": {"min": 0.3, "max": 5.0, "step": 0.1},
+        })
         self.trigger_interval = TRIGGER_INTERVAL
         # 2026-12-21：常驻触发任务在任务页触发区显示（默认 _enabled=False，未实机验证；
         # 需使用者手动开启后才会轮询画面）

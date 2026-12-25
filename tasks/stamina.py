@@ -1,7 +1,7 @@
-"""白银之城「清体力」任务：打开「实战锻炼」历练副本。
+"""白银之城「历练清体力」任务：按配置进入历练副本（默认日常筹备·实战锻炼，支持全部 5 分类与周本）。
 
 页面取证（2026-12-16 实机试跑截图，UID/延迟已按既有口径涂黑，见 ok_templates/）：
-- daily_training_goal.png：ESC 待办事项 → 点「历练」页签后的落点（默认选中「培养目标」，左侧是四个分类）
+- daily_training_goal.png：ESC 待办事项 → 点「历练」页签后的落点（默认选中「培养目标」，左侧为分类栏，共 5 个分类）
 - daily_training.png：点左侧「日常筹备」后的关卡卡片页（实战锻炼/动机分析/资金筹集，各带「前往」）
 - daily_training_map.png：点关卡「前往」后的地图详情页（「消耗精力」「快速移动」）
 - daily_training_open_prompt.png：快速移动后回到主世界传送点，走到沙漏边缘出现「F 开启历练」提示
@@ -9,14 +9,13 @@
 - daily_training_combat.png：点「进入历练」后的副本内 HUD（顶部倒计时 +「击败所有敌人：0/10」）
 
 流程（每一步 OCR 确认）：
-主世界 → ESC → 待办事项 → 「历练」页签 → 左侧「日常筹备」→ 实战锻炼的「前往」
-→（地图详情页 →「快速移动」）→ 主世界传送点 → 小步往前走直到识别到「开启历练」→ 按 F
-→ 确认「实战锻炼」详情页 → 点「进入历练」→ 确认副本内 HUD（「击败所有敌人」）。
+主世界 → ESC → 待办事项 → 「历练」页签 → 左侧目标分类（默认「日常筹备」）→ 目标副本的「前往」
+→（普通本：地图详情页「快速移动」→ 主世界传送点 → 小步靠近「开启历练」→ 按 F → 详情页可选选难度 →「进入历练」；
+  重案回顾周本：详情页可选选难度 → 搭档页「开始战斗」/ 次数已满确认）→ 确认副本内 HUD。
 
-边界：`StaminaTask` 只负责「开启副本」。进入副本后任务到此结束——战斗/回沙漏领奖/回主世界
-交给「一条龙」（tasks/one_dragon.py 的 OneDragonTask：进本 → 驱动自动战斗 → 等回主世界 →
-`TrainingClaimFlowMixin` 回沙漏按 F「领取奖励」→ 选档 → 核验「历练成功」→「退出历练」；
-2026-12-20 使用者截图取证，见 tasks/training_claim.py）。
+边界：`StaminaTask` 单跑只负责「开启副本」，同时在任务页（`visible=True`）作为「一条龙」的主从配置卡片，
+负责配置分类、副本、倍率、场次、预算、预留、队列与续战选项；副本内战斗与回沙漏领奖由「一条龙」
+（`tasks/one_dragon.py` + `TrainingFlowMixin` + `TrainingClaimFlowMixin`）接管。
 流程方法收在 `StaminaFlowMixin`，一条龙直接复用，不再维护第二套进入副本的按钮序列。
 """
 
@@ -29,6 +28,12 @@ from tasks import training_dungeons, training_plan, training_rules
 from tasks.daily import TODO_PAGE_TEXTS
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
 from tasks.task_ui import apply_task_ui
+from tasks.ui_config import (
+    TRAINING_CATEGORY_DUNGEON_KEYS,
+    TRAINING_MULTIPLIER_LABELS,
+    merged_task_config,
+    stamina_config_to_runtime,
+)
 
 ESC_MENU_ENTRY_TEXT = "待办事项"
 TRAINING_TAB_TEXT = "历练"
@@ -117,7 +122,7 @@ STAMINA_DEFAULT_CONFIG.update(TRAINING_FLOW_DEFAULT_CONFIG)
 
 
 class StaminaFlowMixin:
-    """清体力开启副本子流程：主世界 → 待办事项 → 历练 → 实战锻炼 → 进入副本并确认 HUD。"""
+    """清体力开启副本子流程：主世界 → 待办事项 → 历练 → 目标分类/副本（含周本/可选难度）→ 进入副本并确认 HUD。"""
 
     # ---------------- 待办事项 → 历练页签 ----------------
 
@@ -639,33 +644,107 @@ class StaminaFlowMixin:
             self._safe_sleep(1)
 
 
+STAMINA_UI_DEFAULT_CONFIG = {
+    "历练分类": "日常筹备",
+    "日常筹备副本": "实战锻炼",
+    "潜质探索副本": "燃烧实验",
+    "行装整顿副本": "狼王的狩猎",
+    "手法积累副本": "英雄的道路",
+    "重案回顾副本": "永恒与瞬息",
+    "领奖倍率": TRAINING_MULTIPLIER_LABELS[0],
+    "清空体力": False,
+    "最大场次": 1,
+    "精力预算": 0,
+    "预留精力": 0,
+    "副本内自动战斗": True,
+    "高级选项": False,
+    "多副本队列": "",
+    "结算直接再来一次": False,
+}
+
+STAMINA_UI_CONFIG_DESCRIPTION = {
+    "历练分类": "选择要刷的历练大类，下方会自动显示对应分类的副本列表",
+    "日常筹备副本": "日常筹备分类下要刷的副本（单场 30 精力）",
+    "潜质探索副本": "潜质探索分类下要刷的副本（单场 30 精力）",
+    "行装整顿副本": "行装整顿分类下要刷的副本（单场 30 精力）",
+    "手法积累副本": "手法积累分类下要刷的副本（单场 30 精力）",
+    "重案回顾副本": "每周首领副本（单场 60 精力，仅单倍档）",
+    "领奖倍率": "通关回沙漏领奖时选择的精力倍率；重案回顾固定单倍",
+    "清空体力": "打到不能打为止（忽略最大场次和精力预算，仍遵守领奖倍率、预留精力与周本奖励次数上限）",
+    "最大场次": "单次最多刷取几场副本（1-8 场）",
+    "精力预算": "本轮最多消耗的精力上限（0 表示不限，仅单场有效；多场请填预算）",
+    "预留精力": "每次领奖后至少保留的精力余额，不足时自动停止",
+    "副本内自动战斗": "进本后自动战斗；关闭时仅等待副本结束（用于排查流程）",
+    "高级选项": "展开多副本队列与原地续战等进阶设置",
+    "多副本队列": "按顺序刷多个副本，如「实战锻炼x2;动机分析x1」，留空则只刷上方单个副本",
+    "结算直接再来一次": "领奖结算页直接点「再来一次」继续挑战（未实机校准，默认关闭）",
+}
+
+STAMINA_UI_CONFIG_TYPE = {
+    "历练分类": {
+        "type": "drop_down",
+        "options": list(training_dungeons.CATEGORY_ORDER),
+        "sub_configs": dict(TRAINING_CATEGORY_DUNGEON_KEYS),
+    },
+    **{
+        key: {
+            "type": "drop_down",
+            "options": list(training_dungeons.dungeon_names(category)),
+        }
+        for category, key in TRAINING_CATEGORY_DUNGEON_KEYS.items()
+    },
+    "领奖倍率": {
+        "type": "drop_down",
+        "options": list(TRAINING_MULTIPLIER_LABELS),
+    },
+    "清空体力": {
+        "sub_configs": {
+            False: ["最大场次", "精力预算"],
+        },
+    },
+    "最大场次": {"min": 1, "max": 8, "step": 1},
+    "精力预算": {"min": 0, "max": 240, "step": 30},
+    "预留精力": {"min": 0, "max": 240, "step": 10},
+    "高级选项": {
+        "sub_configs": {
+            True: ["多副本队列", "结算直接再来一次"],
+        },
+    },
+}
+
+
 class StaminaTask(StaminaFlowMixin, GameTaskBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         apply_task_ui(
             self,
-            name="清体力",
-            description="进「实战锻炼」开启历练副本",
+            name="历练清体力",
+            description="配置副本倍率场次，单跑仅进本",
             icon="pulse",
             group="日常",
         )
-        self.default_config.update(dict(STAMINA_DEFAULT_CONFIG))
-        # 任务页唯一日常入口是「一条龙」；本类保留为子流程调试壳（一条龙用 Run Stamina 开关）
-        self.visible = False
+        self.default_config.update(dict(STAMINA_UI_DEFAULT_CONFIG))
+        self.config_description.update(dict(STAMINA_UI_CONFIG_DESCRIPTION))
+        if not hasattr(self, "config_type") or self.config_type is None:
+            self.config_type = {}
+        self.config_type.update({k: dict(v) for k, v in STAMINA_UI_CONFIG_TYPE.items()})
+        # 独立可见的日常子任务卡片：一条龙运行「历练清体力」时自动读取此处的配置。
+        self.visible = True
 
     def run(self):
         if not is_admin():
             raise TaskDisabledException(
                 "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
-        self._assert_claim_journal_clear()
-        self._attach_game()
-        self._ensure_main_world("清体力", "stamina_not_main_world")
-        self._open_training_tab()
-        self._select_training_category()
-        self._open_dungeon_entry()
-        self._approach_open_prompt()
-        self._press_open_prompt()
-        self._enter_dungeon()
-        self.log_info(
-            "已进入历练副本「%s」（清体力只负责开启副本；战斗/回主世界请用一条龙）"
-            % self._training_dungeon_name())
+        with merged_task_config(self, stamina_config_to_runtime(self.config)):
+            self._assert_claim_journal_clear()
+            self._attach_game()
+            self._ensure_main_world("清体力", "stamina_not_main_world")
+            self._open_training_tab()
+            self._select_training_category()
+            self._open_dungeon_entry()
+            self._approach_open_prompt()
+            self._press_open_prompt()
+            self._enter_dungeon()
+            self.log_info(
+                "已进入历练副本「%s」（清体力只负责开启副本；战斗/回主世界请用一条龙）"
+                % self._training_dungeon_name())

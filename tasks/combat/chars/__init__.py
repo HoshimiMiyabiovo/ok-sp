@@ -8,8 +8,9 @@
 - firtho.py     Firtho     法索       4★ 辐射·生存治疗（斜角诊所医生）
 
 输出轴按 docs/silver_palace_combat_rotations.md 整理，只使用 BaseChar 的动作封装；
-满弹药/满能量条（is_player_ammo_full / is_player_energy_full）已按实机帧定标，侦探强化长按 E
-受满能量条与 skill_available 双重门控；势能数值、电锯速度、甜度/蓬松、血清数量、技能 CD 等读屏尚未实机校准。
+侦探满弹药/6 格子弹计数（is_player_ammo_full / get_player_ammo_count）与满能量条（is_player_energy_full）
+已按实机帧定标，其中侦探强化长按 E 只受满能量条门控（require_available=False，绕过盲发冷却）；
+势能数值、电锯速度、甜度/蓬松、血清数量、技能 CD 等读屏尚未实机校准。
 2026-12-18 起 E/Q/F 接入动作门控；2026-12-19 处决提示读屏实机校准后，E/Q 仍按 Assumed Actions
 盲发并带发键冷却，F 处决只在识别到 F 键帽 + 红白圆环提示且冷却结束时按（execute 不再盲发）；
 parry/extra 不在盲发名单（化解由红黄闪光判定触发）。

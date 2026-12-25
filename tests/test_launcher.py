@@ -164,9 +164,9 @@ class GameInstallConfigTest(unittest.TestCase):
         legacy.write_text(json.dumps({"Launcher Path": r"D:\Game\Launcher.exe",
                                       "Launcher UI Timeout": 180}), encoding="utf-8")
         self.assertTrue(game_env.migrate_legacy_task_config(folder))
-        migrated = json.loads((Path(folder) / "Game Install.json").read_text(encoding="utf-8"))
-        self.assertEqual(migrated["Launcher Path"], r"D:\Game\Launcher.exe")
-        self.assertEqual(migrated["Game Exe"], GAME_EXE)
+        migrated = json.loads((Path(folder) / f"{game_env.GAME_INSTALL_NAME}.json").read_text(encoding="utf-8"))
+        self.assertEqual(migrated["官方启动器路径"], r"D:\Game\Launcher.exe")
+        self.assertEqual(migrated["游戏进程名"], GAME_EXE)
         # 已经在全局配置里存在 → 绝不再覆盖用户改过的值
         self.assertFalse(game_env.migrate_legacy_task_config(folder))
 
@@ -177,7 +177,7 @@ class GameInstallConfigTest(unittest.TestCase):
         (Path(folder) / "LauncherTask.json").write_text(
             json.dumps({"Launcher Path": "", "Game Exe": GAME_EXE}), encoding="utf-8")
         self.assertFalse(game_env.migrate_legacy_task_config(folder))
-        self.assertFalse((Path(folder) / "Game Install.json").exists())
+        self.assertFalse((Path(folder) / f"{game_env.GAME_INSTALL_NAME}.json").exists())
 
 
 class TaskConfigParsingTest(unittest.TestCase):
@@ -190,7 +190,13 @@ class TaskConfigParsingTest(unittest.TestCase):
             task._start_button_texts(), ["开始游戏", "进入游戏", "点击开始", "启动游戏"])
 
     def test_main_world_features_empty_means_skip(self):
-        self.assertEqual(FakeLauncher()._main_world_features(), [])
+        self.assertEqual(FakeLauncher({"Main World Features": ""})._main_world_features(), [])
+
+    def test_main_world_features_missing_uses_default(self):
+        self.assertEqual(
+            FakeLauncher()._main_world_features(),
+            ["main_world_key_h", "main_world_key_alt", "main_world_key_tab"],
+        )
 
     def test_main_world_features_parsed(self):
         task = FakeLauncher({"Main World Features": " main_world_bag , main_world_esc "})
@@ -213,15 +219,14 @@ class TaskConfigParsingTest(unittest.TestCase):
         with mock.patch.object(BaseTask, "__init__", fake_base_init):
             task = LauncherTask()
         for key in ("Launcher Path", "Game Exe", "Launcher UI Timeout", "Game Start Timeout",
-                    "Allow TapTap Shortcut", "Clean Zombie Processes"):
+                    "Allow TapTap Shortcut", "Clean Zombie Processes",
+                    "Start Button Texts", "Title Screen Texts", "Main World Features"):
             self.assertNotIn(key, task.default_config, key)
-        for key in ("Start Button Texts", "Title Screen Texts", "Main World Features",
-                    "Main World Threshold", "Start Timeout", "Title Screen Timeout",
-                    "Manual Action Texts", "Manual Action Timeout"):
+        for key in ("启动超时（秒）", "标题页超时（秒）", "启用一键登录", "自动领取小月卡"):
             self.assertIn(key, task.default_config, key)
-        # 面板自带逐字段说明，不用再把流程抄进副标题
-        self.assertIn("Start Timeout", task.config_description)
-        self.assertEqual(task.default_config["Start Timeout"], START_TIMEOUT)
+            self.assertIn(key, task.config_description, key)
+        self.assertEqual(task.default_config["启动超时（秒）"], START_TIMEOUT)
+        self.assertGreater(task.default_config["标题页超时（秒）"], 0)
 
     def test_game_install_global_option_registered(self):
         from config import config as app_config
@@ -230,16 +235,16 @@ class TaskConfigParsingTest(unittest.TestCase):
         self.assertIn(game_env.GAME_INSTALL_NAME, names)
         option = next(o for o in app_config["global_configs"]
                       if o.name == game_env.GAME_INSTALL_NAME)
-        for key in ("Install Root", "Launcher Path", "Game Exe"):
+        for key in ("游戏安装目录", "官方启动器路径", "游戏进程名"):
             self.assertIn(key, option.default_config)
             self.assertIn(key, option.config_description)
         # 路径字段用选择器：手打路径打错一个字会表现为「启动器不存在」，很难自查
-        self.assertEqual(option.config_type["Install Root"]["type"], "file_selector")
-        self.assertEqual(option.config_type["Install Root"]["selector_type"], "folder")
-        self.assertEqual(option.config_type["Launcher Path"]["selector_type"], "file")
+        self.assertEqual(option.config_type["游戏安装目录"]["type"], "file_selector")
+        self.assertEqual(option.config_type["游戏安装目录"]["selector_type"], "folder")
+        self.assertEqual(option.config_type["官方启动器路径"]["selector_type"], "file")
         # 入库默认不许带本机路径
-        self.assertEqual(option.default_config["Install Root"], "")
-        self.assertEqual(option.default_config["Launcher Path"], "")
+        self.assertEqual(option.default_config["游戏安装目录"], "")
+        self.assertEqual(option.default_config["官方启动器路径"], "")
 
     def test_game_exe_read_from_global_config(self):
         task = FakeLauncher(global_config={"Game Exe": "Custom-Win64-Shipping.exe"})
@@ -342,8 +347,8 @@ class LauncherPathTest(unittest.TestCase):
         with self.assertRaises(TaskDisabledException) as ctx:
             task._resolve_launcher_path()
         self.assertIn("不存在", str(ctx.exception))
-        # 提示必须指到新位置（设置页 Game Install），不能再说「任务配置」
-        self.assertIn("Game Install", str(ctx.exception))
+        # 提示必须指到新位置（设置页「游戏安装」），不能再说「任务配置」
+        self.assertIn("游戏安装", str(ctx.exception))
 
     def test_install_root_derives_launcher_path(self):
         # 只填安装根时，启动器路径由固定布局派生，少一份会不一致的真相
@@ -379,7 +384,7 @@ class LauncherPathTest(unittest.TestCase):
                 mock.patch.object(LauncherTask, "_discover_launcher_from_registry", return_value=""):
             with self.assertRaises(TaskDisabledException) as ctx:
                 task._resolve_launcher_path()
-        self.assertIn("Launcher Path", str(ctx.exception))
+        self.assertIn("官方启动器路径", str(ctx.exception))
 
 
 class TitleScreenTest(unittest.TestCase):
@@ -441,7 +446,7 @@ class TitleScreenTest(unittest.TestCase):
         self.assertIn("等待标题页", fail.call_args[0][0])
 
     def test_optional_skips_when_already_running_past_title(self):
-        task = FakeLauncher()
+        task = FakeLauncher({"Main World Features": ""})
         with mock.patch.object(task, "_refresh_title_box", return_value=None), \
                 mock.patch.object(task, "_find_update_restart_dialog", return_value=None), \
                 mock.patch.object(task, "_title_menus_visible", return_value=False), \
@@ -490,14 +495,14 @@ class TitleScreenTest(unittest.TestCase):
             self.assertFalse(task._handle_title_screen(optional=True))
 
     def test_enter_game_handles_title_then_skips_main_world(self):
-        task = FakeLauncher()
+        task = FakeLauncher({"Main World Features": ""})
         with mock.patch.object(task, "_handle_title_screen", return_value=True) as title:
             task._enter_game(already_running=False)
         title.assert_called_once_with(optional=False)
         self.assertTrue(any("跳过主世界确认" in log for log in task.logs))
 
     def test_enter_game_when_running_does_not_require_title(self):
-        task = FakeLauncher()
+        task = FakeLauncher({"Main World Features": ""})
         with mock.patch.object(task, "_handle_title_screen", return_value=False) as title:
             task._enter_game(already_running=True)
         title.assert_called_once_with(optional=True)

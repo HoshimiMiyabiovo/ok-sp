@@ -512,7 +512,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         ])
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
-        self.assertEqual(task.turns, [(260, 0), (260, 0)])
+        self.assertEqual(task.turns, [(1800, 0), (1800, 0)])
         self.assertEqual(task.steps, [("w", 0.18)])
         self.assertTrue(task.has_log("转向 2 步，行走 1 步"))
 
@@ -527,7 +527,8 @@ class TrainingClaimFlowTest(unittest.TestCase):
         ])
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
-        self.assertEqual(task.turns, [(154, 0)])
+        # error = (1380+20) - 960 = +440px (<25% 屏宽 480px) -> 440 * 2.0 = 880
+        self.assertEqual(task.turns, [(880, 0)])
         self.assertEqual(task.steps, [("w", 0.18)])
         self.assertTrue(task.has_log("转向 1 步，行走 1 步"))
 
@@ -545,7 +546,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         task.marker_frames = [[], [], [marker], [], [], [], []]
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
-        self.assertEqual(task.turns, [(260, 0), (260, 0)])
+        self.assertEqual(task.turns, [(1800, 0), (1800, 0)])
         self.assertEqual(task.steps, [("w", 0.18)])
 
     def test_open_prompt_means_not_cleared_and_fails_without_input(self):
@@ -603,6 +604,156 @@ class TrainingClaimFlowTest(unittest.TestCase):
         progress = task._update_dungeon_progress()
         self.assertEqual(progress["kills"], None)
         self.assertTrue(task.has_log("读取副本进度失败"))
+
+    def test_aligns_174px_offset_before_walking(self):
+        # 复现 2026-12-22 12:39：沙漏在 (1134, 314)，偏右 +174px（9.0%）——旧阈值 10% 会跳过对准直接走歪
+        marker_off = B(CLAIM_MARKER_FEATURE, 1114, 301, 39, 27)
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_off], [marker_ok], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        # error = 1133.5 - 960 = +173.5px -> int(173.5 * 2.0) = 347
+        self.assertEqual(task.turns, [(347, 0)])
+        self.assertEqual(task.steps, [("w", 0.18)])
+
+    def test_realigns_mid_approach_when_marker_drifts(self):
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        marker_drifted = B(CLAIM_MARKER_FEATURE, 1100, 301, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_ok], [marker_drifted], [marker_ok], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        # error = 1119.5 - 960 = +159.5px -> int(159.5 * 2.0) = 319
+        self.assertEqual(task.turns, [(319, 0)])
+        self.assertEqual(task.steps, [("w", 0.18), ("w", 0.18)])
+
+    def test_edge_marker_uses_full_fast_turn(self):
+        # 复现 2026-12-21 15:35：右缘离屏箭头标记 (1662, 482)，dx=+702px，应整步快转
+        marker_edge = B(CLAIM_MARKER_FEATURE, 1642, 468, 39, 27)
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_edge], [marker_ok], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [(1800, 0)])
+        self.assertEqual(task.steps, [("w", 0.18)])
+
+    def test_small_offset_respects_min_align_dx_and_custom_turn_cap(self):
+        task = FakeClaimTask()
+        # 误差 +85px (>±77px)：85 * 2.0 = 170 < CLAIM_ALIGN_MIN_DX(200) -> 抬升到 200
+        self.assertEqual(task._compute_align_dx(85, 1920, 1800), 200)
+        self.assertEqual(task._compute_align_dx(-85, 1920, 1800), -200)
+        # 用户自定义较小 turn_px=120 时，下限不超过 turn_px
+        self.assertEqual(task._compute_align_dx(85, 1920, 120), 120)
+        self.assertEqual(task._compute_align_dx(-85, 1920, 120), -120)
+
+    def test_align_exhausted_never_blind_walks_w(self):
+        # 标记始终偏右且无法对准：耗尽对准与恢复额度后直接失败取证，绝不盲走 W
+        marker_edge = B(CLAIM_MARKER_FEATURE, 1642, 468, 39, 27)
+        task = FakeClaimTask({"Claim Locate Timeout": 200}, frames=[(None, [])])
+        task.marker_frames = [[marker_edge]]
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertEqual(task.shots, ["training_claim_prompt_not_found"])
+        self.assertIn("src=template", str(ctx.exception))
+        # 没有任何 W 盲走，只有恢复时的 S 后退
+        self.assertFalse(any(key == "w" for key, _ in task.steps))
+
+    def test_decreasing_distance_walks_past_12_steps_without_retreat(self):
+        # 从 16m 连续缩短到 3m（14 步 W）：不应在 12 步处强制倒退 S
+        frames = [(None, [B(f"{d}m", 940, 320, 40, 16)]) for d in range(16, 2, -1)]
+        frames += [
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ]
+        task = FakeClaimTask({"Max Approach Steps": 12}, frames=frames)
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(len(task.steps), 14)
+        self.assertTrue(all(key == "w" for key, _ in task.steps))
+
+    def test_stalled_distance_triggers_short_recovery_and_strafe(self):
+        frames = [
+            (None, [B("10m", 940, 320, 40, 16)]),
+            (None, [B("10m", 940, 320, 40, 16)]),
+            (None, [B("10m", 940, 320, 40, 16)]),
+            (None, [B("10m", 940, 320, 40, 16)]),
+            # 恢复（后退 2 + 侧移 D 2）后重新看到更近距离
+            (None, [B("6m", 940, 320, 40, 16)]),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ]
+        task = FakeClaimTask(frames=frames)
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        keys = [k for k, _ in task.steps]
+        self.assertEqual(keys, ["w", "w", "w", "s", "s", "d", "d", "w"])
+        self.assertTrue(task.has_log("沙漏逼近恢复第 1 轮"))
+
+    def test_marker_lost_one_frame_while_walking_waits_before_turning(self):
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_ok], [], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [])
+        self.assertEqual(task.steps, [("w", 0.18)])
+
+    def test_region_ocr_skips_distance_when_template_hits_without_need_distance(self):
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        task = FakeClaimTask(frames=[(None, [])])
+        task.marker_frames = [[marker_ok]]
+        calls = []
+
+        def fake_ocr(x=0, y=0, to_x=1, to_y=1, **kwargs):
+            calls.append((round(x, 2), round(y, 2), round(to_x, 2), round(to_y, 2)))
+            return []
+
+        task.ocr = fake_ocr
+        task._foreground_frame()
+        info = task._read_claim_world_info(need_distance=False)
+        self.assertEqual(info["state"], "marker")
+        self.assertEqual(info["source"], "template")
+        self.assertIsNone(info["dist_m"])
+        self.assertEqual(len(calls), 1)  # 仅跑交互提示小区域 OCR，未跑距离区 OCR
+
+        info2 = task._read_claim_world_info(need_distance=True)
+        self.assertEqual(info2["state"], "marker")
+        self.assertEqual(len(calls), 3)  # 新增一次紧贴徽记下方小裁剪区 OCR
 
 
 if __name__ == "__main__":

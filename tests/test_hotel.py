@@ -814,16 +814,365 @@ class HotelTaskMetadataTest(unittest.TestCase):
         self.assertEqual(task.name, "希尔伯特旅馆")
         self.assertTrue(task.description)
         self.assertTrue(task.icon)
-        self.assertEqual(task.group_name, "骨架")
+        self.assertEqual(task.group_name, "活动")
         self.assertFalse(task.visible)
         self.assertFalse(task.default_config[HOTEL_ENABLE_KEY])
-        self.assertFalse(task.default_config["Hotel Claim Incentive"])
-        self.assertEqual(task.default_config["Hotel Incentive Budget"], 60)
-        self.assertEqual(task.default_config["Hotel Card Point"], "0.5, 0.3083")
-        self.assertIn("Combat Features", task.default_config)
+        self.assertFalse(task.default_config["自动领取住宿激励"])
+        self.assertEqual(task.default_config["激励预算"], 60)
+        self.assertEqual(task.default_config["选卡策略"], "固定选中间")
+        self.assertEqual(HOTEL_DEFAULT_CONFIG["Hotel Card Point"], "0.5, 0.3083")
+        self.assertEqual(HOTEL_DEFAULT_CONFIG["Hotel Run Timeout"], 900)
+        self.assertFalse(HOTEL_DEFAULT_CONFIG["Hotel Allow Post Combat Renew"])
+        self.assertFalse(HOTEL_DEFAULT_CONFIG["Hotel Card Fallback Middle"])
+        self.assertEqual(HOTEL_DEFAULT_CONFIG["Hotel Recommended Team Text"], "")
+        self.assertEqual(HOTEL_DEFAULT_CONFIG["Hotel Final Reward Texts"], "")
         self.assertEqual(HilbertHotelFlowTask.evidence, EvidenceLevel.PLANNED)
         self.assertTrue(issubclass(HilbertHotelFlowTask, BaseCombatTask))
         self.assertTrue(callable(getattr(task, "run_combat_round", None)))
+
+
+class HotelP2RulesTest(unittest.TestCase):
+    def test_default_run_timeout_is_900(self):
+        self.assertEqual(hotel_rules.DEFAULT_RUN_TIMEOUT, 900)
+        self.assertEqual(HOTEL_DEFAULT_CONFIG["Hotel Run Timeout"], 900)
+
+    def test_recommended_team_rules_and_roster_verification(self):
+        self.assertEqual(hotel_rules.parse_team_mode("recommended"), "recommended")
+        self.assertEqual(hotel_rules.parse_team_mode("推荐编队"), "recommended")
+        self.assertEqual(hotel_rules.parse_team_mode("keep"), "keep")
+        self.assertIsNone(hotel_rules.parse_team_mode("unknown"))
+
+        action, reason = hotel_rules.team_decision("recommended", ["推荐编队"], "")
+        self.assertIsNone(action)
+        self.assertIn("Hotel Recommended Team Text", reason)
+
+        action, label = hotel_rules.team_decision(
+            "recommended", ["登记入住", "推荐编队"], recommended_text="推荐编队")
+        self.assertEqual((action, label), ("recommended", "推荐编队"))
+
+        action, _ = hotel_rules.team_decision(
+            "recommended", ["登记入住"], recommended_text="推荐编队")
+        self.assertIsNone(action)
+
+        self.assertTrue(hotel_rules.recommended_team_ready(["侦探", "劳伦"], ("侦探", "劳伦")))
+        self.assertFalse(hotel_rules.recommended_team_ready(["侦探"], ("侦探", "劳伦")))
+        self.assertTrue(hotel_rules.recommended_team_ready(["任意"], ()))
+
+    def test_card_column_scoring_by_keyword_and_roster(self):
+        self.assertEqual(hotel_rules.normalize_card_strategy(""), "middle")
+        self.assertEqual(hotel_rules.normalize_card_strategy("增益"), "keyword")
+        self.assertEqual(hotel_rules.normalize_card_strategy("阵容"), "roster")
+        self.assertIsNone(hotel_rules.normalize_card_strategy("invalid"))
+
+        self.assertEqual(
+            hotel_rules.parse_card_slots("0.2,0.3; 0.5,0.31; 0.8,0.3"),
+            ((0.2, 0.3), (0.5, 0.31), (0.8, 0.3)),
+        )
+        self.assertEqual(hotel_rules.parse_card_slots(""), ())
+        self.assertIsNone(hotel_rules.parse_card_slots("0.2,0.3; 0.5,0.3"))
+        self.assertIsNone(hotel_rules.parse_card_slots("1.2,0.3; 0.5,0.3; 0.8,0.3"))
+
+        boxes = [
+            box("催化剂选择", x=850, y=50, width=200, height=40),
+            box("降低生命上限", x=100, y=350, width=220, height=40),
+            box("重力势能增伤", x=1350, y=350, width=220, height=40),
+            box("普通攻击", x=850, y=350, width=220, height=40),
+        ]
+        cols = hotel_rules.partition_card_columns(boxes, frame_width=1920, frame_height=1080)
+        self.assertEqual(len(cols[0]), 1)
+        self.assertEqual(len(cols[1]), 1)
+        self.assertEqual(len(cols[2]), 1)
+
+        chosen, candidates, _ = hotel_rules.select_card_column(
+            cols, strategy="roster", roster_names=("侦探",), category="催化剂选择",
+            fallback_middle=False)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.slot_index, 2)
+        self.assertLess(candidates[0].score, 0)
+
+        # 并列/全 0 分默认不猜点，开 fallback_middle 才退回中间
+        tie_cols = ((box("甲", 100, 350),), (box("乙", 850, 350),), (box("丙", 1400, 350),))
+        chosen_none, _, reason = hotel_rules.select_card_column(
+            tie_cols, strategy="keyword", preferred=("暴击",), fallback_middle=False)
+        self.assertIsNone(chosen_none)
+        self.assertIn("0 分", reason)
+        chosen_mid, _, _ = hotel_rules.select_card_column(
+            tie_cols, strategy="keyword", preferred=("暴击",), fallback_middle=True)
+        self.assertEqual(chosen_mid.slot_index, 1)
+
+        # 用户屏蔽词重罚压过偏好词
+        blocked_cols = (
+            (box("暴击且扣血", 100, 350),),
+            (box("生命回复", 850, 350),),
+            (box("无关", 1400, 350),),
+        )
+        chosen_safe, _, _ = hotel_rules.select_card_column(
+            blocked_cols, strategy="roster", preferred=("暴击",), blocked=("扣血",),
+            roster_names=("考狄莱",), category="礼宾卡选择", combat_count=0)
+        self.assertEqual(chosen_safe.slot_index, 1)
+
+    def test_door_drift_proportional_and_oscillation_damping(self):
+        # 大偏移满步长 -260，小偏移比例微调不大幅过冲
+        self.assertEqual(hotel_rules.door_turn_delta(140, 1920, 260), -260)
+        small = hotel_rules.door_turn_delta(1080, 1920, 260)
+        self.assertTrue(30 < small < 120, small)
+        self.assertEqual(hotel_rules.door_turn_delta(960, 1920, 260), 0)
+
+        self.assertTrue(hotel_rules.detect_door_oscillation(["left", "right", "left", "right"]))
+        self.assertFalse(hotel_rules.detect_door_oscillation(["left", "left", "right"]))
+
+        action, dx, _, damped = hotel_rules.door_alignment_plan(
+            1100, 1920, 260, prev_error_ratio=-0.08,
+            recent_turns=["left", "right", "left"])
+        self.assertEqual(action, "turn_right")
+        self.assertTrue(damped)
+        raw_dx = hotel_rules.door_turn_delta(1100, 1920, 260)
+        self.assertLess(abs(dx), abs(raw_dx))
+
+    def test_post_combat_decision_and_end_marker(self):
+        self.assertEqual(
+            hotel_rules.post_combat_decision(5, 20, has_checkout=True), "checkout")
+        self.assertEqual(
+            hotel_rules.post_combat_decision(5, 20, has_renew_entry=True, allow_renew=True,
+                                             renew_count=0, max_renews=1), "renew")
+        self.assertEqual(
+            hotel_rules.post_combat_decision(5, 20, has_renew_entry=True, allow_renew=False,
+                                             renew_count=0, max_renews=1), "stop_no_renew")
+        self.assertEqual(
+            hotel_rules.post_combat_decision(5, 20, has_renew_entry=True, allow_renew=True,
+                                             renew_count=1, max_renews=1), "stop_no_renew")
+        self.assertEqual(hotel_rules.post_combat_decision(5, 20), "wait")
+        self.assertEqual(hotel_rules.post_combat_decision(25, 20, scan_exhausted=False), "scan")
+        self.assertEqual(hotel_rules.post_combat_decision(25, 20, scan_exhausted=True), "fail_no_door")
+
+        self.assertEqual(hotel_rules.classify_end_marker(["退房离店"]), ("checkout", "退房离店"))
+        self.assertEqual(hotel_rules.classify_end_marker(["退出", "重新挑战"]), ("result", "退出"))
+        self.assertEqual(hotel_rules.classify_end_marker(["领取奖励"]), ("none", ""))
+        self.assertEqual(
+            hotel_rules.classify_end_marker(["领取奖励"], reward_texts=("领取奖励",)),
+            ("reward", "领取奖励"))
+
+
+class HotelP2FlowTest(unittest.TestCase):
+    def make(self, config=None, pages=None, state="world", main_world=None):
+        settings = {HOTEL_ENABLE_KEY: True}
+        if config:
+            settings.update(config)
+        return FakeHotel(settings, pages=pages, state=state, main_world=main_world)
+
+    def test_recommended_team_clicks_and_verifies_roster(self):
+        task = self.make(
+            config={
+                "Hotel Team": "recommended",
+                "Hotel Recommended Team Text": "推荐编队",
+                "Hotel Recommended Team Roster": "侦探,劳伦",
+            },
+            pages={
+                "entry": ["登记入住", "推荐编队"],
+                "entry_ready": ["登记入住", "推荐编队", "侦探", "劳伦"],
+                "cards": ["催化剂选择"],
+            },
+            state="entry",
+        )
+        task.click_handlers.update({
+            "推荐编队": lambda t: setattr(t, "state", "entry_ready"),
+            "登记入住": lambda t: setattr(t, "state", "cards"),
+        })
+        settings = task._hotel_validate_settings()
+        task._hotel_handle_entry(task._hotel_observe(), settings)
+        self.assertEqual(task.event_names("click"), ["推荐编队", "登记入住"])
+
+    def test_recommended_team_missing_roster_fails_before_entry(self):
+        task = self.make(
+            config={
+                "Hotel Team": "recommended",
+                "Hotel Recommended Team Text": "推荐编队",
+                "Hotel Recommended Team Roster": "侦探,劳伦",
+            },
+            pages={
+                "entry": ["登记入住", "推荐编队"],
+                "entry_bad": ["登记入住", "推荐编队", "侦探"],
+            },
+            state="entry",
+        )
+        task.click_handlers["推荐编队"] = lambda t: setattr(t, "state", "entry_bad")
+        settings = task._hotel_validate_settings()
+        with self.assertRaises(TaskDisabledException):
+            task._hotel_handle_entry(task._hotel_observe(), settings)
+        self.assertEqual(task.failures[-1][1], "hotel_team_unverified")
+        self.assertEqual(task.event_names("click"), ["推荐编队"])
+
+    def test_recommended_team_requires_text_config(self):
+        task = self.make(config={"Hotel Team": "recommended"})
+        with self.assertRaises(TaskDisabledException):
+            task._run_hilbert_hotel()
+        self.assertEqual(task.failures[-1][1], "hotel_config_invalid")
+        self.assertEqual(task.events, [])
+
+    def test_cards_roster_strategy_clicks_winning_column_and_slot_memory(self):
+        card_boxes = [
+            box("催化剂选择", x=850, y=40, width=200, height=40),
+            box("普通防御", x=100, y=350, width=180, height=40),
+            box("降低生命上限", x=850, y=350, width=200, height=40),
+            box("重力势能强化", x=1420, y=350, width=220, height=40),
+        ]
+        task = self.make(
+            config={"Hotel Card Strategy": "roster", "Hotel Card Pick Delay": 0.1},
+            pages={"cards": card_boxes},
+            state="cards",
+        )
+        task._slot_char_memory = {0: "detective"}
+        settings = task._hotel_validate_settings()
+        task._hotel_handle_cards(task._hotel_observe(), settings)
+        self.assertEqual(task.event_names("click"), ["重力势能强化"])
+        self.assertEqual(task.event_names("key"), ["f"])
+
+    def test_cards_strategy_tie_fails_without_clicking_by_default(self):
+        card_boxes = [
+            box("催化剂选择", x=850, y=40, width=200, height=40),
+            box("暴击提升", x=100, y=350, width=180, height=40),
+            box("暴击增幅", x=1420, y=350, width=180, height=40),
+        ]
+        task = self.make(
+            config={"Hotel Card Strategy": "keyword", "Hotel Card Preferred Keywords": "暴击"},
+            pages={"cards": card_boxes},
+            state="cards",
+        )
+        settings = task._hotel_validate_settings()
+        with self.assertRaises(TaskDisabledException):
+            task._hotel_handle_cards(task._hotel_observe(), settings)
+        self.assertEqual(task.failures[-1][1], "hotel_card_choice_unverified")
+        self.assertEqual(task.events, [])
+
+    def test_post_combat_no_door_renew_clicks_only_renew_with_journal(self):
+        task = self.make(
+            config={
+                "Hotel Allow Post Combat Renew": True,
+                "Hotel Max Post Combat Renews": 1,
+                "Hotel No Door Timeout": 0,
+            },
+            pages={
+                "unknown_after": [],
+                "entry_renew": ["登记入住", "续订客房", "终止并结算"],
+                "combat": prompt_boxes(),
+            },
+            state="unknown_after",
+            main_world=set(),
+        )
+        task.move_handler = lambda t, dx, dy: setattr(t, "state", "entry_renew")
+        task.click_handlers["续订客房"] = lambda t: setattr(t, "state", "combat")
+        settings = task._hotel_validate_settings()
+        task._hotel_reset_state(settings)
+        task._hotel_entry_clicked = True
+        task._hotel_awaiting_post_combat = True
+        task._hotel_no_door_since = 0.0
+
+        self.assertEqual(task._hotel_handle_post_combat_no_door(task._hotel_observe(), settings), "scan")
+        self.assertEqual(task._hotel_handle_post_combat_no_door(task._hotel_observe(), settings), "renew")
+        self.assertEqual(task.event_names("click"), ["续订客房"])
+        self.assertEqual(task._hotel_renew_count, 1)
+        calls = task._claim_journal_override.calls
+        self.assertEqual(calls[0][:3], ("begin", "hotel", "renew_hotel"))
+        self.assertEqual(calls[1][0], "confirm")
+
+    def test_post_combat_renew_disabled_stops_without_clicking(self):
+        task = self.make(
+            config={"Hotel Allow Post Combat Renew": False, "Hotel No Door Timeout": 0},
+            pages={"entry_renew": ["续订客房", "终止并结算"]},
+            state="entry_renew",
+        )
+        settings = task._hotel_validate_settings()
+        task._hotel_reset_state(settings)
+        task._hotel_entry_clicked = True
+        task._hotel_awaiting_post_combat = True
+        task._hotel_no_door_since = 0.0
+        with self.assertRaises(TaskDisabledException):
+            task._hotel_handle_post_combat_no_door(task._hotel_observe(), settings)
+        self.assertEqual(task.failures[-1][1], "hotel_post_combat_renew_stopped")
+        self.assertEqual(task.event_names("click"), [])
+
+    def test_door_drift_reacquires_last_side_and_damps_oscillation(self):
+        seq = [
+            [box("普通战斗", x=1060, y=300, width=120, height=30)],
+            [],  # 短暂漂移出画
+            [box("普通战斗", x=880, y=300, width=120, height=30)],
+        ]
+        idx = {"i": 0}
+        task = self.make(config={"Hotel Door Reacquire Turns": 2}, pages={}, state="doors")
+
+        def fake_capture():
+            if idx["i"] < len(seq):
+                items = seq[idx["i"]]
+                idx["i"] += 1
+                return items
+            return ["催化剂选择"]
+
+        task._hotel_capture_boxes = fake_capture
+        settings = task._hotel_validate_settings()
+        task._hotel_walk_door(settings)
+        moves = [item for item in task.events if item[0] == "move"]
+        # 第一步右转小步对齐（比例），第二步出画朝 right 重捕获，第三步已居中前进
+        self.assertEqual(len(moves), 2)
+        self.assertTrue(0 < moves[0][1] < 260)
+        self.assertEqual(moves[1][1], 130)
+        self.assertEqual(task.event_names("down"), ["w"])
+        self.assertEqual(task._hotel_doors_passed, 1)
+
+    def test_checkout_seek_locates_reward_then_checkout_and_exits(self):
+        task = self.make(
+            config={"Hotel Final Reward Texts": "领取奖励", "Hotel Checkout Scan Max Turns": 5},
+            pages={
+                "room": [],
+                "reward": prompt_boxes("领取奖励"),
+                "checkout_far": [box("退房离店", x=900, y=350, width=120, height=30)],
+                "checkout_near": prompt_boxes("退房离店"),
+                "result": ["退出", "重新挑战"],
+                "world_final": [],
+            },
+            state="room",
+            main_world={"world_final"},
+        )
+        task.move_handler = lambda t, dx, dy: setattr(t, "state", "reward") if t.state == "room" else None
+        task.key_handlers["w"] = lambda t: setattr(t, "state", "checkout_near") if t.state == "checkout_far" else None
+        task.key_handlers["f"] = lambda t: (
+            setattr(t, "state", "checkout_far") if t.state == "reward"
+            else setattr(t, "state", "result") if t.state == "checkout_near" else None
+        )
+        task.click_handlers["退出"] = lambda t: setattr(t, "state", "world_final")
+        settings = task._hotel_validate_settings()
+        task._hotel_reset_state(settings)
+        result = task._hotel_checkout(settings)
+        self.assertIn("主世界", result)
+        self.assertEqual(task._hotel_final_reward_claims, 1)
+        begins = [c[2] for c in task._claim_journal_override.calls if c[0] == "begin"]
+        self.assertEqual(begins, ["claim_final_reward", "checkout_exit"])
+
+    def test_checkout_seek_exhausted_fails_without_blind_f(self):
+        task = self.make(
+            config={"Hotel Checkout Scan Max Turns": 2},
+            pages={"room": []},
+            state="room",
+            main_world=set(),
+        )
+        settings = task._hotel_validate_settings()
+        task._hotel_reset_state(settings)
+        with self.assertRaises(TaskDisabledException):
+            task._hotel_checkout(settings)
+        self.assertEqual(task.failures[-1][1], "hotel_checkout_not_found")
+        self.assertEqual(len([e for e in task.events if e[0] == "move"]), 2)
+        self.assertNotIn("f", task.event_names("key"))
+
+    def test_run_deadline_stops_walk_door_subloop(self):
+        task = self.make(
+            pages={"doors": [box("普通战斗", x=880, y=300, width=160, height=30)]},
+            state="doors",
+        )
+        settings = task._hotel_validate_settings()
+        task._hotel_reset_state(settings)
+        task._hotel_deadline = 0.0
+        with self.assertRaises(TaskDisabledException):
+            task._hotel_walk_door(settings)
+        self.assertEqual(task.failures[-1][1], "hotel_run_timeout")
 
 
 if __name__ == "__main__":

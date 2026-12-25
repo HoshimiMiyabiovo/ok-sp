@@ -977,6 +977,230 @@ class CoffeeFlowTest(unittest.TestCase):
         self.assertEqual(failing.failures[0][1], "coffee_return_main_world_failed")
         self.assertEqual(failing.keys, ["esc"] * 4)
 
+    def test_score_target_15000_stops_early_and_max_tracks_best(self):
+        score_16500 = make_page("score", [
+            B(rules.SETTLEMENT_COMPLETE, 800, 200, 200, 50),
+            B("经营评分：16,500", 800, 320, 240, 36),
+            B("完成订单数量：5", 800, 380, 220, 36),
+            B(rules.SETTLEMENT_CLICK_CONTINUE, 1000, 1300, 300, 36),
+        ])
+        analyzer = queued_analyzer(obs_step("step1", [0]), obs_end())
+        task = FakeCoffeeTask(
+            {"Coffee Mode": "daily", "Max Coffee Rounds": 3, "Coffee Score Target": "15000"},
+            analyzer=analyzer)
+        task.queue(
+            menu_page(), menu_page(), make_page("session"),
+            score_16500,
+            claim_page(),
+            skip_dialog_page(), menu_page(),
+        )
+        result = task._run_coffee_workshop()
+        self.assertEqual(result["rounds"], 1)
+        self.assertEqual(result["last_score"], 16500)
+        self.assertEqual(result["best_score"], 16500)
+        self.assertEqual(result["orders_completed"], 5)
+        self.assertTrue(result["target_reached"])
+        self.assertIn("已达标", result["summary"])
+        self.assertNotIn("重新挑战", task.clicked_names())
+        self.assertIn("跳过并退出", task.clicked_names())
+
+        # max（冲最高分）模式跑满局数并记录最高分
+        score_12000 = make_page("score", [
+            B(rules.SETTLEMENT_COMPLETE, 800, 200, 200, 50),
+            B("经营评分：12000", 800, 320, 240, 36),
+            B(rules.SETTLEMENT_CLICK_CONTINUE, 1000, 1300, 300, 36),
+        ])
+        score_26000 = make_page("score", [
+            B(rules.SETTLEMENT_COMPLETE, 800, 200, 200, 50),
+            B("经营评分：26000", 800, 320, 240, 36),
+            B(rules.SETTLEMENT_CLICK_CONTINUE, 1000, 1300, 300, 36),
+        ])
+        analyzer_max = queued_analyzer(
+            obs_step("step1", [0]), obs_end(), obs_step("step1", [0]), obs_end())
+        task_max = FakeCoffeeTask(
+            {"Coffee Mode": "daily", "Max Coffee Rounds": 2, "Coffee Score Target": "max"},
+            analyzer=analyzer_max)
+        task_max.queue(
+            menu_page(), menu_page(), make_page("session"),
+            score_12000, claim_page(),
+            make_page("session"),
+            score_26000, claim_page(),
+            skip_dialog_page(), menu_page(),
+        )
+        result_max = task_max._run_coffee_workshop()
+        self.assertEqual(result_max["rounds"], 2)
+        self.assertEqual(result_max["scores"], [12000, 26000])
+        self.assertEqual(result_max["best_score"], 26000)
+        self.assertFalse(result_max["target_reached"])
+
+    def test_claim_mode_three_states_skip_stay_and_claim_budget_fallback(self):
+        # stay 三态：停在结算页不跳过
+        task_stay = FakeCoffeeTask(
+            {"Max Coffee Rounds": 1, "Coffee Claim Mode": "stay"},
+            analyzer=queued_analyzer())
+        task_stay.queue(claim_page())
+        res_stay = task_stay._run_coffee_workshop()
+        self.assertEqual(res_stay["claim_mode"], "stay")
+        self.assertFalse(res_stay["returned_home"])
+        self.assertEqual(task_stay.clicks, [])
+
+        # claim 三态但预算为 0：降级到 skip，不点领取奖励
+        task_zero = FakeCoffeeTask(
+            {"Max Coffee Rounds": 1, "Coffee Claim Mode": "claim", "Coffee Claim Budget": 0},
+            analyzer=queued_analyzer())
+        task_zero.queue(claim_page(), skip_dialog_page(), menu_page())
+        res_zero = task_zero._run_coffee_workshop()
+        self.assertEqual(res_zero["claim_mode"], "skip")
+        self.assertEqual(res_zero["claimed"], 0)
+        self.assertIn("跳过并退出", task_zero.clicked_names())
+        self.assertNotIn("领取奖励", task_zero.clicked_names())
+
+    def test_milk_yellow_mash_and_latency_compensation(self):
+        step4 = CFG.step_by_name("step4")
+        control = step4.timing_control
+        # 在黄区色块内放置纯黄色 HSV 像素（BGR=(0, 230, 255) → H=27, S=255, V=255）
+        yellow_frame = np.zeros((FRAME_SIZE[1], FRAME_SIZE[0], 3), dtype=np.uint8)
+        bar = control.bar
+        yellow_frame[bar.y + 200:bar.y + 260, bar.x:bar.x + bar.w] = (0, 230, 255)
+        analyzer_y = FakeAnalyzer()
+        analyzer_y.sig_scores = [999, 999, 999, 0, 0]
+        # 返回 None 证明走的是 HSV 黄区检测而非亮度回退
+        analyzer_y.color_blocks = [None] * 10
+        analyzer_y.arrow_ys = [bar.y + 230, bar.y + 230, bar.y + 230, None, None]
+        task_mash = FakeCoffeeTask(
+            {"Coffee Milk Mode": "yellow_mash", "Coffee Milk Mash Interval": 0.03},
+            analyzer=analyzer_y)
+        task_mash.session_frame = yellow_frame
+        # 每帧步进 0.05s 让连打间隔满足
+        orig_sleep = task_mash._coffee_sleep
+        task_mash._coffee_sleep = lambda s: orig_sleep(max(s, 0.05))
+        self.assertTrue(task_mash._coffee_run_timing_step(step4))
+        self.assertEqual(len(task_mash.keys), 3)
+        self.assertTrue(task_mash.has_log("yellow_mash"))
+
+        # 延迟补偿：箭头从区外高速移向黄区 → 提前按 Space
+        block = (bar.y + 200, bar.y + 260)
+        analyzer_c = FakeAnalyzer()
+        analyzer_c.sig_scores = [999, 999, 0, 0]
+        analyzer_c.color_blocks = [block, block]
+        # 第 1 帧 y=290，0.05s 后 y=275 → 速度 -300px/s，补偿 100ms 预测 y=245 进入 [196, 264]
+        analyzer_c.arrow_ys = [bar.y + 290, bar.y + 275]
+        task_comp = FakeCoffeeTask(
+            {"Coffee Milk Mode": "yellow_tap_comp", "Coffee Milk Mash Interval": 0.05,
+             "Coffee Milk Latency Ms": 100},
+            analyzer=analyzer_c)
+        orig_sleep_c = task_comp._coffee_sleep
+        task_comp._coffee_sleep = lambda s: orig_sleep_c(max(s, 0.05))
+        self.assertTrue(task_comp._coffee_run_timing_step(step4))
+        self.assertEqual(task_comp.keys, ["space"])
+        self.assertTrue(task_comp.has_log("yellow_tap_comp_pred"))
+
+    def test_order_preread_caches_during_step4_and_hits_in_next_step1(self):
+        step3 = CFG.step_by_name("step3")
+        control = step3.fire_control
+        preread_match = match_for("step1", 0, slot_index=0)
+        analyzer = FakeAnalyzer(
+            observations=[
+                obs_step("step1", [0], markers=[True] + [False] * 5),  # 第 1 杯正常完成
+                obs_step("step3"),                                     # step3 触发换单预读
+                obs_step("step1", [], markers=[False] * 6),            # 第 2 杯过渡期正常槽缺失
+                obs_end(),
+            ],
+            marker_lit_result=True,
+        )
+        analyzer.fire_targets = [control.bar.y + 300]
+        analyzer.fire_fills = [control.bar.y + 280]
+        next_row_calls = [0]
+
+        def fake_next_row(frame, step):
+            next_row_calls[0] += 1
+            # 第 1 次（step3 预读）命中；第 2 次（step1 动画模糊）返回空，验证走缓存预读
+            if next_row_calls[0] == 1:
+                return (preread_match,)
+            return ()
+
+        analyzer.match_next_row_targets = fake_next_row
+        task = FakeCoffeeTask(
+            {"Coffee Order Preread": True, "Coffee Preread Window Seconds": 2.0},
+            analyzer=analyzer)
+        self.assertEqual(task._coffee_play_session(), "end")
+        self.assertTrue(task.has_log("换单动画预读命中"))
+        self.assertEqual(task._coffee_last_session_stats["preread_hits"], 1)
+        self.assertEqual(task._coffee_last_session_stats["cups_attempted"], 2)
+
+    def test_wrong_selection_redo_then_exhausted_counts_failed_cup(self):
+        # 第 1 帧误选了索引 1（非目标 0）→ 取消重做；第 2 帧已纠正 → 正常推进
+        analyzer = FakeAnalyzer(
+            observations=[
+                obs_step("step1", [0], markers=[True, True, False, False, False, False]),
+                obs_step("step1", [0], markers=[True, False, False, False, False, False]),
+                obs_end(),
+            ],
+            marker_lit_result=True,
+        )
+        task = FakeCoffeeTask({"Coffee Redo On Wrong": True, "Coffee Max Redo": 2}, analyzer=analyzer)
+        self.assertEqual(task._coffee_play_session(), "end")
+        self.assertEqual(task.clicked_names(), ["coffee_redo_deselect_1_bean"])
+        self.assertEqual(task.keys, ["space"])
+        self.assertEqual(task._coffee_last_session_stats["redos"], 1)
+        self.assertEqual(task._coffee_last_session_stats["cups_failed"], 0)
+
+        # 重做上限耗尽 → 计入失败杯数并推进
+        analyzer_exhaust = FakeAnalyzer(
+            observations=[
+                obs_step("step1", [0], markers=[True, True, False, False, False, False]),
+                obs_step("step1", [0], markers=[True, True, False, False, False, False]),
+                obs_end(),
+            ],
+            marker_lit_result=True,
+        )
+        task_ex = FakeCoffeeTask(
+            {"Coffee Redo On Wrong": True, "Coffee Max Redo": 1}, analyzer=analyzer_exhaust)
+        self.assertEqual(task_ex._coffee_play_session(), "end")
+        self.assertEqual(task_ex.clicked_names(), ["coffee_redo_deselect_1_bean"])
+        self.assertEqual(task_ex._coffee_last_session_stats["redos"], 1)
+        self.assertEqual(task_ex._coffee_last_session_stats["cups_failed"], 1)
+        self.assertTrue(task_ex.has_log("计入失败杯数"))
+
+    def test_wrong_order_ocr_page_clicks_redo_and_counts_failed_cup(self):
+        wrong_page = make_page("unknown", [
+            B("制作错误，请重做", 700, 420, 300, 40),
+            B("重新制作", 900, 620, 160, 44),
+        ])
+        analyzer = queued_analyzer(obs_step("step1", [0]), obs_end())
+        task = FakeCoffeeTask(
+            {"Max Coffee Rounds": 1, "Coffee Redo On Wrong": True, "Coffee Max Redo": 2},
+            analyzer=analyzer)
+        task.queue(
+            wrong_page,
+            make_page("session"),
+            claim_page(),
+            skip_dialog_page(), menu_page(),
+        )
+        result = task._run_coffee_workshop()
+        self.assertIn("重新制作", task.clicked_names())
+        self.assertEqual(result["redos"], 1)
+        self.assertEqual(result["cups_failed"], 1)
+        self.assertIn("失败杯数 1", result["summary"])
+
+    def test_cup_failure_stats_from_hold_timeout_and_failed_page(self):
+        step3 = CFG.step_by_name("step3")
+        control = step3.fire_control
+        analyzer = FakeAnalyzer(observations=[obs_step("step3"), obs_end()])
+        analyzer.fire_targets = [control.bar.y + 300]
+        analyzer.fire_fills = [lambda: None] * 1000
+        task = FakeCoffeeTask({"Max Coffee Rounds": 1}, analyzer=analyzer)
+        task.queue(
+            make_page("session"),
+            failed_page(),
+            menu_page(),
+        )
+        result = task._run_coffee_workshop()
+        self.assertEqual(result["failures"], 1)
+        # step3 超时已记 1 个失败杯，结算页 failed 不重复计数
+        self.assertEqual(result["cups_failed"], 1)
+        self.assertIn("失败杯数 1", result["summary"])
+
 
 class TaskShellTest(unittest.TestCase):
     @staticmethod
@@ -1008,17 +1232,14 @@ class TaskShellTest(unittest.TestCase):
         icon_path = Path(task.icon)
         self.assertTrue(icon_path.is_file(), task.icon)
         self.assertEqual(icon_path.suffix, ".svg")
-        self.assertEqual(task.group_name, "骨架")
+        self.assertEqual(task.group_name, "活动")
         self.assertIs(task.visible, False)
-        for key in rules.COFFEE_DEFAULT_CONFIG:
+        for key in ("启用咖啡工坊", "营业模式", "最多营业局数", "结算处理", "领奖行程预算", "牛奶打发模式"):
             self.assertIn(key, task.default_config)
             self.assertIn(key, task.config_description)
-        self.assertIn("Main World Features", task.default_config)
-        self.assertIn("Main World Threshold", task.default_config)
-        self.assertIn("UI Timeout", task.default_config)
-        self.assertIs(task.default_config["Run Coffee Workshop"], False)
-        self.assertIs(task.default_config["Claim Coffee Reward"], False)
-        self.assertEqual(task.default_config["Coffee Claim Budget"], 0)
+        self.assertIs(task.default_config["启用咖啡工坊"], False)
+        self.assertEqual(task.default_config["结算处理"], "跳过不领奖")
+        self.assertEqual(task.default_config["领奖行程预算"], 0)
 
     def test_run_admin_gate_and_disabled_switch(self):
         logs = []
