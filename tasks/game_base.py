@@ -113,6 +113,39 @@ def split_camera_turn_chunks(dx, max_chunk):
     return chunks
 
 
+def build_l_drag_waypoints(start, end, mode="horizontal_first", elbow_offset=0.0):
+    """构造从 start 到 end 的 L 形拖拽三路点（起点、拐点、终点）。"""
+    sx, sy = int(round(start[0])), int(round(start[1]))
+    ex, ey = int(round(end[0])), int(round(end[1]))
+    offset = int(round(elbow_offset))
+    resolved = str(mode or "horizontal_first").strip().lower()
+    if resolved == "auto":
+        resolved = "horizontal_first" if abs(ex - sx) >= abs(ey - sy) else "vertical_first"
+    if resolved == "vertical_first":
+        elbow = (sx + offset, ey)
+    else:
+        elbow = (ex, sy + offset)
+    return [(sx, sy), elbow, (ex, ey)]
+
+
+def interpolate_polyline_points(waypoints, steps_per_segment=12):
+    """按段对折线路点做线性插值并去除连续重复点。"""
+    raw = [(int(round(p[0])), int(round(p[1]))) for p in (waypoints or ())]
+    if len(raw) <= 1:
+        return raw
+    steps = max(1, int(steps_per_segment))
+    result = [raw[0]]
+    for idx in range(len(raw) - 1):
+        ax, ay = raw[idx]
+        bx, by = raw[idx + 1]
+        for step in range(1, steps + 1):
+            px = int(round(ax + (bx - ax) * step / steps))
+            py = int(round(ay + (by - ay) * step / steps))
+            if (px, py) != result[-1]:
+                result.append((px, py))
+    return result
+
+
 def send_relative_mouse_move(dx, dy):
     """用 Win32 mouse_event(MOUSEEVENTF_MOVE) 发送相对鼠标位移；非 Windows 直接拒绝。"""
     if os.name != "nt":
@@ -328,6 +361,78 @@ class GameTaskBase(BaseTask):
         # 重击（BaseChar.heavy_attack）走 mouse_down/up，按下前同样必须过守卫
         self._authorize_input()
         return super().mouse_down(x, y, name=name, key=key)
+
+    def move(self, x, y):
+        self._authorize_input()
+        return super().move(x, y)
+
+    def swipe(self, from_x, from_y, to_x, to_y, duration=0.5, after_sleep=0.1, settle_time=0):
+        self._authorize_input()
+        return super().swipe(
+            from_x, from_y, to_x, to_y,
+            duration=duration, after_sleep=after_sleep, settle_time=settle_time,
+        )
+
+    def drag_path(self, waypoints, *, hold_start=0.08, step_sleep=0.015,
+                  steps_per_segment=12, settle_end=0.12, after_sleep=0.35, key="left"):
+        """按多段折线路点执行受守卫的平滑拖拽，确保异常/失焦时一定释放鼠标键。"""
+        pts = [(int(round(p[0])), int(round(p[1]))) for p in (waypoints or ())]
+        if len(pts) < 2:
+            raise ValueError("drag_path 至少需要 2 个路点")
+        self._ensure_foreground()
+        self._authorize_input()
+        steps = max(1, int(steps_per_segment))
+        interaction = getattr(getattr(self, "executor", None), "interaction", None)
+        capture = getattr(interaction, "capture", None)
+        get_abs = getattr(capture, "get_abs_cords", None)
+        if isinstance(interaction, PynputInteraction) and callable(get_abs):
+            from pynput.mouse import Button, Controller
+
+            button = Button.right if key == "right" else (Button.middle if key == "middle" else Button.left)
+            controller = Controller()
+            abs_pts = [tuple(int(round(v)) for v in get_abs(x, y)) for x, y in pts]
+            controller.position = abs_pts[0]
+            if hold_start > 0:
+                self._safe_sleep(hold_start)
+            controller.press(button)
+            try:
+                if hold_start > 0:
+                    self._safe_sleep(hold_start)
+                for idx in range(len(abs_pts) - 1):
+                    self._authorize_input()
+                    seg_pts = interpolate_polyline_points([abs_pts[idx], abs_pts[idx + 1]], steps)
+                    for px, py in seg_pts[1:]:
+                        controller.position = (px, py)
+                        if step_sleep > 0:
+                            time.sleep(step_sleep)
+                if settle_end > 0:
+                    self._safe_sleep(settle_end)
+            finally:
+                controller.release(button)
+            if after_sleep > 0:
+                self._safe_sleep(after_sleep)
+            return True
+
+        x0, y0 = pts[0]
+        self.move(x0, y0)
+        if hold_start > 0:
+            self._safe_sleep(hold_start)
+        self.mouse_down(x0, y0, key=key)
+        try:
+            for idx in range(len(pts) - 1):
+                self._authorize_input()
+                seg_pts = interpolate_polyline_points([pts[idx], pts[idx + 1]], steps)
+                for px, py in seg_pts[1:]:
+                    self.move(px, py)
+                    if step_sleep > 0:
+                        time.sleep(step_sleep)
+            if settle_end > 0:
+                self._safe_sleep(settle_end)
+        finally:
+            self.mouse_up(key=key)
+        if after_sleep > 0:
+            self._safe_sleep(after_sleep)
+        return True
 
     def move_mouse_relative(self, dx, dy=0):
         """相对移动鼠标：与 click/send_key 一样先过输入守卫，再发 mouse_event 相对位移。"""

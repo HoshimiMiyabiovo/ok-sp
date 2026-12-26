@@ -85,6 +85,7 @@ VINE_DEFAULT_CONFIG = {
     "UI Timeout": 15,
     "Only Advise": False,
     "Strategy": "classic",
+    "Kurati Flush": False,
     "Allow Sell Knower": False,
     "Sell Knower Min Gain": vine_rules.E_S_MIN_SELL_GAIN,
     "Max Sells Per Run": vine_rules.E_S_MAX_SELLS_PER_RUN,
@@ -120,8 +121,10 @@ VINE_CONFIG_DESCRIPTION = {
         "日志输出策略建议；即使开启也会立刻结束"),
     "Strategy": (
         "打牌策略：classic=原版估分（MIT 原逻辑）、enhanced=增强推演、flush=同色优先、"
-        "e_s=E_s 新策略（启用两手收尾保护；14 回合满槽且另开 Allow Sell Knower 时才评估换卡）；"
+        "e_s=E_s 新策略（启用配对 Rollout 与两手收尾保护；14 回合满槽且另开 Allow Sell Knower 时才评估换卡）；"
         "角色 05/06 默认使用 flush；流程只买白名单商品、不刷新商店"),
+    "Kurati Flush": (
+        "库拉蒂（角色 06）启用主动弃牌追同族策略（--kurati-flush，精确超几何组合期望）"),
     "Allow Sell Knower": (
         "是否允许 E_s 策略在 14 回合关卡满槽时出售低权知情者换卡（默认关闭，不可撤销）；"
         "需同时选择 Strategy=e_s 且弹窗核对非宿命/可出售才点击，否则绝不出售"),
@@ -957,9 +960,15 @@ class VineFlowMixin:
             "max_disc": state.get("max_disc"),
             "slots": state.get("slots"),
             "targets": state.get("targets"),
+            "kurati_flush": self._cfg_bool("Kurati Flush", False),
         }
-        decision = vine_rules.decide_hand(decision_state, role_id=self._role_id or None,
-                                          need=need, strategy=self._strategy_name())
+        decision = vine_rules.decide_hand(
+            decision_state,
+            role_id=self._role_id or None,
+            need=need,
+            strategy=self._strategy_name(),
+            kurati_flush=self._cfg_bool("Kurati Flush", False),
+        )
         self.log_info(
             "回合 %s 我方 %s/对方 %s 出牌 %s 弃牌 %s 手牌 [%s] → 建议 %s %s 分数=%s 牌型=%s（%s）",
             status.round_text, status.me, status.opp, status.plays, status.discards,
@@ -1071,9 +1080,14 @@ class VineFlowMixin:
             self.log_info("只看建议：回合胜利奖励页未点击")
             raise VineStop("只看建议：回合胜利奖励页")
         disc = int(self._state.get("disc") or 0)
+        plays = int(self._state.get("plays") or 0)
+        max_plays = int(self._state.get("max_plays") or 3)
+        one_play_win = (plays >= max_plays - 1) and max_plays >= 1
         for knower in self._state.get("knowers") or []:
             if knower.get("name") == "苦修" and disc >= 3:
                 knower["mult"] = round(float(knower.get("mult", 1) or 1) + 0.3, 2)
+            elif knower.get("name") == "两面派" and one_play_win:
+                knower["mult"] = round(float(knower.get("mult", 1) or 1) + 0.1, 2)
         self._save_state()
         self._handle_continue(boxes, texts, only_advise, "回合胜利奖励页")
         self._wait_leave_page("round_win", "点击继续后仍停在回合胜利奖励页",
@@ -1152,11 +1166,17 @@ class VineFlowMixin:
             except (TypeError, ValueError):
                 return
 
-    def _record_purchase(self, state, decision):
+    def _record_purchase(self, state, decision, offer_desc=None):
         if decision.kind == "knower":
             record = dict(decision.effects or {})
             record.setdefault("id", "named")
             record["name"] = decision.offer
+            if isinstance(decision.cost, int) and 1 <= decision.cost <= 18:
+                record["paid"] = int(decision.cost)
+            if offer_desc is not None:
+                is_fated = "宿命" in str(offer_desc)
+                record["fated"] = is_fated
+                record["sellable"] = not is_fated
             state.setdefault("knowers", []).append(record)
         elif decision.kind == "lager":
             hand, blue, red = market.LAGER[decision.offer]
@@ -1423,7 +1443,7 @@ class VineFlowMixin:
                     "桌边服务：购买 %s 后线索余额未确认（期望 %s，实际 %s）；不重复点击、结束本轮购买",
                     offer.name, expected, actual)
                 break
-            self._record_purchase(state, decision)
+            self._record_purchase(state, decision, offer_desc=getattr(offer, "desc", None))
             self._save_state()
             self.log_info("桌边服务：已核实购买 %s，剩余秘密线索 %s", offer.name, actual)
         _frame, boxes, _texts = self._read_screen()
@@ -1771,6 +1791,8 @@ class ScarletGambitFlowTask(VineFlowMixin, GameTaskBase):
         self.default_config.update({
             "启用红藤秘弈": False,
             "打牌策略": "经典策略",
+            "满槽自动卖知情者换卡": False,
+            "库拉蒂主动弃牌追同族": False,
             "关卡模式": "逐关推进",
             "最多局数": 1,
             "仅输出建议（不操作）": False,
@@ -1783,6 +1805,8 @@ class ScarletGambitFlowTask(VineFlowMixin, GameTaskBase):
         self.config_description.update({
             "启用红藤秘弈": "独立运行开关（未实机校准，默认关闭）",
             "打牌策略": "局内出牌与商店策略",
+            "满槽自动卖知情者换卡": "14 回合关卡槽满时评估出售非宿命低权知情者换更高权新卡（默认关闭）",
+            "库拉蒂主动弃牌追同族": "角色库拉蒂开局主动弃牌追同族（精确组合期望，默认关闭）",
             "关卡模式": "逐关推进打满切下一角色，或重复当前关卡",
             "最多局数": "单次最多结束几局游戏",
             "仅输出建议（不操作）": "只读取当前牌桌并在日志输出策略建议，不点击任何按钮",
@@ -1795,7 +1819,13 @@ class ScarletGambitFlowTask(VineFlowMixin, GameTaskBase):
         if not hasattr(self, "config_type") or self.config_type is None:
             self.config_type = {}
         self.config_type.update({
-            "打牌策略": {"type": "drop_down", "options": ["经典策略", "增强推演", "同色优先", "E_s 策略"]},
+            "打牌策略": {
+                "type": "drop_down",
+                "options": ["经典策略", "增强推演", "同色优先", "E_s 策略"],
+                "sub_configs": {
+                    "E_s 策略": ["满槽自动卖知情者换卡"],
+                },
+            },
             "关卡模式": {"type": "drop_down", "options": ["逐关推进", "重复当前关"]},
             "最多局数": {"min": 1, "max": 20, "step": 1},
             "领取奖励": {

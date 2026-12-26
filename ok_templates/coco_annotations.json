@@ -125,6 +125,18 @@
       "file_name": "vine_menu.png",
       "width": 1920,
       "height": 1080
+    },
+    {
+      "id": 22,
+      "file_name": "party_hud_cinderella.png",
+      "width": 1918,
+      "height": 1079
+    },
+    {
+      "id": 23,
+      "file_name": "cynthia_dial_outside.jpg",
+      "width": 1920,
+      "height": 1080
     }
   ],
   "annotations": [
@@ -517,6 +529,45 @@
       ],
       "area": 2304.0,
       "iscrowd": 0
+    },
+    {
+      "id": 33,
+      "image_id": 22,
+      "category_id": 31,
+      "bbox": [
+        174.0,
+        774.0,
+        48.0,
+        52.0
+      ],
+      "area": 2496.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 34,
+      "image_id": 22,
+      "category_id": 32,
+      "bbox": [
+        278.0,
+        858.0,
+        36.0,
+        38.0
+      ],
+      "area": 1368.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 35,
+      "image_id": 23,
+      "category_id": 33,
+      "bbox": [
+        1186.0,
+        625.0,
+        28.0,
+        29.0
+      ],
+      "area": 812.0,
+      "iscrowd": 0
     }
   ],
   "categories": [
@@ -668,6 +719,21 @@
     {
       "id": 30,
       "name": "vine_role_next",
+      "supercategory": ""
+    },
+    {
+      "id": 31,
+      "name": "char_cinderella",
+      "supercategory": ""
+    },
+    {
+      "id": 32,
+      "name": "char_gratia",
+      "supercategory": ""
+    },
+    {
+      "id": 33,
+      "name": "cynthia_dial_e_key",
       "supercategory": ""
     }
   ]

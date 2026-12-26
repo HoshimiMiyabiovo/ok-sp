@@ -3,7 +3,7 @@
 模块划分（按需直接 import 子模块，包初始化保持零副作用，config.py 可安全导入 hotkeys）：
 - character.py      BaseChar、CharType、SwitchPriority（角色动作与输出轴基类）
 - char_registry.py  内置角色注册与头像模板识别（阈值 0.70）
-- characters.py     内置 6 名角色注册入口（侦探/劳伦/阿芙/考狄莱/馨西亚二世/法索）
+- characters.py     内置 8 名角色注册入口（侦探/劳伦/阿芙/考狄莱/馨西亚二世/法索/灰姑娘/库拉蒂）
 - chars/            各内置角色输出轴实现
 - custom_team.py    自定义队伍包（configs/custom_teams/<A__B__C__D>/）加载/校验/热重载
 - base_task.py      BaseCombatTask（切人投票、freeze 计时、热键、读屏扩展点、红黄闪光与提示音反应）

@@ -440,7 +440,7 @@ class RoamGiftFlowMixin:
                 target_map[tier].append((cx, cy))
         return True
 
-    def read_view(self):
+    def _roam_read_view(self):
         """读取城中漫游页：标题 + 五个档位 + 积分 + 亮档/已领取状态；读数不全返回 None/unknown。"""
 
         boxes = self._roam_ocr_boxes()
@@ -537,20 +537,20 @@ class RoamGiftFlowMixin:
 
     # ---------------- 规则映射（复用 sign_rules 纯函数） ----------------
 
-    def decide(self, view):
+    def _roam_decide(self, view):
         if view is None:
             return "unknown"
         return sign_rules.roam_decision(view)
 
-    def verify(self, before, after, action):
+    def _roam_verify(self, before, after, action):
         if before is None or after is None:
             return False
         return sign_rules.roam_verified(before, after, action)
 
-    def point_key_for(self, action):
+    def _roam_point_key_for(self, action):
         return "Roam Gift Point" if str(action).startswith("gift:") else None
 
-    def action_effect(self, action):
+    def _roam_action_effect(self, action):
         tier = str(action).split(":", 1)[-1]
         return "该档礼盒（%s）从 ready 变 checked，积分与其他档不变" % tier
 
@@ -662,10 +662,10 @@ class RoamGiftFlowMixin:
             except StaleFrameError:
                 view = None
             else:
-                view = self.read_view()
+                view = self._roam_read_view()
                 if view is not None:
                     saw_view = True
-                if view is not None and self.verify(before, view, action):
+                if view is not None and self._roam_verify(before, view, action):
                     hits += 1
                     if hits >= ROAM_VERIFY_FRAMES:
                         return view, ""
@@ -716,13 +716,13 @@ class RoamGiftFlowMixin:
             return self._roam_note_result(
                 ModuleStatus.UNCONFIRMED, "取不到有效页面帧时间戳，未发送输入",
                 returned_home=True)
-        before = self.read_view()
+        before = self._roam_read_view()
         if before is None:
             self._roam_leave_to_main_world()
             return self._roam_note_result(
                 ModuleStatus.UNCONFIRMED, "城中漫游足迹读数缺失/不完整，未发送输入",
                 returned_home=True)
-        action = self.decide(before)
+        action = self._roam_decide(before)
         if action in (None, "", "skip"):
             self._roam_leave_to_main_world()
             return self._roam_note_result(
@@ -743,7 +743,7 @@ class RoamGiftFlowMixin:
 
         target_key = "roam_gift_%s@%.4f,%.4f" % (str(action).split(":", 1)[-1], point[0], point[1])
         token = self._begin_claim(
-            ROAM_MODULE_ID, action, ROAM_PAGE_NAME, target_key, self.action_effect(action))
+            ROAM_MODULE_ID, action, ROAM_PAGE_NAME, target_key, self._roam_action_effect(action))
         settle = self._roam_claim_settle()
         try:
             self._ensure_foreground()
@@ -776,9 +776,6 @@ class RoamGiftFlowMixin:
             ModuleStatus.COMPLETED, "%s 已执行且连续两帧回执核验通过" % action,
             actions=1, verified_actions=1, returned_home=True)
 
-    def run_module(self, context=None, *, keep_menu=False):
-        return self.run_roam_flow(context=context, keep_menu=keep_menu)
-
 
 class RoamGiftTask(RoamGiftFlowMixin, RoamFootprintTask):
     """漫游足迹礼盒任务（默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
@@ -786,6 +783,9 @@ class RoamGiftTask(RoamGiftFlowMixin, RoamFootprintTask):
     继承 RoamFootprintTask 的骨架默认配置与规则映射接口；配置键「启用漫游足迹」与骨架共用，
     但类名不同（configs/RoamGiftTask.json 独立）；2026-12-24 已实机取证并导出模板
     （见 ROAM_CALIBRATED_DEFAULTS），待接入默认配置并跨档实机复核后再上调 evidence。
+
+    骨架钩子（read_view/decide/verify/point_key_for/action_effect）与 run_module 只暴露在
+    叶子类，不下沉到 RoamGiftFlowMixin，避免与 SignInFlowMixin 在一条龙 MRO 中同名遮蔽。
     """
 
     def __init__(self, *args, **kwargs):
@@ -801,8 +801,25 @@ class RoamGiftTask(RoamGiftFlowMixin, RoamFootprintTask):
         self.config_description.update(dict(ROAM_EXTRA_DESCRIPTIONS))
         self.visible = False
 
+    def read_view(self):
+        return self._roam_read_view()
+
+    def decide(self, view):
+        return self._roam_decide(view)
+
+    def verify(self, before, after, action):
+        return self._roam_verify(before, after, action)
+
+    def point_key_for(self, action):
+        return self._roam_point_key_for(action)
+
+    def action_effect(self, action):
+        return self._roam_action_effect(action)
+
+    def run_module(self, context=None, *, keep_menu=False):
+        return self.run_roam_flow(context=context, keep_menu=keep_menu)
+
     def run(self):
         result = self.run_module()
         self.log_info("[漫游足迹礼盒] 执行结果: %s %s" % (result.status.value, result.note))
         return result
-

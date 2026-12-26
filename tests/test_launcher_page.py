@@ -72,6 +72,7 @@ from tasks.combat.base_task import BaseCombatTask, DEFAULT_COMBAT_FEATURE_NAMES
 from tasks.combat.character import CharType
 from tasks.launcher import LauncherTask
 from tasks.estate import EstateDailyTask
+from tasks.signin import SIGNIN_CALIBRATED_DEFAULTS, SignInFlowMixin
 from tasks.mall import (
     CANCEL_TEXT, CONFIRM_TEXT, ITEM_DETAIL_TITLE_TEXT, MALL_PLUS_FEATURE,
     MallMonthlyTask, REWARD_CLOSE_HINT, REWARD_OVERLAY_TEXT, THOUGHT_EXCHANGE_TEXT,
@@ -194,6 +195,13 @@ PARTY_SLOT_BADGE_RECT = (97, 923, 26, 30)
 PARTY_HUD_FIRTHO_FIXTURE = Path(ROOT) / "ok_templates" / "party_hud_firtho.png"
 PARTY_HUD_FIRTHO_RECT = (278, 858, 34, 38)
 PARTY_HUD_CYNTHIA_RECT = (198, 962, 42, 40)
+# 2026-12-26 使用者实机 1080p 队伍轮盘（1 号灰姑娘 / 2 号考狄莱 / 3 号馨西亚二世 / 4 号库拉蒂；左下 UID/延迟已涂黑）：
+# `char_cinderella` / `char_gratia` 头像模板源图；bbox 与 ok_templates/coco_annotations.json 一致
+PARTY_HUD_CINDERELLA_FIXTURE = Path(ROOT) / "ok_templates" / "party_hud_cinderella.png"
+PARTY_HUD_CINDERELLA_RECT = (174, 774, 48, 52)
+PARTY_HUD_GRATIA_RECT = (278, 858, 36, 38)
+# 独立正样本：公测实战视频帧（1920x1080，1 号库拉蒂非当前位 / 4 号灰姑娘当前位）
+CINDERELLA_GRATIA_VIDEO_POSITIVE = Path(ROOT) / "ok_templates" / "combat_flash_fire_negative_n8_10515.jpg"
 # 2026-12-17 实机战斗 HUD 满弹药帧（1919x1079，同一四人队：侦探（女）/劳伦/阿芙/考狄莱）
 FULL_AMMO_HUD_FIXTURE = Path(ROOT) / "ok_templates" / "combat_hud_full_ammo.png"
 FULL_AMMO_FEATURE = "combat_player_ammo_full"
@@ -434,8 +442,12 @@ class LauncherHomePageTest(TaskTestCase):
             for marker in ("待办事项", "历练", "240/240", category, info["material"]):
                 with self.subTest(fixture=fixture.name, marker=marker):
                     self.assertIn(marker, names)
+            # 2026-12-15 历史夹具 daily_training_core.png 仅含首个周本「永恒与瞬息」，不含后续补齐的「告别与焚毁」
+            legacy_absent = {"告别与焚毁", "不灭的淬火链剑"}
             for dungeon in info["dungeons"]:
                 for marker in (dungeon["name"], dungeon["subtitle"]):
+                    if category == "重案回顾" and marker in legacy_absent:
+                        continue
                     with self.subTest(fixture=fixture.name, marker=marker):
                         self.assertIn(marker, names)
 
@@ -484,11 +496,15 @@ class LauncherHomePageTest(TaskTestCase):
         # 真实 UI 包含关系：副本详情地图页右侧标题是所选关卡名「实战锻炼」，
         # 该页没有它的材料名，也没有其他关卡；页面判定靠「快速移动/消耗精力」等地图页独有标记
         map_page_title_markers = {"实战锻炼"}
+        # 2026-12-15 历史夹具 daily_training_core.png 仅含首个周本「永恒与瞬息」
+        legacy_absent = {"告别与焚毁", "不灭的淬火链剑"}
         for page, fixture in page_fixtures.items():
             self.set_image(str(fixture))
             names = {box.name for box in self.task.ocr()}
             for category, category_markers in markers.items():
                 for marker in category_markers:
+                    if page == "重案回顾" and category == "重案回顾" and marker in legacy_absent:
+                        continue
                     with self.subTest(page=page, category=category, marker=marker):
                         if page == category or page == "training_map" and marker in map_page_title_markers:
                             self.assertIn(marker, names)
@@ -1315,6 +1331,109 @@ class LauncherHomePageTest(TaskTestCase):
         names = [box.name for box in self.task.ocr()]
         self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
 
+    def test_cinderella_and_gratia_avatars_match_party_hud_cinderella_fixture(self):
+        self.set_image(str(PARTY_HUD_CINDERELLA_FIXTURE))
+        task = self._party_task()
+        cases = (
+            ("char_cinderella", 0, PARTY_HUD_CINDERELLA_RECT, "灰姑娘"),
+            ("char_gratia", 3, PARTY_HUD_GRATIA_RECT, "库拉蒂"),
+        )
+        for name, slot, (x, y, w, h), label in cases:
+            with self.subTest(feature=name):
+                box = task.find_one(name, box=task.char_box(slot), threshold=0.70)
+                self.assertIsNotNone(box, f"2026-12-26 实机轮盘 {slot + 1} 号位应命中 {name}")
+                self.assertEqual(box.name, name)
+                self.assertGreaterEqual(box.confidence, 0.90)
+                center_x = box.x + box.width / 2
+                center_y = box.y + box.height / 2
+                self.assertTrue(x <= center_x <= x + w, f"{label}命中 x={center_x} 不在 [{x}, {x + w}]")
+                self.assertTrue(y <= center_y <= y + h, f"{label}命中 y={center_y} 不在 [{y}, {y + h}]")
+        self.assertIsNotNone(task.find_one("char_cordelia", box=task.char_box(1), threshold=0.70))
+        self.assertIsNotNone(task.find_one("char_cynthia_ii", box=task.char_box(2), threshold=0.70))
+        self.assertIsNone(task.find_one("char_detective", box=task.char_box(0), threshold=0.70),
+                          "1 号位灰姑娘不应误报侦探")
+        self.assertIsNone(task.find_one("char_firtho", box=task.char_box(3), threshold=0.70),
+                          "4 号位库拉蒂不应误报法索")
+
+    def test_cinderella_and_gratia_match_independent_combat_frame_and_degraded_variants(self):
+        # 独立正样本：公测实战视频帧（1 号位非当前位=库拉蒂，4 号位当前位=灰姑娘），跨槽位/跨亮度仍命中
+        self.set_image(str(CINDERELLA_GRATIA_VIDEO_POSITIVE))
+        task = self._party_task()
+        gratia_box = task.find_one("char_gratia", box=task.char_box(0), threshold=0.70)
+        self.assertIsNotNone(gratia_box, "独立视频帧 1 号位应命中库拉蒂")
+        self.assertGreaterEqual(gratia_box.confidence, 0.80)
+        cind_box = task.find_one("char_cinderella", box=task.char_box(3), threshold=0.70)
+        self.assertIsNotNone(cind_box, "独立视频帧 4 号位应命中灰姑娘")
+        self.assertGreaterEqual(cind_box.confidence, 0.75)
+
+        # 退化帧（720p 缩放 + 3x3 模糊）回归
+        from ok import Box
+        from tasks.combat.base_task import PARTY_SLOT_BOXES, PARTY_SLOT_REFERENCE_SIZE
+
+        self.set_image(str(PARTY_HUD_CINDERELLA_FIXTURE))
+        task = self._party_task()
+        base = cv2.imread(str(PARTY_HUD_CINDERELLA_FIXTURE))
+        rw, rh = PARTY_SLOT_REFERENCE_SIZE
+        variants = (
+            ("1280x720", cv2.resize(base, (1280, 720), interpolation=cv2.INTER_AREA)),
+            ("blur3x3", cv2.GaussianBlur(base, (3, 3), 0)),
+        )
+        for label, image in variants:
+            task.executor.feature_set.check_size(image)
+            h, w = image.shape[:2]
+            for name, slot in (("char_cinderella", 0), ("char_gratia", 3)):
+                with self.subTest(variant=label, feature=name):
+                    bx, by, bw, bh = PARTY_SLOT_BOXES[slot]
+                    scaled_box = Box(
+                        int(bx * w / rw),
+                        int(by * h / rh),
+                        int(bw * w / rw),
+                        int(bh * h / rh),
+                    )
+                    box = task.find_one(name, box=scaled_box, frame=image, threshold=0.70)
+                    self.assertIsNotNone(box, f"{label} 退化帧应命中 {name}")
+
+    def test_cinderella_and_gratia_absent_on_other_party_fixtures(self):
+        for fixture in (
+            PARTY_HUD_FIXTURE, PARTY_HUD_FIRTHO_FIXTURE, PARTY_EXHAUSTED_FIXTURE,
+            FULL_AMMO_HUD_FIXTURE, ENERGY_FULL_HUD_FIXTURE, MAIN_WORLD_FIXTURE, ESC_MENU_FIXTURE,
+        ):
+            self.set_image(str(fixture))
+            task = self._party_task()
+            for name in ("char_cinderella", "char_gratia"):
+                for slot in range(4):
+                    with self.subTest(fixture=fixture.name, feature=name, slot=slot):
+                        self.assertIsNone(
+                            task.find_one(name, box=task.char_box(slot), threshold=0.70),
+                            f"{fixture.name} {slot + 1} 号槽位不应误报 {name}",
+                        )
+
+    def test_cinderella_fixture_team_state_recognizes_all_four_slots(self):
+        self.set_image(str(PARTY_HUD_CINDERELLA_FIXTURE))
+        task = self._party_task()
+        task._slot_char_memory = [None] * 4
+        in_team, current_index, count = task.get_team_state()
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 0)
+        self.assertEqual(count, 4)
+        self.assertEqual(
+            task._slot_char_memory,
+            ["char_cinderella", "char_cordelia", "char_cynthia_ii", "char_gratia"],
+            "2026-12-26 轮盘四槽位应分别认入灰姑娘/考狄莱/馨西亚二世/库拉蒂",
+        )
+        self.assertTrue(task.load_chars())
+        self.assertEqual(
+            [type(char).__name__ for char in task.chars],
+            ["Cinderella", "Cordelia", "CynthiaII", "Gratia"],
+        )
+        self.assertEqual(task.chars[0].char_type, CharType.MAIN_DPS)
+        self.assertEqual(task.chars[3].char_type, CharType.HEALER)
+
+    def test_party_hud_cinderella_fixture_has_uid_redacted(self):
+        self.set_image(str(PARTY_HUD_CINDERELLA_FIXTURE))
+        names = [box.name for box in self.task.ocr()]
+        self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+
     def test_full_ammo_feature_matches_full_ammo_hud(self):
         self.set_image(str(FULL_AMMO_HUD_FIXTURE))
         task = self._auto_combat_task()
@@ -1547,6 +1666,34 @@ class LauncherHomePageTest(TaskTestCase):
         self.assertEqual(after_names.count("已领取"), 4)
         self.assertEqual(after_names.count("待签到"), 3)
 
+        # 2026-12-26 左栏页签兜底：只认左栏区域 (0,0.08,0.20,0.95) 内唯一命中的页签文案，
+        # 避免点到右上同名标题；before.png 左栏首字被 OCR 误读成「一四日推演」，校准文案含两变体。
+        class PanelTabProbe(SignInFlowMixin):
+            def __init__(probe, task, config):
+                probe._task = task
+                probe.config = config
+                probe.executor = task.executor
+                probe.logs = []
+
+            def log_info(probe, message, *args, **kwargs):
+                probe.logs.append(str(message))
+
+            def ocr(probe, *args, **kwargs):
+                return probe._task.ocr(*args, **kwargs)
+
+        probe = PanelTabProbe(self.task, dict(SIGNIN_CALIBRATED_DEFAULTS))
+        for fname in ("signin_before.png", "signin_after.png"):
+            self.set_image(str(templates_dir / fname))
+            box = probe._signin_find_panel_tab_box()
+            with self.subTest(fixture=fname):
+                self.assertIsNotNone(box, probe.logs)
+                cx = (box.x + box.width / 2.0) / 1920.0
+                cy = (box.y + box.height / 2.0) / 1080.0
+                self.assertGreater(cx, 0.0)
+                self.assertLess(cx, 0.20)
+                self.assertGreater(cy, 0.08)
+                self.assertLess(cy, 0.50)
+
     def test_coffee_menu_entry_detection_and_vine_role_next_template(self):
         from third_party.spcoffee.coffee_core import CoffeeAnalyzer, default_config, normalize_frame
 
@@ -1579,3 +1726,91 @@ class LauncherHomePageTest(TaskTestCase):
         self.set_image(str(templates_dir / "hotel_locked_toast.png"))
         names = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
         self.assertIn("功能暂未解锁", names)
+
+    def test_training_goal_empty_fixture_and_coffee_balance_ocr(self):
+        from tasks import coffee_rules, training_goal
+
+        templates_dir = Path(ROOT) / "ok_templates"
+        self.set_image(str(templates_dir / "daily_training_goal.png"))
+        boxes = list(self.task.ocr() or [])
+        img = cv2.imread(str(templates_dir / "daily_training_goal.png"))
+        height, width = img.shape[:2]
+        overview = training_goal.parse_goal_overview(boxes, (width, height))
+        self.assertEqual(overview.state, "empty", overview)
+        self.assertTrue(overview.empty_matched)
+        top_right = [
+            str(b.name or "").strip() for b in boxes
+            if (b.x + b.width / 2.0) >= 0.75 * width and (b.y + b.height / 2.0) <= 0.15 * height
+        ]
+        self.assertEqual(training_rules.parse_stamina(top_right), (240, 240))
+
+        for fname in ("city_trends.png", "coffee_menu.png"):
+            self.set_image(str(templates_dir / fname))
+            texts = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
+            balance = coffee_rules.parse_balance_points(texts)
+            with self.subTest(coffee_balance_fixture=fname):
+                self.assertEqual(balance, 300, texts)
+                self.assertEqual(coffee_rules.should_skip_by_overflow(balance, 240), (False, ""))
+                self.assertEqual(
+                    coffee_rules.should_skip_by_overflow(balance, 300),
+                    (True, "balance_within_threshold"),
+                )
+
+    def test_cynthia_dial_states_degraded_variants_and_negatives(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        task = self._auto_combat_task()
+        cases = (
+            ("cynthia_dial_outside.jpg", True, False, False),
+            ("cynthia_dial_inside.jpg", True, True, False),
+            ("cynthia_dial_full.jpg", True, True, True),
+        )
+        for fname, expect_present, expect_trigger, expect_full in cases:
+            self.set_image(str(templates_dir / fname))
+            state = task.find_cynthia_dial_state()
+            with self.subTest(fixture=fname):
+                self.assertEqual(state.present, expect_present, state)
+                self.assertEqual(state.trigger, expect_trigger, state)
+                self.assertEqual(state.full_ring, expect_full, state)
+                if fname == "cynthia_dial_inside.jpg":
+                    self.assertTrue(state.in_arc, state)
+                    self.assertGreaterEqual(state.pointer_deg, 200.0)
+                    self.assertLessEqual(state.pointer_deg, 250.0)
+                if fname == "cynthia_dial_outside.jpg":
+                    self.assertFalse(state.in_arc, state)
+                    self.assertGreaterEqual(state.pointer_deg, 45.0)
+                    self.assertLessEqual(state.pointer_deg, 75.0)
+
+        # 退化帧（1280x720 缩放 + 3x3 模糊）回归
+        for fname, expect_trigger, expect_full in (
+            ("cynthia_dial_outside.jpg", False, False),
+            ("cynthia_dial_inside.jpg", True, False),
+            ("cynthia_dial_full.jpg", True, True),
+        ):
+            base = cv2.imread(str(templates_dir / fname))
+            for label, image in (
+                ("1280x720", cv2.resize(base, (1280, 720), interpolation=cv2.INTER_AREA)),
+                ("blur3x3", cv2.GaussianBlur(base, (3, 3), 0)),
+            ):
+                task.executor.feature_set.check_size(image)
+                state = task.find_cynthia_dial_state(frame=image)
+                with self.subTest(fixture=fname, variant=label):
+                    self.assertTrue(state.present, state)
+                    self.assertEqual(state.trigger, expect_trigger, state)
+                    self.assertEqual(state.full_ring, expect_full, state)
+
+        # 负样本：普通战斗/主世界/菜单/处决提示等均不得误报猫耳轮盘
+        for neg_fixture in (
+            MAIN_WORLD_FIXTURE,
+            ESC_MENU_FIXTURE,
+            COMBAT_HUD_FIXTURE,
+            EXECUTE_PROMPT_FIXTURE,
+            PARTY_HUD_FIXTURE,
+            PARTY_HUD_CINDERELLA_FIXTURE,
+            TRAINING_OPEN_PROMPT_FIXTURE,
+            COMBAT_OUT_OF_COMBAT_FIXTURE,
+        ):
+            self.set_image(str(neg_fixture))
+            with self.subTest(neg_fixture=neg_fixture.name):
+                state = task.find_cynthia_dial_state()
+                self.assertFalse(state.present, state)
+                self.assertFalse(state.trigger, state)

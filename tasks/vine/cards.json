@@ -185,7 +185,7 @@
  },
  "火漆收藏家": {
   "price": 6,
-  "knower": false,
+  "knower": true,
   "desc": "每使用 1 枚火漆印童，这名知情者获得 xO ． 1 可信度 当前可信度× 1",
   "seen": 4,
   "pri": 0,
@@ -282,7 +282,7 @@
  },
  "奸细": {
   "price": 8,
-  "knower": false,
+  "knower": true,
   "desc": "每摧毁一张人物传回，该知情者获得× 信度 当前可信度× 1 狡猾：可信度 + 10 3 可",
   "seen": 10,
   "pri": 2,
@@ -628,7 +628,7 @@
  },
  "混沌召唤": {
   "price": 6,
-  "knower": false,
+  "knower": true,
   "desc": "回合开始时，增加 1 张氵昆沌印记传闻到牌组 狡猾：可信度 + 10 ：无法卖出或毁",
   "seen": 2,
   "pri": 0
@@ -701,31 +701,31 @@
  },
  "蛰伏者": {
   "price": 7,
-  "knower": false,
+  "knower": true,
   "desc": "牌组中每有 2 张印记传回 × 0 ． 15 可信度 当前可信度× 1 ：无法卖出或毁",
   "seen": 4
  },
  "全成就者": {
   "price": 10,
-  "knower": false,
+  "knower": true,
   "desc": "初始完整牌组中每有一种不同的．印记传闻 类型，这名知情者获得× 0 ． 3 可信度 当前可信度× 1 恐惧：传闻 + 50",
   "seen": 2
  },
  "背叛者": {
   "price": 6,
-  "knower": false,
+  "knower": true,
   "desc": "每弃掉 1 张人物传园，这名知情者获得巧传 当前传闻删 ：无氵去卖出或毁",
   "seen": 1
  },
  "独角之冠": {
   "price": 8,
-  "knower": false,
+  "knower": true,
   "desc": "若打出散证类型，为计分传闻添加随机印记 效果 〈不盖当前已存在印记）",
   "seen": 3
  },
  "刺客": {
   "price": 6,
-  "knower": false,
+  "knower": true,
   "desc": "当前牌组每比完整牌组少 1 张 十 10 可信度 当前可信度 + 0 ：无氵去卖出或毁",
   "seen": 1
  },
@@ -741,18 +741,61 @@
  },
  "投机者": {
   "price": 6,
-  "knower": false,
+  "knower": true,
   "desc": "每成功触发 1 次契机印记，这名知情者获得 0 ；× 0 ． 2 可信度 当前可信度× 1",
   "seen": 2
  },
  "亲与爱": {
   "price": 99,
-  "knower": false,
+  "knower": true,
   "desc": "如果打出的传闻包含同族类型，则给予× 2 可 × 1.5 可 信度",
   "seen": 1,
   "pri": 9,
   "arch": [
    "同族"
   ]
+ },
+ "博爱": {
+  "price": 8,
+  "knower": true,
+  "desc": "每向牌组中添加1张传闻，这名知情者获得x0.2可信度当前可信度x1",
+  "seen": 1,
+  "pri": 6,
+  "arch": []
+ },
+ "宽容": {
+  "price": 7,
+  "knower": true,
+  "desc": "同族类型和连环类型可以由4张传闻组成",
+  "seen": 1,
+  "pri": 7,
+  "arch": [
+   "同族",
+   "连环"
+  ]
+ },
+ "群像": {
+  "price": 7,
+  "knower": true,
+  "desc": "所有传闻均视为人物传闻",
+  "seen": 1,
+  "pri": 7,
+  "arch": []
+ },
+ "两面派": {
+  "price": 5,
+  "knower": true,
+  "desc": "若1次出牌即获得胜利，这名知情者获得x0.1可信度，否则获得3则秘密线索，当前可信度x1",
+  "seen": 1,
+  "pri": 6,
+  "arch": []
+ },
+ "交易": {
+  "price": 6,
+  "knower": true,
+  "desc": "手牌上限-1，弃牌次数+3",
+  "seen": 1,
+  "pri": 5,
+  "arch": []
  }
 }

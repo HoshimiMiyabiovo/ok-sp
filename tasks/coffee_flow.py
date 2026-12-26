@@ -115,6 +115,8 @@ class CoffeeFlowMixin:
             self.config.get("Coffee Claim Budget", rules.DEFAULT_CLAIM_BUDGET))
         cost = rules.claim_cost(
             mode, self.config.get("Coffee Claim Cost", rules.DEFAULT_CLAIM_COST))
+        overflow_threshold = rules.normalize_overflow_threshold(
+            self.config.get("Coffee Overflow Threshold", rules.DEFAULT_OVERFLOW_THRESHOLD))
         claim_enabled = False
         if claim_mode == rules.CLAIM_MODE_CLAIM:
             if budget <= 0:
@@ -146,6 +148,7 @@ class CoffeeFlowMixin:
             "claim_enabled": claim_enabled,
             "budget": budget,
             "cost": cost,
+            "overflow_threshold": overflow_threshold,
             "leave_at_settlement": leave_at_settlement,
             "score_target": score_target,
             "milk_mode": milk_mode,
@@ -370,9 +373,10 @@ class CoffeeFlowMixin:
 
     # ---------------- 导航 ----------------
 
-    def _coffee_navigate_to_menu(self, state):
+    def _coffee_navigate_to_menu(self, state, *, overflow_threshold=0):
         """从大世界/ESC 菜单/城中动向/万能事务/地图/F 提示推进到营业菜单；中途接手直接返回。"""
 
+        overflow_threshold = rules.normalize_overflow_threshold(overflow_threshold)
         for _ in range(10):
             page = state.page
             if page in ("menu", "session", "score", "claim", "receipt", "failed"):
@@ -393,6 +397,16 @@ class CoffeeFlowMixin:
                     "coffee_nav_city_failed")
                 continue
             if page == "city":
+                if overflow_threshold > 0:
+                    balance = rules.parse_balance_points(state.texts)
+                    if balance is not None and rules.should_skip_by_overflow(
+                            balance, overflow_threshold)[0]:
+                        self.log_info(
+                            "咖啡工坊：城中动向页读到空闲行程余额 %d/%d 未超过防溢出上限 %d，跳过导航与营业"
+                            % (balance, rules.BALANCE_DENOMINATOR, overflow_threshold))
+                        state.overflow_skipped = True
+                        state.balance = balance
+                        return state
                 self._coffee_click_ocr_text(state, rules.NAV_CITY_AFFAIRS, "「万能事务」")
                 state = self._coffee_wait_page(
                     {"affairs", "map", "menu", "prompt"}, self._coffee_nav_timeout(),
@@ -1253,6 +1267,10 @@ class CoffeeFlowMixin:
         cups_failed=0,
         redos=0,
         preread_hits=0,
+        skipped=False,
+        skip_reason="",
+        overflow_threshold=0,
+        balance=None,
     ):
         cup_stats = rules.summarize_cup_stats(
             cups_attempted=cups_attempted,
@@ -1260,6 +1278,7 @@ class CoffeeFlowMixin:
             cups_redone=redos,
             orders_completed_ocr=orders_completed,
         )
+        overflow_threshold = rules.normalize_overflow_threshold(overflow_threshold)
         parts = [
             "模式=%s" % rules.mode_label(settings["mode"]),
             "完成 %d/%d 局" % (rounds_done, settings["max_rounds"]),
@@ -1270,6 +1289,10 @@ class CoffeeFlowMixin:
             "领奖模式=%s" % rules.claim_mode_label(settings.get("claim_mode", rules.CLAIM_MODE_SKIP)),
             "打发=%s" % rules.milk_mode_label(settings.get("milk_mode", rules.DEFAULT_MILK_MODE)),
         ]
+        if overflow_threshold > 0:
+            parts.append("防溢出上限 %d" % overflow_threshold)
+            if balance is not None:
+                parts.append("余额 %d/%d" % (balance, rules.BALANCE_DENOMINATOR))
         if best_score is not None:
             parts.append("最高分 %d（目标 %s%s）" % (
                 best_score,
@@ -1299,6 +1322,10 @@ class CoffeeFlowMixin:
             "preread_hits": preread_hits,
             "claimed": claimed,
             "spent": spent,
+            "skipped": bool(skipped),
+            "skip_reason": str(skip_reason or ""),
+            "overflow_threshold": overflow_threshold,
+            "balance": balance,
             "returned_home": bool(returned_home),
             "summary": summary,
         }
@@ -1317,19 +1344,34 @@ class CoffeeFlowMixin:
         self._coffee_analyzer()  # 提前加载 config.json / 模板：缺失时带证据失败
         self.log_info(
             "咖啡工坊：开始（模式=%s，最多 %d 局，分数目标=%s，领奖模式=%s，预算=%d，单局消耗=%d，"
-            "牛奶打发=%s，换单预读=%s，送错重做=%s/%d）"
+            "防溢出上限=%d，牛奶打发=%s，换单预读=%s，送错重做=%s/%d）"
             % (rules.mode_label(settings["mode"]), settings["max_rounds"],
                rules.score_target_label(settings["score_target"]),
                rules.claim_mode_label(settings["claim_mode"]),
                settings["budget"], settings["cost"],
+               settings["overflow_threshold"],
                rules.milk_mode_label(settings["milk_mode"]),
                "开" if settings["order_preread"] else "关",
                "开" if settings["redo_on_wrong"] else "关",
                settings["max_redo"]))
+        overflow_skipped = False
+        last_balance = None
         state = self._coffee_page_state()
         self.log_info("咖啡工坊：起始页面识别为 %s" % state.page)
         if state.page in ("main_world", "esc_menu", "city", "affairs", "map", "prompt"):
-            state = self._coffee_navigate_to_menu(state)
+            state = self._coffee_navigate_to_menu(
+                state, overflow_threshold=settings["overflow_threshold"])
+            if getattr(state, "overflow_skipped", False):
+                last_balance = getattr(state, "balance", None)
+                returned_home = self._coffee_leave_to_main_world()
+                result = self._coffee_summary(
+                    "空闲行程未超上限，已跳过" if returned_home else "空闲行程未超上限，已跳过（未确认主世界）",
+                    settings, 0, 0, 0, 0, returned_home,
+                    skipped=True, skip_reason="overflow_threshold",
+                    overflow_threshold=settings["overflow_threshold"],
+                    balance=last_balance)
+                self.log_info(result["summary"])
+                return result
             self.log_info("咖啡工坊：导航完成，当前页面为 %s" % state.page)
 
         rounds_done = 0
@@ -1472,6 +1514,24 @@ class CoffeeFlowMixin:
             if page == "menu":
                 if rounds_done >= settings["max_rounds"] or target_reached:
                     break
+                overflow_threshold = settings["overflow_threshold"]
+                if overflow_threshold > 0:
+                    menu_balance = rules.parse_balance_points(state.texts)
+                    if menu_balance is None:
+                        self._fail_with_evidence(
+                            "咖啡工坊：已开启空闲行程防溢出跳过（保留上限=%d），"
+                            "但营业菜单未读到空闲行程余额（N/300），无法判定是否跳过，未开局"
+                            % overflow_threshold,
+                            "coffee_overflow_balance_unreadable")
+                    last_balance = menu_balance
+                    skip_overflow, _ = rules.should_skip_by_overflow(
+                        menu_balance, overflow_threshold)
+                    if skip_overflow:
+                        overflow_skipped = True
+                        self.log_info(
+                            "咖啡工坊：空闲行程余额 %d/%d 未超过防溢出上限 %d，停止开局并回大世界"
+                            % (menu_balance, rules.BALANCE_DENOMINATOR, overflow_threshold))
+                        break
                 if settings["claim_enabled"]:
                     ok, reason = rules.claim_allowed(
                         settings["budget"], spent, settings["cost"])
@@ -1494,7 +1554,12 @@ class CoffeeFlowMixin:
             if page in ("main_world", "esc_menu", "city", "affairs", "map", "prompt"):
                 if rounds_done >= settings["max_rounds"] or target_reached:
                     break
-                state = self._coffee_navigate_to_menu(state)
+                state = self._coffee_navigate_to_menu(
+                    state, overflow_threshold=settings["overflow_threshold"])
+                if getattr(state, "overflow_skipped", False):
+                    overflow_skipped = True
+                    last_balance = getattr(state, "balance", last_balance)
+                    break
                 continue
             if (
                 settings["redo_on_wrong"]
@@ -1520,14 +1585,25 @@ class CoffeeFlowMixin:
                 % (page, self._coffee_texts_brief(state)), "coffee_page_unknown")
 
         returned_home = self._coffee_leave_to_main_world()
+        skipped = bool(overflow_skipped and rounds_done == 0)
+        skip_reason = "overflow_threshold" if overflow_skipped else ""
+        if skipped:
+            label = "空闲行程未超上限，已跳过" if returned_home else "空闲行程未超上限，已跳过（未确认主世界）"
+        elif overflow_skipped:
+            label = "已降至防溢出上限内并回到大世界" if returned_home else "已降至防溢出上限内（未确认主世界）"
+        else:
+            label = "完成并回到大世界" if returned_home else "完成（未确认主世界）"
         result = self._coffee_summary(
-            "完成并回到大世界" if returned_home else "完成（未确认主世界）",
+            label,
             settings, rounds_done, failures, claimed, spent, returned_home,
             last_score=last_score, best_score=best_score, scores=scores,
             target_reached=target_reached,
             orders_completed=orders_completed_total,
             cups_attempted=cups_attempted, cups_failed=cups_failed,
-            redos=redos, preread_hits=preread_hits)
+            redos=redos, preread_hits=preread_hits,
+            skipped=skipped, skip_reason=skip_reason,
+            overflow_threshold=settings["overflow_threshold"],
+            balance=last_balance)
         self.log_info(result["summary"])
         return result
 
@@ -1558,6 +1634,7 @@ class CoffeeWorkshopFlowTask(CoffeeFlowMixin, GameTaskBase):
             "最多营业局数": 1,
             "结算处理": "跳过不领奖",
             "领奖行程预算": 0,
+            "空闲行程防溢出上限": 0,
             "牛奶打发模式": "精准节拍",
         })
         self.config_description.update({
@@ -1566,6 +1643,7 @@ class CoffeeWorkshopFlowTask(CoffeeFlowMixin, GameTaskBase):
             "最多营业局数": "单次最多连续营业几局",
             "结算处理": "单局结束后跳过退出、领取奖励，或停留在结算页",
             "领奖行程预算": "选择「领取奖励」时最多消耗多少行程点数",
+            "空闲行程防溢出上限": "空闲行程余额未超过该保留上限时直接跳过营业；0 表示不跳过",
             "牛奶打发模式": "牛奶打发阶段使用精准节拍或快速连按",
         })
         if not hasattr(self, "config_type") or self.config_type is None:
@@ -1579,6 +1657,7 @@ class CoffeeWorkshopFlowTask(CoffeeFlowMixin, GameTaskBase):
                 "sub_configs": {"领取奖励": ["领奖行程预算"]},
             },
             "领奖行程预算": {"min": 0, "max": 300, "step": 10},
+            "空闲行程防溢出上限": {"min": 0, "max": 300, "step": 10},
             "牛奶打发模式": {"type": "drop_down", "options": ["精准节拍", "快速连按"]},
         })
         self.visible = False

@@ -11,6 +11,12 @@
 > 咖啡工坊（导航至营业菜单）、红藤秘弈（导航至选关 0/8 及箭头模板）、希尔伯特旅馆（账号未解锁提示）；
 > 完整局内/闭环与其余扩展页仍待实机验收。详见下方「2026-12-21 扩展功能」与 `docs/validation.md`。
 >
+> **2026-12-26 提权实机复测（管理员 ok-sp `.venv` `python -m ok run_task OneDragonTask -c config:config`，冷启动 11:31–11:41）**：
+> 启动器（版本目录 1.2.8.2416）→ 标题页 → 小月卡领取 27 天 → 主世界；一条龙：商城月度已购跳过 → 待办 1 项 →
+> 邮箱「领取全部」（无确认/浮层，默认口径）→ 城市地产余额 108358→121115/112000（+12757=预览，冷却 299s）→
+> 增强历练（240/240 清空体力规划 8 场）第 1 轮自动战斗/回主世界/转镜头找到沙漏（转向 31 步、行走 17 步、39.7s）/「领取奖励」x1 消耗 30 核验/「再来一次」续战第 2 场均通过；
+> 第 2 轮通关回主世界后转镜头卡在屏幕左缘徽记（`(272,442)`/`(268,452)`），2 次恢复额度耗尽于 `training_claim_prompt_not_found` 如实失败（未发领奖输入、无 pending 残留），侦探行令与收尾未执行。**待查**：`turn_camera_horizontal` 在第二轮同向 `mouse_event` 为何停在左缘（复盘：高沙漏贴近后徽记在头顶、距离消失被误判为走丢而后退；已改头顶接近逻辑：放宽横向容差、继续前推等提示、前推上限按受阻恢复，离线 39 项测试通过，实机待复测）；详见 `docs/validation.md`。
+>
 > **状态：启动链路 + 一条龙整链（2026-12-19 提权实机跑通：冷启动 → 待办 → 邮箱 → 城市地产 →
 > 清体力副本自动战斗 → 回主世界 → 侦探行令 → 收尾；见下方「一条龙」与 `docs/validation.md`）。**
 >
@@ -63,7 +69,7 @@
 > 预算/倍率/预留、多场/队列/周本；**默认关闭、未实机取证**，见上方「2026-12-21 扩展功能」）。标题页与待办事项日常在 ACE 保护的游戏进程内，使用者已确认 ACE
 > 口径并自担风险；（2026-12-17 已由提权脚本实机跑通整链，见下方条目）。
 > 2026-12-16 新增自动战斗框架 `tasks/combat/`（仿 ok-ww：BaseChar / BaseCombatTask / AutoCombatTask /
-> 自定义队伍包），**默认关闭**（`_enabled=False`）；现已校准 6 名内置角色头像、侦探 6 格子弹计数与满能量条、
+> 自定义队伍包），**默认关闭**（`_enabled=False`）；现已校准 8 名内置角色头像、侦探 6 格子弹计数与满能量条、
 > 处决提示 F 键帽+圆环以及红黄闪光视觉+提示音通道，E/Q 走盲发带冷却。首跑前请读「首次实机校准」。
 >
 > 2026-12-16 实机 1.0.0.28 两个启动期界面已由 `LauncherTask` 处理：① 首启热更完成后游戏内弹
@@ -165,6 +171,21 @@
  > 最高 0.493（`main_world.png`）、3 号槽位框内对 `char_cynthia_ii` 最高 0.626（`party_hud.png`），
  > 阈值 0.70 下全不命中；离线回归见 `tests/test_launcher_page.py`。
 >
+> 2026-12-26 使用者提供实机 1080p 队伍轮盘截图（`ok_templates/party_hud_cinderella.png`，1918×1079，
+> 左下 UID/延迟已按 `party_hud.png` 同口径涂黑）：1 号灰姑娘（Cinderella / 厄什栗，5★ 燃烧·直伤主C）/
+> 2 号考狄莱（既有）/ 3 号馨西亚二世（既有）/ 4 号库拉蒂（Gratia，5★ 凝结·生存护盾），补
+> `char_cinderella`（bbox (174,774,48,52)）与 `char_gratia`（bbox (278,858,36,38)）头像模板，分别导出
+> `assets/templates/char_cinderella_1918x1079_174_774.png` / `char_gratia_1918x1079_278_858.png`；
+> `characters.py` 注册的内置角色增至 8 名且全部有模板。源图自匹配 1.000，同帧 2/3 号位仍命中
+> `char_cordelia` / `char_cynthia_ii`，1 号位不误报侦探、4 号位不误报法索（阈值 0.70）；四槽位
+> `get_team_state()` 全中（当前位=1 号灰姑娘），`load_chars()` 得 Cinderella/Cordelia/CynthiaII/Gratia；
+> 独立视频战斗帧 `combat_flash_fire_negative_n8_10515.jpg` 跨槽位命中（1 号库拉蒂 0.870 / 4 号灰姑娘 0.845），
+> 720p 缩放与 3x3 模糊退化帧仍命中；其余旧夹具槽位框内最高 0.494（`title_screen.png`）不误报。
+> 新增角色轴 `tasks/combat/chars/cinderella.py`（Q 进淬火 12s → E → 4 段普攻攒 120 热能 → 强化重击 →
+> 烈焰灰烟追击 → 收尾二段 Q，严禁连按两次 Q）与 `tasks/combat/chars/gratia.py`（E 套盾 → Q 增伤 →
+> 记 buff 交棒）；灰姑娘淬火/热能/烈焰灰烟与库拉蒂护盾/肌肉记忆读屏仍未校准，E/Q 继续走盲发带冷却；
+> 离线回归见 `tests/test_launcher_page.py`（5 项）与 `tests/test_combat_chars.py`（27 项）。
+>
 > 2026-12-17 **提权实机跑通（1.0.0.28 热更首启 → 1.0.0.31）**：① GameAuto 的 `SilverPalaceLauncher`
 > 前置流程实机通过（拉安装根 stub → 模板点启动器「开始游戏」→ 客户端进程出现，18.1s）；② ok-sp
 > `LauncherTask` **冷启动整链**实机通过（注册表定位启动器 → 等 `SilverPalaceLauncherCN.exe` 窗口 →
@@ -191,7 +212,7 @@
 | --- | --- | --- | --- |
 | 阶段计划领取 | `tasks/stage_plan.py` + `stage_rules.py` | 一条龙 `实验性日常项目` → `阶段计划` | 离线测试 |
 | 一键派遣（地产协助） | `tasks/dispatch.py` + `dispatch_rules.py` | 一条龙 `实验性日常项目` → `一键派遣` | 离线测试 |
-| 活动签到 7 格 | `tasks/signin.py`（复用 `sign_rules`） | 一条龙 `实验性日常项目` → `活动签到` | 12-24 实机取证十四日推演多格同领（`SIGNIN_CALIBRATED_DEFAULTS` 待并入默认） |
+| 活动签到 7 格 | `tasks/signin.py`（复用 `sign_rules`） | 一条龙 `实验性日常项目` → `活动签到` | 12-24 实机取证十四日推演多格同领；12-26 新增按键入口 `Sign Entry Open Key`（校准值 `f1`）与左栏页签兜底（只在 `0,0.08,0.20,0.95` 内找唯一页签点一次，校准文案含 OCR 变体 `一四日推演`，左栏同名文字不算签到页标题），离线 43 项 + 夹具回归通过、实机待验（`SIGNIN_CALIBRATED_DEFAULTS` 待并入默认） |
 | 漫游足迹礼盒 20–100 | `tasks/roam.py`（复用 `sign_rules`） | 一条龙 `实验性日常项目` → `漫游足迹礼盒` | 12-24 实机取证 20 档及模板（`ROAM_CALIBRATED_DEFAULTS` 待并入默认） |
 | 补活跃（峰值咖啡/绿色消耗品） | `tasks/active_boost.py` + `boost_rules.py` | 一条龙 `实验性日常项目` → `补活跃` | 离线测试 |
 | 邮件「领取全部」亮灰多状态 | `tasks/mail.py` | 内部键 `Verify Mail Button State`（默认关） | 离线测试 |
@@ -494,8 +515,8 @@ ok-sp/
 | 模块 | 对应 ok-ww | 作用 |
 | --- | --- | --- |
 | `character.py` | `src/char/BaseChar.py` | `BaseChar`、`CharType`（主C/副C/奶）、`SwitchPriority`、默认有界输出轴、普攻/重击/技能/长按技能/大招/处决/额外动作/切人 API、切换槽与 buff/freeze 计时 |
-| `char_registry.py` + `characters.py` | `src/char/CharFactory.py` | 角色注册与头像模板识别（阈值 0.70，6 个内置角色头像来自 `party_hud.png` 与 `party_hud_firtho.png`），`get_char_by_pos`，4 人齐后套自定义队伍类 |
-| `chars/`（detective/lorin/afu/cordelia/cynthia_ii/firtho） | — | 6 个内置角色输出轴：按 `docs/silver_palace_combat_rotations.md` 整理，有界循环，E/Q 盲发带冷却、F 处决提示门控、侦探长 E 仅满能量门控 |
+| `char_registry.py` + `characters.py` | `src/char/CharFactory.py` | 角色注册与头像模板识别（阈值 0.70，8 个内置角色头像来自 `party_hud.png` / `party_hud_firtho.png` / `party_hud_cinderella.png`），`get_char_by_pos`，4 人齐后套自定义队伍类 |
+| `chars/`（detective/lorin/afu/cordelia/cynthia_ii/firtho/cinderella/gratia） | — | 8 个内置角色输出轴：按 `docs/silver_palace_combat_rotations.md` 整理，有界循环，E/Q 盲发带冷却、F 处决提示门控、侦探长 E 仅满能量门控、灰姑娘淬火循环（禁连按两次 Q）、库拉蒂套盾后立刻交棒 |
 | `custom_team.py` | `src/char/CustomCharLoader.py`（精简版） | `configs/custom_teams/<A__B__C__D>/team.json + A/B/C/D.py`：校验、类名/继承校验、mtime+size 缓存、保存即热重载 |
 | `base_task.py` | `src/task/BaseCombatTask.py` | 角色加载、切人投票（入场/未挂 buff 辅助优先、主C buff 剩余最低、奶满槽锁 16s、辅助无入场连切上限 1）、`_perform_switch` 轮询确认、frozen-time 计时、热键（F 处决/右键走鼠标 click、长按动作键走 down→`combat_sleep` 轮询→up）、`react_to_flash()` 视觉闪光反应、`poll_flash()` 汇总视觉+声音提示音事件（共用冷却）、`[FLASH] 轮询诊断` 日志 |
 | `auto_combat.py` | `src/task/AutoCombatTask.py` | `AutoCombatTask(BaseCombatTask, TriggerTask)` 主循环：战斗检测 → 加载角色 → `perform()` 循环 → 退战/阵亡/熔断/停用重置 |
@@ -512,7 +533,8 @@ ok-sp/
 - `get_team_state()`：按 1080p 队伍轮盘比例（`PARTY_SLOT_BOXES`：顶部/左/底/右）匹配已注册角色头像，
   返回 `(in_team, current_index, count)`；当前位按槽位专属数字键角标 `party_slot_badge_1..4`
   （未命中或最低置信度消歧）判定（2026-12-19 实机已复核非 1 号位在场）。
-  `party_hud.png` 4 人全中、`main_world.png` 3 人（缺 4 号位）；菜单/历练页全部不命中（阈值 0.70）；
+  `party_hud.png` 4 人全中、`main_world.png` 3 人（缺 4 号位）、`party_hud_cinderella.png` 4 人全中
+  （灰姑娘/考狄莱/馨西亚二世/库拉蒂，当前位=1 号灰姑娘）；菜单/历练页全部不命中（阈值 0.70）；
   （注：`tasks/combat/party_state.py` 力竭红弧判定已于 2026-12-21 从主链路摘除，仅保留模块代码与切人失败/「角色已经力竭」toast 屏蔽）；
 - `char_box(index)`：第 index 个槽位的头像搜索框（按当前画面尺寸比例缩放；1080p 与 2K 同比例定标）；
 - `is_player_ammo_full()` / `get_player_ammo_count()`：主角弹药（HUD 六格全亮模板 `combat_player_ammo_full` +
@@ -589,7 +611,7 @@ ok-sp/
    **每个保底分支配故意失败开关**（按键被吞、切换超时、阵亡、战斗检测失效等）。
 
 **离线验证**：`.venv\Scripts\python.exe -m unittest tests.test_combat tests.test_combat_detection tests.test_combat_chars tests.test_flash_audio -v`
-（不连真实窗口/不开真实音频设备；`test_combat_chars.py` 覆盖四角色注册/输出轴/按键被吞/切换超时/战斗检测失效；
+（不连真实窗口/不开真实音频设备；`test_combat_chars.py` 覆盖八角色注册/输出轴/按键被吞/切换超时/战斗检测失效；
 `test_flash_audio.py` 覆盖 WASAPI 回环采集、模板/频谱检测与监控降级）；
 入战/满弹药/满能量条/队伍头像与队伍识别的 FeatureSet 回归在 `tests/test_launcher_page.py`
 （单一 `TaskTestCase` 类，含脱战/白天主世界/菜单页负样本与 UID 脱敏断言）。

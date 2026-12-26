@@ -57,6 +57,7 @@ from tasks.combat.character import (
     GAUGE_FULL_EPSILON,
     BaseChar,
     CharType,
+    ExecuteHandoffException,
     SwitchPriority,
 )
 from tasks.combat.flash_detector import KIND_RED, KIND_YELLOW, CombatFlashDetector
@@ -68,6 +69,18 @@ from tasks.combat.hotkeys import (
 )
 from tasks.combat.execute_prompt import EXECUTE_PROMPT_FEATURE, execute_prompt_ring_present
 from tasks.combat.ammo_state import count_bullets
+from tasks.combat.cynthia_dial import (
+    CYNTHIA_DIAL_KEY_FEATURE,
+    CYNTHIA_DIAL_KEY_SEARCH_RECT,
+    CYNTHIA_DIAL_KEY_THRESHOLD,
+    CynthiaDialState,
+    analyze_cynthia_dial,
+)
+from tasks.combat.hud_state import (
+    ULTIMATE_STATE_COOLDOWN,
+    CombatHudState,
+    inspect_combat_hud as _inspect_combat_hud,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +107,17 @@ DEFAULT_ASSUMED_ACTION_COOLDOWN = 0.5
 DEFAULT_COMBAT_EXIT_FRAMES = 12
 # 闪光检测轮询间隔（秒）：取证口径是 30fps 逐帧，黄光约 0.10s / 红光约 0.13s。
 FLASH_POLL_INTERVAL = 0.033
+# 闪避/化解后摇保护窗（2026-12-26 1080p 录像逐帧估测）：
+# 红光 Shift 闪避冲刺+残影约 0.30s（BV1N8C1zaEAP +0.65s→+0.95s）；
+# 黄光右键化解拼刀+后撤硬直约 0.40s（本机 12-21 录像 +0.20s→+0.60s）。
+# 默认各加 ~0.05s 余量，可在配置中按实机手感调整（设为 0 可关闭）。
+DEFAULT_DODGE_RECOVERY_SECONDS = 0.35
+DEFAULT_PARRY_RECOVERY_SECONDS = 0.45
+FLASH_RECOVERY_MAX_WAIT_SECONDS = 1.5
+FLASH_RECOVERY_GUARDED_ACTIONS = ("skill", "ultimate")
+# 非主 C 站场期间在 combat_sleep 内节流检测处决提示的间隔（秒）：
+# 避免 30fps 每帧跑全图处决模板匹配拖慢红黄闪光响应，同时 ≤0.2s 内即可抢切主 C。
+EXECUTE_HANDOFF_POLL_INTERVAL = 0.20
 # 实机闪光轮询诊断日志间隔（秒）：定期输出轮询帧数/命中数/颜色峰值，0 关闭。
 # 2026-12-18 实机 0 命中但无法区分「没遇到闪现」「轮询没跑」「阈值/画面不符」，
 # 加诊断日志让下一次实机测试能直接定位；不影响按键逻辑。
@@ -125,6 +149,8 @@ DEFAULT_COMBAT_CONFIG = {
     "Execute Prompt Feature": EXECUTE_PROMPT_FEATURE,
     "Max Combat Seconds": 600,
     "Use Ultimate": True,
+    "Quickswap Mode": True,
+    "HUD Skill Readout": True,
     "Switch to Healer before and after Combat": False,
     "Switch Retry Cooldown": 2.0,
     "Assumed Actions": DEFAULT_ASSUMED_ACTIONS,
@@ -132,6 +158,8 @@ DEFAULT_COMBAT_CONFIG = {
     "React to Flash": True,
     "Flash Diagnostic Seconds": FLASH_DIAG_INTERVAL,
     "Flash Action Cooldown": DEFAULT_FLASH_ACTION_COOLDOWN,
+    "Dodge Recovery Seconds": DEFAULT_DODGE_RECOVERY_SECONDS,
+    "Parry Recovery Seconds": DEFAULT_PARRY_RECOVERY_SECONDS,
     "React to Flash Audio": True,
     "Flash Audio Yellow Template": DEFAULT_FLASH_AUDIO_YELLOW_TEMPLATE,
     "Flash Audio Red Template": DEFAULT_FLASH_AUDIO_RED_TEMPLATE,
@@ -248,7 +276,15 @@ class BaseCombatTask(GameTaskBase):
         self._flash_audio_monitor = None
         self._flash_audio_hits = 0
         self._flash_audio_error = ""
+        # 非主 C 处决让位给主 C 的运行态（perform() / _perform_switch() 维护）
+        self._performing_char: BaseChar | None = None
+        self._switching_char: bool = False
+        self._last_execute_handoff_poll: float = 0.0
         self._flash_last_action_at: dict[str, float] = {}
+        # 记录闪光触发的化解/闪避次数与时间戳，用于后摇保护窗与长按/技能打断感知
+        self._flash_reaction_counts: dict[str, int] = {"dodge": 0, "parry": 0}
+        self._last_flash_reaction_at: dict[str, float] = {}
+        self._last_hold_interrupted: bool = False
 
     # ---------------- 日志与配置 ----------------
 
@@ -465,6 +501,50 @@ class BaseCombatTask(GameTaskBase):
         """处决提示（F 键帽 + 红白圆环）是否可见；只读，按需取当前帧。"""
         return self.find_execute_prompt(frame=frame) is not None
 
+    def find_cynthia_dial_state(self, frame=None) -> CynthiaDialState:
+        """检测馨西亚二世空中 E 技能猫耳轮盘的状态（是否可见、是否满环金光、指针是否进入亮区）。
+
+        只在固定 HUD 小区域搜索导出模板 `cynthia_dial_e_key`（不启用多尺度兜底，单帧 < 1ms），
+        命中后再由 `analyze_cynthia_dial` 做外框环/黄弧/指针极坐标校验。
+        """
+        if frame is None:
+            frame = self._current_frame()
+        if frame is None:
+            return CynthiaDialState()
+        checker = getattr(self, "feature_exists", None)
+        if callable(checker):
+            try:
+                if not checker(CYNTHIA_DIAL_KEY_FEATURE):
+                    self._warn_once(
+                        f"cynthia_dial_missing_{CYNTHIA_DIAL_KEY_FEATURE}",
+                        f"缺少馨西亚轮盘模板 {CYNTHIA_DIAL_KEY_FEATURE}，跳过高亮区读屏",
+                    )
+                    return CynthiaDialState()
+            except Exception:
+                return CynthiaDialState()
+        x1, y1, x2, y2 = CYNTHIA_DIAL_KEY_SEARCH_RECT
+        try:
+            boxes = self.find_feature(
+                CYNTHIA_DIAL_KEY_FEATURE,
+                x=x1,
+                y=y1,
+                to_x=x2,
+                to_y=y2,
+                threshold=CYNTHIA_DIAL_KEY_THRESHOLD,
+                frame=frame,
+                robust_fallback=False,
+            )
+        except Exception as exc:
+            self._warn_once(
+                f"cynthia_dial_error_{CYNTHIA_DIAL_KEY_FEATURE}",
+                f"读取馨西亚轮盘模板 {CYNTHIA_DIAL_KEY_FEATURE} 失败（忽略）: {exc}",
+            )
+            return CynthiaDialState()
+        if not boxes:
+            return CynthiaDialState()
+        best = max(boxes, key=lambda item: float(getattr(item, "confidence", 0.0) or 0.0))
+        return analyze_cynthia_dial(frame, best)
+
     def get_team_state(self):
         """从队伍轮盘读出 (in_team, current_index, count)。
 
@@ -668,14 +748,149 @@ class BaseCombatTask(GameTaskBase):
         cooldown = max(0.05, self._cfg_float("Assumed Action Cooldown", DEFAULT_ASSUMED_ACTION_COOLDOWN))
         return (time.time() - last) >= cooldown
 
+    def hud_skill_readout_enabled(self) -> bool:
+        """是否启用战斗 HUD 状态读屏（E/Q 冷却、护盾、灰姑娘淬火态）；默认开，无帧/无锚点自动退回盲发。"""
+        return self._cfg_bool("HUD Skill Readout", True)
+
+    def inspect_combat_hud(self, frame=None, *, fresh: bool = False) -> CombatHudState | None:
+        """分析战斗帧的 E/Q 冷却、血条金色护盾与灰姑娘淬火态；关闭/无帧/无 [Q] 锚点返回 None。
+
+        fresh=True 时先经 _grab_flash_frame()（优先 next_frame()）抓一张新帧再分析，不复用
+        task.frame 上一次捕获的缓存帧：读屏滞后时旧画面会把 Q 的三态读成发键前状态，灰姑娘
+        二段 Q 可能因此空开大或提前退淬火。
+        """
+        if not self.hud_skill_readout_enabled():
+            return None
+        if frame is None and fresh:
+            frame = self._grab_flash_frame()
+        if frame is None:
+            frame = self._current_frame()
+        if frame is None:
+            return None
+        try:
+            return _inspect_combat_hud(frame)
+        except Exception as exc:  # noqa: BLE001 - 单帧异常不能打断战斗
+            self._log_debug(f"战斗 HUD 状态读屏失败（忽略）: {exc}")
+            return None
+
+    def get_hud_skill_ready(self, frame=None, *, fresh: bool = False) -> bool | None:
+        """读屏判断右下 E 技能是否就绪（True=亮起可用，False=暗化/冷却，None=未识别）。"""
+        state = self.inspect_combat_hud(frame, fresh=fresh)
+        return None if state is None else state.skill_ready
+
+    def get_hud_ultimate_state(self, frame=None, *, fresh: bool = False) -> str | None:
+        """读屏判断右下 Q 状态（'ready' / 'quenched' / 'cooldown' / None）。"""
+        state = self.inspect_combat_hud(frame, fresh=fresh)
+        return None if state is None else state.ultimate_state
+
+    def is_cinderella_quenched(self, frame=None, *, fresh: bool = False) -> bool | None:
+        """读屏判断灰姑娘是否处于淬火态（Q 图标为马车 + 金色长枪条；未识别返回 None）。"""
+        state = self.inspect_combat_hud(frame, fresh=fresh)
+        return None if state is None else state.cinderella_quenched
+
+    def has_player_shield(self, frame=None, *, fresh: bool = False) -> bool | None:
+        """读屏判断玩家血条是否存在金色护盾层（库拉蒂等护盾；未识别返回 None）。"""
+        state = self.inspect_combat_hud(frame, fresh=fresh)
+        return None if state is None else state.has_shield
+
+    def flash_interrupt_count(self, actions: tuple[str, ...] = ("dodge",)) -> int:
+        """返回本场战斗迄今触发指定闪光反应（默认红光 Shift 闪避）的累计次数，用于检测动作被打断。"""
+        counts = getattr(self, "_flash_reaction_counts", None)
+        if not isinstance(counts, dict):
+            return 0
+        return sum(int(counts.get(str(act).strip().lower(), 0)) for act in actions)
+
+    def flash_recovery_seconds(self, action: str) -> float:
+        """返回指定闪光反应（dodge/parry）的后摇保护窗时长（秒）；0 表示关闭。"""
+        name = str(action or "").strip().lower()
+        if name == "dodge":
+            return max(0.0, self._cfg_float("Dodge Recovery Seconds", DEFAULT_DODGE_RECOVERY_SECONDS))
+        if name == "parry":
+            return max(0.0, self._cfg_float("Parry Recovery Seconds", DEFAULT_PARRY_RECOVERY_SECONDS))
+        return 0.0
+
+    def flash_recovery_remaining(self, actions: tuple[str, ...] = ("dodge", "parry")) -> float:
+        """返回当前仍需等待的闪避/化解后摇保护窗剩余时长（秒）。"""
+        last_at = getattr(self, "_last_flash_reaction_at", None)
+        if not isinstance(last_at, dict) or not last_at:
+            return 0.0
+        now = time.time()
+        remaining = 0.0
+        for act in actions:
+            name = str(act).strip().lower()
+            ts = float(last_at.get(name, 0.0) or 0.0)
+            if ts <= 0.0:
+                continue
+            rec = self.flash_recovery_seconds(name)
+            if rec <= 0.0:
+                continue
+            left = ts + rec - now
+            if left > remaining:
+                remaining = left
+        return remaining
+
+    def wait_for_flash_recovery(self, actions: tuple[str, ...] = ("dodge", "parry")) -> float:
+        """若刚触发闪避/化解且仍在后摇保护窗内，经 combat_sleep 等待结束（期间保持 30fps 闪光轮询）。
+
+        实际等待时长记入 ``freeze_durations``（freeze_time=0），不白扣角色站场时间。
+        连闪触发新后摇时会继续顺延等待，但总等待受 ``FLASH_RECOVERY_MAX_WAIT_SECONDS`` 上限保护。
+        """
+        remaining = self.flash_recovery_remaining(actions)
+        if remaining <= 0.0:
+            return 0.0
+        wait_start = time.time()
+        max_wait = max(
+            FLASH_RECOVERY_MAX_WAIT_SECONDS,
+            max((self.flash_recovery_seconds(a) for a in actions), default=0.0),
+        )
+        deadline = wait_start + max_wait
+        while remaining > 0.0:
+            budget = deadline - time.time()
+            if budget <= 0.0:
+                break
+            step = min(remaining, budget)
+            self._log_debug(f"闪避/化解后摇保护窗等待 {step:.3f}s（保持闪光轮询）")
+            self.combat_sleep(step)
+            remaining = self.flash_recovery_remaining(actions)
+        waited = max(0.0, time.time() - wait_start)
+        if waited > 0.0:
+            self.add_freeze_duration(wait_start, waited, freeze_time=0.0)
+        return waited
+
+    def hud_action_confirmed_used(
+        self, action: str, initial_ult_state: str | None = None, frame=None
+    ) -> bool | None:
+        """用战斗 HUD 读屏确认 E/Q 是否已实际生效进入 CD/状态切换。
+
+        - ``skill``：E 暗化/冷却返回 True；仍亮起返回 False（疑似被吞）；无锚点/关闭返回 None。
+        - ``ultimate``：记录发键前状态 ``initial_ult_state``，避免灰姑娘一段 Q→淬火态（quenched）
+          被误判为未生效而连按退出淬火；状态发生跃迁或进入 cooldown 返回 True，状态未变返回 False，
+          无锚点/关闭返回 None。
+        - frame 传入发键后捕获的新帧时按该帧判读（BaseChar._press_action 每轮先取新帧再确认，
+          不拿发键前的缓存帧当结果）；不传则沿用当前缓存帧。
+        """
+        name = str(action or "").strip().lower()
+        if name == "skill":
+            ready = self.get_hud_skill_ready(frame)
+            if ready is None:
+                return None
+            return not bool(ready)
+        if name == "ultimate":
+            state = self.get_hud_ultimate_state(frame)
+            if state is None:
+                return None
+            if initial_ult_state in ("ready", "quenched"):
+                return state != initial_ult_state
+            return state == ULTIMATE_STATE_COOLDOWN
+        return None
+
     def action_available(self, action: str, char: BaseChar | None = None) -> bool:
         """动作是否可用。
 
-        - skill/ultimate：读屏（CD/图标/颜色）尚未校准，按配置「Assumed Actions」（默认
-          skill,ultimate）盲发——视为可用，发键后进入「Assumed Action Cooldown」秒冷却，
-          冷却期内返回 False，避免 _press_action 确认循环或角色轴连按同一个键。
-          这个冷却只是盲发防连按间隔，不是游戏内技能 CD；侦探强化长按 E 只受满能量门控，
-          由角色轴走 hold_skill(..., require_available=False) 绕开。
+        - skill/ultimate：按配置「Assumed Actions」（默认 skill,ultimate）+ 发键冷却判定；
+          当当前帧可识别到 [Q] 锚点（hud_state）时，若 E 图标暗化/冷却则返回 False，
+          若 Q 处于数字冷却或充能暗态（ultimate_state == 'cooldown'）则返回 False；
+          无帧/大招动画遮挡时自动退回盲发。
         - execute：2026-12-19 起取消盲发（旧配置 Assumed Actions 里写了 execute 也忽略），
           必须当前帧识别到处决提示（is_execute_prompt_visible）且发键冷却结束才返回 True；
           提示读屏关闭/未识别到提示时不按 F，避免 F 兼交互键误触。
@@ -686,10 +901,52 @@ class BaseCombatTask(GameTaskBase):
             return self._action_cooldown_elapsed(name) and self.is_execute_prompt_visible()
         if name not in self._assumed_actions():
             return False
-        return self._action_cooldown_elapsed(name)
+        if not self._action_cooldown_elapsed(name):
+            return False
+        if name == "skill":
+            if self.get_hud_skill_ready() is False:
+                return False
+        elif name == "ultimate":
+            if self.get_hud_ultimate_state() == ULTIMATE_STATE_COOLDOWN:
+                return False
+        return True
 
     def use_ultimate(self) -> bool:
         return cfg_bool(self.config, "释放终结技（大招）", "Use Ultimate", True)
+
+    def quickswap_enabled(self) -> bool:
+        """是否启用高上限合轴连招（默认开；关闭时退回保守非合轴输出节奏）。"""
+        return cfg_bool(self.config, "合轴模式", "Quickswap Mode", True)
+
+    def find_char(
+        self,
+        target,
+        *,
+        exclude: BaseChar | None = None,
+        require_switchable: bool = True,
+    ) -> BaseChar | None:
+        """按角色类、类名或模板规范名（如 'char_cinderella'）在当前队伍中查找协同队友。"""
+        if require_switchable and self._switch_backoff_active():
+            return None
+        for char in getattr(self, "chars", []):
+            if char is None or char is exclude:
+                continue
+            matched = False
+            if isinstance(target, type):
+                matched = isinstance(char, target)
+            elif isinstance(target, tuple) and all(isinstance(item, type) for item in target):
+                matched = isinstance(char, target)
+            elif isinstance(target, str):
+                matched = char.char_name == target or char.name == target
+            if not matched:
+                continue
+            if require_switchable:
+                if self._switch_target_blocked(char):
+                    continue
+                if char.get_switch_priority(current_char=exclude, has_intro=False) <= SwitchPriority.NO:
+                    continue
+            return char
+        return None
 
     # ---------------- 热键 ----------------
 
@@ -758,6 +1015,9 @@ class BaseCombatTask(GameTaskBase):
         if key is None:
             self._warn_once(f"action_key_{action}", f"Combat Hotkey 缺少 {action} 的按键配置")
             return False
+        name = str(action or "").strip().lower()
+        if name in FLASH_RECOVERY_GUARDED_ACTIONS:
+            self.wait_for_flash_recovery()
         self.send_hotkey(key)
         self._mark_action_sent(action)
         return True
@@ -765,14 +1025,19 @@ class BaseCombatTask(GameTaskBase):
     def hold_action_key(self, action: str, duration: float, char: BaseChar | None = None) -> bool:
         """按住一个动作键 duration 秒（用于长按 E 战技等）。
 
-        键盘键走 send_key_down → combat_sleep(duration)（~30fps 轮询闪光）→ finally send_key_up
+        键盘键走 send_key_down → combat_sleep(duration, stop_on_interrupt=...)（~30fps 轮询闪光，
+        途中触发闪避/化解立刻提前松开避免空按）→ finally send_key_up
         （离线桩缺少 down/up 时回退 send_key(down_time=...)）；鼠标键不支持长按，退回点按 send_hotkey()。
         缺按键配置时不发键并返回 False（与 send_action_key 一致）。
         """
+        self._last_hold_interrupted = False
         key = self.get_action_key(action)
         if key is None:
             self._warn_once(f"action_key_{action}", f"Combat Hotkey 缺少 {action} 的按键配置")
             return False
+        name = str(action or "").strip().lower()
+        if name in FLASH_RECOVERY_GUARDED_ACTIONS:
+            self.wait_for_flash_recovery()
         text = str(key).strip()
         seconds = max(0.0, float(duration))
         if text.lower() in MOUSE_BUTTON_KEYS:
@@ -787,13 +1052,28 @@ class BaseCombatTask(GameTaskBase):
             self._mark_action_sent(action)
             return True
         # 长按期间不能整段阻塞：否则 0.9~1.2s 的长按 E 完全看不到红黄闪光。
-        # 按下 → combat_sleep(duration)（~30fps 取帧检测闪光）→ finally 松开。
+        # 按下 → combat_sleep(duration)（~30fps 取帧检测闪光；触发化解/闪避立即提前松开）→ finally 松开。
+        interrupt_actions = ("dodge", "parry")
+        before = self.flash_interrupt_count(interrupt_actions)
+        interrupted = False
         self.send_key_down(text)
         self._mark_action_sent(action)
         try:
-            self.combat_sleep(seconds)
+            try:
+                stopped = bool(
+                    self.combat_sleep(seconds, stop_on_interrupt=interrupt_actions)
+                )
+            except TypeError:
+                self.combat_sleep(seconds)
+                stopped = False
+            interrupted = bool(
+                stopped or self.flash_interrupt_count(interrupt_actions) > before
+            )
         finally:
             self.send_key_up(text)
+        self._last_hold_interrupted = interrupted
+        if interrupted:
+            self._log_info(f"长按 {action} 期间触发闪光化解/闪避，提前松开按键避免空按")
         return True
 
     def press_switch(self, index: int) -> bool:
@@ -954,6 +1234,12 @@ class BaseCombatTask(GameTaskBase):
         self._flash_hit_count += 1
         if source == "audio":
             self._flash_audio_hits += 1
+        counts = getattr(self, "_flash_reaction_counts", None)
+        if isinstance(counts, dict):
+            counts[action] = int(counts.get(action, 0)) + 1
+        last_at = getattr(self, "_last_flash_reaction_at", None)
+        if isinstance(last_at, dict):
+            last_at[action] = now
         suffix = f" ({source}{detail})" if detail else f" ({source})"
         self._log_info(f"检测到{word}{suffix} → {label}")
         self.send_action_key(action)
@@ -1110,27 +1396,103 @@ class BaseCombatTask(GameTaskBase):
                 result = audio_result
         return result
 
-    def combat_sleep(self, seconds: float):
-        """角色轴等待：睡眠期间按 FLASH_POLL_INTERVAL 取新帧检测红黄闪光。
+    def get_execute_handoff_target(self, current_char: BaseChar | None) -> BaseChar | None:
+        """非主 C 在场时返回可立刻接手处决的已知主 C；当前已是主 C 或无可用主 C 时返回 None。"""
+        if current_char is None or current_char.is_main_dps or self._switch_backoff_active():
+            return None
+        candidates = []
+        for char in self.chars:
+            if char is None or char is current_char or not char.is_main_dps:
+                continue
+            if char.char_name is None:
+                continue
+            if self._switch_target_blocked(char):
+                continue
+            if char.get_switch_priority(current_char=current_char, has_intro=False) <= SwitchPriority.NO:
+                continue
+            candidates.append(char)
+        if not candidates:
+            return None
+        return self._oldest_switch_target(candidates)
 
-        角色轴所有 ``self.sleep()`` 都走这里；关闭闪光反应时退化为普通 sleep()。
+    def check_execute_handoff(self, current_char: BaseChar | None = None, *, force: bool = False) -> None:
+        """非主 C 在场检测到处决提示时立即中断当前填充动作并切主 C（节流防拖慢 30fps 闪光轮询）。"""
+        if getattr(self, "_switching_char", False):
+            return
+        performing = getattr(self, "_performing_char", None)
+        if performing is None:
+            return
+        if current_char is not None and current_char is not performing:
+            return
+        target = self.get_execute_handoff_target(performing)
+        if target is None:
+            return
+        now = time.monotonic()
+        if not force and now - getattr(self, "_last_execute_handoff_poll", 0.0) < EXECUTE_HANDOFF_POLL_INTERVAL:
+            return
+        self._last_execute_handoff_poll = now
+        if self.action_available("execute", performing):
+            raise ExecuteHandoffException(target)
+
+    def combat_sleep(
+        self,
+        seconds: float,
+        *,
+        stop_on_interrupt: tuple[str, ...] | None = None,
+    ) -> bool:
+        """角色轴等待：睡眠期间按 FLASH_POLL_INTERVAL 取新帧检测红黄闪光，并节流检测处决切主 C。
+
+        角色轴所有 ``self.sleep()`` 都走这里；关闭闪光反应时退化为普通 sleep()（仍检查处决切主 C）。
+        传入 ``stop_on_interrupt``（如 ``("dodge", "parry")``）时，一旦等待期间触发对应闪光反应
+        就立即返回 True（提前结束蓄力/长按），正常等待结束返回 False。
         """
+        interrupt_before = (
+            self.flash_interrupt_count(stop_on_interrupt) if stop_on_interrupt else 0
+        )
         remaining = max(0.0, float(seconds))
         if remaining <= 0:
-            return
+            self.check_execute_handoff()
+            return bool(
+                stop_on_interrupt
+                and self.flash_interrupt_count(stop_on_interrupt) > interrupt_before
+            )
         if not self._flash_polling_enabled():
-            self.sleep(remaining)
-            return
+            if self.get_execute_handoff_target(getattr(self, "_performing_char", None)) is None:
+                self.sleep(remaining)
+                return bool(
+                    stop_on_interrupt
+                    and self.flash_interrupt_count(stop_on_interrupt) > interrupt_before
+                )
+            deadline = time.monotonic() + remaining
+            while True:
+                self.check_execute_handoff()
+                if stop_on_interrupt and self.flash_interrupt_count(stop_on_interrupt) > interrupt_before:
+                    return True
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.sleep(min(EXECUTE_HANDOFF_POLL_INTERVAL, left))
+            return bool(
+                stop_on_interrupt
+                and self.flash_interrupt_count(stop_on_interrupt) > interrupt_before
+            )
         deadline = time.monotonic() + remaining
         while True:
             started = time.monotonic()
             self.poll_flash()
+            if stop_on_interrupt and self.flash_interrupt_count(stop_on_interrupt) > interrupt_before:
+                return True
+            self.check_execute_handoff()
             left = deadline - time.monotonic()
             if left <= 0:
                 break
             spent = time.monotonic() - started
             # 检测本身耗时也计入 30fps 周期；检测比周期慢时不 sleep，立刻取下一帧
             self.sleep(min(max(0.0, FLASH_POLL_INTERVAL - spent), left))
+        return bool(
+            stop_on_interrupt
+            and self.flash_interrupt_count(stop_on_interrupt) > interrupt_before
+        )
 
     # ---------------- freeze 感知计时 ----------------
 
@@ -1443,14 +1805,16 @@ class BaseCombatTask(GameTaskBase):
         return time.time() < getattr(self, "_next_switch_allowed_at", 0.0)
 
     def switch_next_char(self, current_char: BaseChar, post_action=None, free_intro: bool = False,
-                         target_low_con: bool = False) -> bool:
+                         target_low_con: bool = False, click_on_retry: bool = True) -> bool:
         """切到当前最优角色：读满槽/入场 → 投票 → 发切换键 → 确认头像栏当前下标变化。
 
         切人确认超时不再结束整轮自动战斗，而是进入冷却并保持当前角色输出（见 _perform_switch）。
+        ``click_on_retry=False`` 用于「按住左键蓄力期间切人」合轴，避免重试循环发左键单击提前打断蓄力。
         """
         if self._switch_backoff_active():
             self._log_debug("切人失败冷却中，保持当前角色输出")
-            current_char.continues_normal_attack(0.2)
+            if click_on_retry:
+                current_char.continues_normal_attack(0.2)
             return False
         has_intro = bool(free_intro)
         gauge = 1.0 if has_intro else self.get_switch_gauge()
@@ -1465,25 +1829,38 @@ class BaseCombatTask(GameTaskBase):
         switch_to = self._choose_switch_target(current_char, has_intro, target_low_con=target_low_con)
         if switch_to is None or switch_to == current_char:
             self._log_warning(f"{current_char} 找不到可切换角色，补一段普攻避免连打")
-            current_char.continues_normal_attack(0.2)
+            if click_on_retry:
+                current_char.continues_normal_attack(0.2)
             return False
         self._log_info(
             f"switch_next_char {current_char}({current_char.char_type}) -> {switch_to}({switch_to.char_type}) "
             f"has_intro {has_intro} current_gauge {gauge:.2f}"
         )
         return self._perform_switch(
-            current_char, switch_to, has_intro, target_low_con=target_low_con, post_action=post_action
+            current_char,
+            switch_to,
+            has_intro,
+            target_low_con=target_low_con,
+            post_action=post_action,
+            click_on_retry=click_on_retry,
         )
 
     def switch_to_char(self, current_char: BaseChar, target: BaseChar | None,
-                       free_intro: bool = False, post_action=None) -> bool:
+                       free_intro: bool = False, post_action=None,
+                       click_on_retry: bool = True) -> bool:
         """强制切到指定角色（跳过投票）。"""
         if target is None or target == current_char or self._switch_backoff_active():
             return False
         gauge = 1.0 if free_intro else self.get_switch_gauge()
         current_char.current_gauge = gauge
         has_intro = gauge >= GAUGE_FULL_EPSILON
-        return self._perform_switch(current_char, target, has_intro, post_action=post_action)
+        return self._perform_switch(
+            current_char,
+            target,
+            has_intro,
+            post_action=post_action,
+            click_on_retry=click_on_retry,
+        )
 
     def _backoff_switch(self, message: str, switch_to: BaseChar | None = None) -> bool:
         """切人未确认/队伍暂失识别时退避：记冷却并保持当前角色输出，不结束整轮战斗。
@@ -1503,7 +1880,25 @@ class BaseCombatTask(GameTaskBase):
         return False
 
     def _perform_switch(self, current_char: BaseChar, switch_to: BaseChar, has_intro: bool,
-                        target_low_con: bool = False, post_action=None) -> bool:
+                        target_low_con: bool = False, post_action=None,
+                        click_on_retry: bool = True) -> bool:
+        prev_switching = getattr(self, "_switching_char", False)
+        self._switching_char = True
+        try:
+            return self._perform_switch_body(
+                current_char,
+                switch_to,
+                has_intro,
+                target_low_con=target_low_con,
+                post_action=post_action,
+                click_on_retry=click_on_retry,
+            )
+        finally:
+            self._switching_char = prev_switching
+
+    def _perform_switch_body(self, current_char: BaseChar, switch_to: BaseChar, has_intro: bool,
+                             target_low_con: bool = False, post_action=None,
+                             click_on_retry: bool = True) -> bool:
         self._apply_intro_flags(current_char, switch_to, has_intro)
         start = time.time()
         last_click = 0.0
@@ -1532,7 +1927,8 @@ class BaseCombatTask(GameTaskBase):
                         )
                         if switch_to is None or switch_to == current_char:
                             self._log_warning(f"{current_char} 满槽后找不到可切换角色，补一段普攻")
-                            current_char.continues_normal_attack(0.2)
+                            if click_on_retry:
+                                current_char.continues_normal_attack(0.2)
                             return False
                         self._log_info(
                             f"switch_next_char refreshed target after intro: {switch_to} has_intro True"
@@ -1542,9 +1938,13 @@ class BaseCombatTask(GameTaskBase):
                 self.press_switch(switch_to.index)
                 self.combat_sleep(0.02)
                 last_click = now
-                self._log_debug("switch not detected, send switch key + click")
-                self.click()
-                self.combat_sleep(0.02)
+                if click_on_retry:
+                    self._log_debug("switch not detected, send switch key + click")
+                    self.click()
+                    self.combat_sleep(0.02)
+                else:
+                    self._log_debug("switch not detected (hold-mouse quickswap), send switch key only")
+                    self.combat_sleep(0.01)
                 in_team, current_index, _ = self.in_team()
             if not in_team:
                 if time.time() - start > self.switch_char_time_out:
@@ -1730,4 +2130,10 @@ class BaseCombatTask(GameTaskBase):
         self._flash_peak_yellow_total = 0
         self._flash_audio_hits = 0
         self._flash_last_action_at = {}
+        self._flash_reaction_counts = {"dodge": 0, "parry": 0}
+        self._last_flash_reaction_at = {}
+        self._last_hold_interrupted = False
+        self._performing_char = None
+        self._switching_char = False
+        self._last_execute_handoff_poll = 0.0
         self._stop_flash_audio()

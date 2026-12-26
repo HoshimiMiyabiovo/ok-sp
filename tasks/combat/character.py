@@ -13,7 +13,7 @@ import time
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Any
 
-from ok import Logger
+from ok import Logger, TaskDisabledException
 
 if TYPE_CHECKING:
     from tasks.combat.base_task import BaseCombatTask
@@ -24,6 +24,14 @@ SKILL_TIME_OUT = 15
 GAUGE_FULL_EPSILON = 0.99
 # 公测是 4 人队（左下轮盘 4 个固定槽位：顶/左/底/右对应 1/2/3/4，任意槽位均可成为当前位）。
 TEAM_SIZE = 4
+
+
+class ExecuteHandoffException(Exception):
+    """非主 C 在场检测到处决提示，中断剩余填充动作并立即切主 C 执行处决。"""
+
+    def __init__(self, target: "BaseChar"):
+        super().__init__(f"handoff execute to {target}")
+        self.target = target
 
 
 class CharType(StrEnum):
@@ -70,6 +78,9 @@ class BaseChar:
     HEALER_FULL_GAUGE_SWITCH_LOCKOUT = 16.0
     DEFAULT_PERFORM_WINDOW = 6.0
     CONFIRM_PRESS_INTERVAL = 0.1
+    # 只有普通冷却技能（E）允许在 HUD 明确显示仍可用时补按；Q 常是开关型终结技
+    # （灰姑娘一段 Q 进淬火 / 二段 Q 退淬火），读屏滞后时补按会提前退淬火或空开大。
+    AUTO_REPRESS_ACTIONS = frozenset({"skill"})
 
     def __init__(
         self,
@@ -166,13 +177,75 @@ class BaseChar:
         self.current_gauge = 0.0
         self.last_full_gauge_switch_time = -1.0
 
-    def mark_buff_applied(self, timestamp: float | None = None):
-        """记录角色已完成一轮增益/技能轴（在无切人槽读数时避免辅助/奶妈永远被判 unbuffed）。"""
+    SHORT_BUFF_RETRY_SECONDS = 7.0
+
+    def mark_buff_applied(self, timestamp: float | None = None, *, effective_duration: float | None = None):
+        """记录角色已完成一轮增益/技能轴（在无切人槽读数时避免辅助/奶妈永远被判 unbuffed）。
+
+        当 ``effective_duration`` 指定为较短秒数（如 7s）时，将 ``last_buff_time`` 回拨至
+        ``now - max(0, buff_time - effective_duration)``：当前帧仍视为已上过一次（避免立刻鬼畜回切），
+        但在约 ``effective_duration`` 秒后过期，确保被打断/未确认生效的护盾或增伤很快被回场补上。
+        """
         ts = time.time() if timestamp is None else float(timestamp)
+        if effective_duration is not None:
+            eff = float(effective_duration)
+            if eff <= 0:
+                return
+            if self.buff_time > eff:
+                ts -= (self.buff_time - eff)
         self.last_buff_time = ts
         history = getattr(self.task, "_char_buff_history", None)
         if isinstance(history, dict) and self.char_name:
             history[self.char_name] = ts
+
+    def flash_interrupt_count(self, actions: tuple[str, ...] = ("dodge",)) -> int:
+        getter = getattr(self.task, "flash_interrupt_count", None)
+        if callable(getter):
+            return int(getter(actions))
+        return 0
+
+    def was_interrupted_since(self, before_count: int, actions: tuple[str, ...] = ("dodge",)) -> bool:
+        return self.flash_interrupt_count(actions) > int(before_count)
+
+    def verify_skill_entered_cd(self) -> bool | None:
+        """读屏复核 E 是否已进入冷却/暗化：True=确认进入 CD，False=仍亮起疑似被打断，None=无读屏。"""
+        getter = getattr(self.task, "get_hud_skill_ready", None)
+        if not callable(getter):
+            return None
+        ready = getter()
+        if ready is None:
+            return None
+        return not bool(ready)
+
+    def verify_ultimate_entered_cd(self) -> bool | None:
+        """读屏复核 Q 是否已进入冷却：True=确认进入冷却，False=仍就绪疑似被打断，None=无读屏。"""
+        getter = getattr(self.task, "get_hud_ultimate_state", None)
+        if not callable(getter):
+            return None
+        state = getter()
+        if state is None:
+            return None
+        return state == "cooldown"
+
+    def mark_buff_with_verification(
+        self,
+        *,
+        interrupted: bool = False,
+        confirmed: bool | None = None,
+        retry_seconds: float | None = None,
+    ):
+        """按闪光打断感知与 HUD 读屏复核结果记录 buff：
+        - 确认生效（confirmed=True）或离线/盲发未被打断（confirmed=None 且 not interrupted）→ 记满 buff_time；
+        - 释放期间触发闪光闪避/化解打断，或实机读屏明确显示技能未进 CD / 护盾未出现（confirmed=False）→
+          缩短为短重访周期（默认 7s），防止长期无盾/无增伤。
+        """
+        if interrupted or confirmed is False:
+            short_sec = self.SHORT_BUFF_RETRY_SECONDS if retry_seconds is None else float(retry_seconds)
+            reason = "期间触发闪光打断" if interrupted else "读屏未确认生效"
+            self.logger.info(f"{self} 关键增益技能{reason}，缩短 buff 重访周期至 {short_sec:.0f}s")
+            self.mark_buff_applied(effective_duration=short_sec)
+        else:
+            self.mark_buff_applied()
 
     def has_buff(self) -> bool:
         return (
@@ -196,10 +269,37 @@ class BaseChar:
 
     # ---------------- 输出轴入口 ----------------
 
+    def _execute_handoff_target(self) -> "BaseChar | None":
+        getter = getattr(self.task, "get_execute_handoff_target", None)
+        if callable(getter):
+            return getter(self)
+        return None
+
+    def _handle_execute_handoff(self, target: "BaseChar"):
+        self.logger.info(f"{self} 检测到处决提示，放弃剩余动作，立即切主 C {target} 执行处决")
+        switched = bool(self.task.switch_to_char(self, target))
+        if not switched and self._execute_handoff_target() is None and self.action_available("execute"):
+            self.logger.info(f"{self} 切主 C {target} 失败，改由当前角色兜底执行处决")
+            self.send_action_key("execute")
+
     def perform(self):
         """BaseCombatTask.run_combat_round 在当前角色在场时调用（AutoCombatTask / OneDragonTask 共用）；子类覆写 do_perform。"""
         self.last_perform = time.time()
-        self.do_perform()
+        has_state = hasattr(self.task, "_performing_char")
+        prev_performing = getattr(self.task, "_performing_char", None)
+        if has_state:
+            self.task._performing_char = self
+            self.task._last_execute_handoff_poll = 0.0
+        try:
+            if self.action_available("execute"):
+                self.check_combat()
+                self.try_execute()
+            self.do_perform()
+        except ExecuteHandoffException as exc:
+            self._handle_execute_handoff(exc.target)
+        finally:
+            if has_state:
+                self.task._performing_char = prev_performing
         self.logger.debug(f"perform done index={self.index}")
 
     def do_perform(self):
@@ -242,15 +342,112 @@ class BaseChar:
         self.check_combat()
         self.click()
 
-    def heavy_attack(self, duration: float = 0.6):
+    def _wait_flash_recovery(self) -> float:
+        wait_fn = getattr(self.task, "wait_for_flash_recovery", None)
+        if callable(wait_fn):
+            return float(wait_fn() or 0.0)
+        return 0.0
+
+    def _sleep_abortable(
+        self,
+        duration: float,
+        interrupt_actions: tuple[str, ...] = ("dodge", "parry"),
+    ) -> bool:
+        """等待指定秒数，若期间触发闪避/化解则提前退出并返回 True。"""
+        before = self.flash_interrupt_count(interrupt_actions)
+        combat_sleep = getattr(self.task, "combat_sleep", None)
+        stopped = False
+        if callable(combat_sleep):
+            try:
+                stopped = bool(combat_sleep(duration, stop_on_interrupt=interrupt_actions))
+            except TypeError:
+                combat_sleep(duration)
+                stopped = False
+        else:
+            self.task.sleep(duration)
+        return bool(stopped or self.was_interrupted_since(before, interrupt_actions))
+
+    def heavy_attack(self, duration: float = 0.6, *, retry_on_interrupt: bool = True):
+        """长按左键重击/蓄力；途中触发闪避/化解时提前松开，默认在后摇后自动重蓄一次。"""
         self.check_combat()
+        self._wait_flash_recovery()
         self.logger.debug("heavy attack start")
-        self.task.mouse_down()
-        try:
-            self.sleep(duration)
-        finally:
-            self.task.mouse_up()
+        attempts = 2 if retry_on_interrupt else 1
+        for attempt in range(attempts):
+            self.task.mouse_down()
+            try:
+                interrupted = self._sleep_abortable(duration)
+            finally:
+                self.task.mouse_up()
+            if not interrupted or attempt + 1 >= attempts:
+                break
+            self.logger.info(f"{self} 重击蓄力期间触发闪光化解/闪避，提前松开并在后摇后重蓄一次")
+            self._wait_flash_recovery()
+            self.check_combat()
         self.logger.debug("heavy attack end")
+
+    def heavy_attack_and_switch(
+        self,
+        hold_before_switch: float = 0.3,
+        *,
+        hold_after_switch: float = 0.04,
+        fallback_hold: float = 0.35,
+        target: "BaseChar | None" = None,
+        free_intro: bool = False,
+        post_action=None,
+    ) -> bool:
+        """按住左键蓄力期间切人合轴（如考狄莱蓄力飞锯、馨西亚二世蓄力炸弹）：
+
+        1. 先等完闪避/化解后摇，按下左键并维持 ``hold_before_switch`` 秒触发蓄力动作（期间仍保持 30fps 闪光轮询；
+           若中途触发化解/闪避打断，立刻松开并在后摇结束后重蓄一次）；
+        2. 保持左键按下状态发切人键（``click_on_retry=False``，绝不在切人确认时发左键单击提前松开）；
+        3. 切换完成后再延迟 ``hold_after_switch`` 秒，在 ``finally`` 中统一 ``mouse_up()`` 释放左键；
+        4. 若切换失败/冷却退避，则补足 ``fallback_hold`` 秒在场打完蓄力后松开左键，不丢伤害且不卡键。
+        """
+        self.check_combat()
+        self._wait_flash_recovery()
+        self.logger.debug("heavy_attack_and_switch start")
+        switched = False
+        holding = False
+        try:
+            for attempt in range(2):
+                self.task.mouse_down()
+                holding = True
+                if hold_before_switch <= 0:
+                    break
+                interrupted = self._sleep_abortable(hold_before_switch)
+                if not interrupted or attempt >= 1:
+                    break
+                self.task.mouse_up()
+                holding = False
+                self.logger.info(
+                    f"{self} 蓄力切人起手触发闪光化解/闪避，提前松开并在后摇后重蓄一次"
+                )
+                self._wait_flash_recovery()
+                self.check_combat()
+            if target is not None:
+                switched = self.switch_to_char(
+                    target,
+                    free_intro=free_intro,
+                    post_action=post_action,
+                    click_on_retry=False,
+                )
+            else:
+                switched = self.switch_next_char(
+                    post_action=post_action,
+                    free_intro=free_intro,
+                    click_on_retry=False,
+                )
+            if switched:
+                if hold_after_switch > 0:
+                    self.sleep(hold_after_switch)
+            elif fallback_hold > 0:
+                self._sleep_abortable(fallback_hold)
+        finally:
+            if holding:
+                self.task.mouse_up()
+        self.logger.debug(f"heavy_attack_and_switch end switched={switched}")
+        return switched
 
     def dodge(self):
         """闪避（默认 Shift）。"""
@@ -261,11 +458,18 @@ class BaseChar:
         return self.send_action_key("parry")
 
     def execute(self) -> bool:
-        """处决（默认 F）：仅当 action_available('execute') 为真（处决提示可见且冷却结束）才按 F。
+        """处决（默认 F）：仅当 action_available('execute') 为真（处决提示可见且冷却结束）才触发。
 
-        2026-12-19 起取消 execute 盲发：识别不到 F 键帽 + 红白圆环提示时不发键；
-        未配置处决键时 send_action_key 返回 False 并告警。"""
+        - 2026-12-19 起取消 execute 盲发：识别不到 F 键帽 + 红白圆环提示时不发键；
+        - 2026-12-26 起优先主 C 处决：非主 C 且队内存在可切换的已知主 C 时不按 F，
+          在 perform() 内立即抛 ExecuteHandoffException 切主 C 接手处决；队内无可用主 C 时兜底按 F；
+        - 未配置处决键时 send_action_key 返回 False 并告警。"""
         if not self.action_available("execute"):
+            return False
+        handoff = self._execute_handoff_target()
+        if handoff is not None:
+            if getattr(self.task, "_performing_char", None) is self:
+                raise ExecuteHandoffException(handoff)
             return False
         return self.send_action_key("execute")
 
@@ -315,31 +519,100 @@ class BaseChar:
     def hold_action_key(self, action: str, duration: float) -> bool:
         return bool(self.task.hold_action_key(action, duration, self))
 
-    def _press_action(self, action: str, time_out: float) -> bool:
-        """按下动作键并确认它进入不可用（终态兜底），不能被按键被吞时干等。
+    def _refresh_hud_frame(self):
+        """先验后按：抓一张新帧刷新 HUD 读屏缓存并返回该帧（无帧/失败返回 None）。
 
-        time_out <= 0：只按一次，不确认，返回是否按下。
+        ok-script 的 task.frame 是上一次捕获的缓存帧；不刷新就读屏会拿发键前/上一动作的旧画面
+        做决定（读屏滞后）。闪光轮询与角色轴等待同样通过 next_frame 刷新缓存。
         """
+        grabber = getattr(self.task, "_grab_flash_frame", None)
+        if callable(grabber):
+            try:
+                return grabber()
+            except TaskDisabledException:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 取帧失败不能打断动作，退回原缓存帧
+                self.logger.debug(f"刷新 HUD 读屏帧失败（忽略）: {exc}")
+                return None
+        next_frame = getattr(self.task, "next_frame", None)
+        if callable(next_frame):
+            try:
+                return next_frame()
+            except TaskDisabledException:
+                raise
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _press_action(
+        self,
+        action: str,
+        time_out: float,
+        *,
+        expected_states: tuple[str, ...] | None = None,
+    ) -> bool:
+        """按下动作键并确认它进入不可用/状态跃迁（先验后按、发键后只认新帧）。
+
+        - 先验后按：发键前先抓新帧刷新 HUD 读屏缓存，再用刷新后的状态判可用性与发键前状态
+          （initial_ult_state），不拿上一帧旧画面做决定；
+        - 后验只认新帧：发键后每轮先取新帧，再调 hud_action_confirmed_used，避免确认时读到
+          发键前的缓存帧；出手前先等待闪避/化解后摇保护窗（不计入 time_out 预算）；
+        - skill：HUD 明确显示仍就绪（疑似被吞）时按 CONFIRM_PRESS_INTERVAL（0.1s）自动补按；
+        - ultimate：Q 常是开关型（灰姑娘一段 Q 进淬火 / 二段 Q 退淬火），读屏滞后时补按会
+          提前退淬火或空开大，因此每次调用最多发一次键，之后只凭新帧轮询状态跃迁；
+          超时仍未确认返回 False（不盲补），由下一次先验后按的调用重新决策；
+          expected_states 非 None 时，发键前刷新新帧读到的 Q 三态必须命中期望值才发键，
+          否则直接返回 False（例如灰姑娘二段 Q 决策后、发键前淬火恰好到期，宁可不按也不空开大）；
+        - 无 HUD 锚点/离线桩返回 None 时退回 not self.action_available(action)（盲发一次）；
+        - time_out <= 0：只按一次，不确认，返回是否按下。
+        """
+        name = str(action or "").strip().lower()
+        # 先验：刷新一帧再判可用性与发键前状态（读屏滞后时旧缓存会误判可用/状态）
+        self._refresh_hud_frame()
         if not self.action_available(action):
             return False
+        initial_ult_state = None
+        if name in ("skill", "ultimate"):
+            if self._wait_flash_recovery() > 0:
+                # 后摇保护窗等待可能持续零点几秒：结束前再刷一次新帧，确保发键前状态不是旧画面
+                self._refresh_hud_frame()
+        if name == "ultimate":
+            ult_getter = getattr(self.task, "get_hud_ultimate_state", None)
+            if callable(ult_getter):
+                initial_ult_state = ult_getter()
+            if expected_states is not None and initial_ult_state not in expected_states:
+                expected = "/".join(str(item) for item in expected_states)
+                self.logger.info(
+                    f"{self} 发键前 Q 读屏状态={initial_ult_state} 与期望({expected})不符，"
+                    "跳过本次 Q 防读屏滞后空开大/误退淬火"
+                )
+                return False
         if time_out <= 0:
             self.send_action_key(action)
             return True
+        confirm_fn = getattr(self.task, "hud_action_confirmed_used", None)
+        allow_repress = name in self.AUTO_REPRESS_ACTIONS
         start = time.time()
         last_press = 0.0
         pressed = False
         while time.time() - start < time_out:
             now = time.time()
-            if now - last_press >= self.CONFIRM_PRESS_INTERVAL:
+            if not pressed or (allow_repress and now - last_press >= self.CONFIRM_PRESS_INTERVAL):
                 self.send_action_key(action)
                 last_press = now
                 pressed = True
-            if not self.action_available(action):
-                return True
-            frame = self.task.next_frame()
+            # 后验：先抓发键后的新帧再确认，绝不拿发键前的缓存帧当结果
+            frame = self._refresh_hud_frame()
             poll_flash = getattr(self.task, "poll_flash", None)
             if callable(poll_flash):
                 poll_flash(frame)
+            confirmed = None
+            if name in ("skill", "ultimate") and callable(confirm_fn):
+                confirmed = confirm_fn(name, initial_ult_state, frame)
+            if confirmed is True:
+                return True
+            if confirmed is None and not self.action_available(action):
+                return True
             self.sleep(0.02)
         if pressed:
             self.logger.warning(f"{self} {action} 按下后仍显示可用（{time_out:.1f}s 超时）")
@@ -360,11 +633,37 @@ class BaseChar:
             return False
         return self.hold_action_key("skill", duration)
 
-    def click_ultimate(self, time_out: float = 2.0) -> bool:
-        """释放终结技/大招（默认对应 ok-ww 的 click_liberation）。"""
+    def hold_skill_checked(
+        self,
+        duration: float = 1.0,
+        require_available: bool = True,
+        interrupt_actions: tuple[str, ...] = ("dodge",),
+    ) -> tuple[bool, bool]:
+        """带闪光打断感知的长按 E：返回 ``(sent, interrupted)``。
+
+        长按 E 期间若 ``combat_sleep`` 触发了红光 Shift 闪避（或指定的 ``interrupt_actions``），
+        说明长按动作已被闪避打断，返回 ``interrupted=True`` 供调用方补按或缩短 buff 重访周期。
+        """
+        before = self.flash_interrupt_count(interrupt_actions)
+        sent = self.hold_skill(duration, require_available=require_available)
+        interrupted = bool(sent and self.was_interrupted_since(before, interrupt_actions))
+        return sent, interrupted
+
+    def click_ultimate(
+        self,
+        time_out: float = 2.0,
+        *,
+        expected_states: tuple[str, ...] | None = None,
+    ) -> bool:
+        """释放终结技/大招（默认对应 ok-ww 的 click_liberation）。
+
+        expected_states：先验后按的期望发键前 Q 三态（如灰姑娘一段 Q 只允许 ready、二段 Q 只允许
+        quenched）；_press_action 会在发键前刷新新帧读 Q 状态，与期望不符直接不发键并返回 False。
+        传 None 不限制（盲发口径/普通角色）。
+        """
         if not self.task.use_ultimate():
             return False
-        return self._press_action("ultimate", time_out)
+        return self._press_action("ultimate", time_out, expected_states=expected_states)
 
     def click_extra(self, time_out: float = 1.0) -> bool:
         """释放额外动作（默认对应 ok-ww 的 click_echo；召唤型可传 time_out=0）。"""
@@ -396,13 +695,91 @@ class BaseChar:
             < self.HEALER_FULL_GAUGE_SWITCH_LOCKOUT
         )
 
+    def quickswap_enabled(self) -> bool:
+        """当前战斗配置是否开启高上限合轴模式。"""
+        getter = getattr(self.task, "quickswap_enabled", None)
+        if callable(getter):
+            return bool(getter())
+        return True
+
+    def find_char(self, target, *, require_switchable: bool = True) -> "BaseChar | None":
+        """在当前队伍中按类/类名/模板名查找协同队友（排除自身）。"""
+        finder = getattr(self.task, "find_char", None)
+        if callable(finder):
+            return finder(target, exclude=self, require_switchable=require_switchable)
+        return None
+
+    def quickswap_assist(self) -> bool:
+        """被队友微切入场时执行的脱手速切动作（默认短按 E，子类可覆写）。"""
+        self.check_combat()
+        self.try_execute()
+        if self.skill_available():
+            return self.click_skill(time_out=0.35)
+        return False
+
+    def quickswap_cast_and_return(
+        self,
+        partner: "BaseChar | None",
+        action=None,
+        *,
+        post_cast_sleep: float = 0.0,
+    ) -> bool:
+        """微切合轴：切到协同队友执行脱手技能后立刻切回自身（如考狄莱 A4 起跳 → 灰姑娘短 E → 回考狄莱）。
+
+        返回 True 表示完整执行并成功切回自身；
+        返回 False 时，调用方需检查 ``self.is_current_char``：
+        - 仍为 True：切向队友失败，本角色仍在场可继续后续动作；
+        - 已为 False：已停留在队友位（切回失败），调用方应立刻结束当前轴让队友接管。
+        """
+        if partner is None or partner is self:
+            return False
+        if not self.switch_to_char(partner):
+            return False
+        has_state = hasattr(self.task, "_performing_char")
+        prev_performing = getattr(self.task, "_performing_char", None)
+        if has_state:
+            self.task._performing_char = partner
+        try:
+            if callable(action):
+                action(partner)
+            else:
+                partner.quickswap_assist()
+            if post_cast_sleep > 0:
+                partner.sleep(post_cast_sleep)
+            returned = partner.switch_to_char(self)
+        finally:
+            if has_state:
+                self.task._performing_char = self if self.is_current_char else prev_performing
+        return bool(returned)
+
     def switch_next_char(self, post_action=None, free_intro: bool = False,
-                         target_low_con: bool = False) -> bool:
+                         target_low_con: bool = False, click_on_retry: bool = True) -> bool:
         """交棒：由任务按定位/入场/buff/优先级投票选下一个角色（代理到 task）。"""
         self.has_intro = False
         self.has_sub_dps_intro = False
         return self.task.switch_next_char(
-            self, post_action=post_action, free_intro=free_intro, target_low_con=target_low_con
+            self,
+            post_action=post_action,
+            free_intro=free_intro,
+            target_low_con=target_low_con,
+            click_on_retry=click_on_retry,
+        )
+
+    def switch_to_char(self, target: "BaseChar | None", *, free_intro: bool = False,
+                       post_action=None, click_on_retry: bool = True) -> bool:
+        """强制切到指定队友（跳过投票；用于微切合轴与蓄力切人）。"""
+        if target is None or target is self:
+            return False
+        self.has_intro = False
+        self.has_sub_dps_intro = False
+        return bool(
+            self.task.switch_to_char(
+                self,
+                target,
+                free_intro=free_intro,
+                post_action=post_action,
+                click_on_retry=click_on_retry,
+            )
         )
 
     def switch_to_index(self, index: int) -> bool:
@@ -413,7 +790,7 @@ class BaseChar:
         target = chars[index]
         if target is None or target is self:
             return False
-        return self.task.switch_to_char(self, target)
+        return self.switch_to_char(target)
 
     def switch_out(self, gauge_full: bool = False):
         """下场时更新冷却/buff/满槽切人锁。"""

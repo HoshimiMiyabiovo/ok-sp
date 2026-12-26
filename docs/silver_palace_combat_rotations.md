@@ -4,12 +4,13 @@
 > 目的：为 ok-sp 自动战斗角色轴（`tasks/combat/`）积累可落地的输出流程资料。
 > 注意：本文是**网络攻略整理 + 交叉验证**，不是实机数帧结论；数值、阈值、键位在写入角色轴前仍须实机校准。
 >
-> 落地状态（2026-12-24 更新）：侦探（女）/劳伦/阿芙/考狄莱/馨西亚二世/法索共 **6 个角色**已按实机
+> 落地状态（2026-12-26 更新）：侦探（女）/劳伦/阿芙/考狄莱/馨西亚二世/法索/灰姑娘/库拉蒂共 **8 个角色**已按实机
 > 1080p 队伍轮盘头像注册并写入 `tasks/combat/chars/`（Detective / Lorin / Afu / Cordelia / CynthiaII /
-> Firtho）。当前实机定标的读屏包括：侦探 6 格子弹计数（`get_player_ammo_count`）与满弹/满能量条
+> Firtho / Cinderella / Gratia）。当前实机定标的读屏包括：侦探 6 格子弹计数（`get_player_ammo_count`）与满弹/满能量条
 > （`is_player_ammo_full` / `is_player_energy_full`）、处决提示（`is_execute_prompt_visible`）、
-> 红黄闪光视觉 + 提示音反应；动作门控为 E/Q 按 `Assumed Actions`（默认 `skill,ultimate`）盲发带冷却、
-> F 仅在识别到处决提示且冷却结束时按、侦探强化长按 E 仅由满能量条门控（`require_available=False`）。
+> 馨西亚二世空中 E 猫耳轮盘高亮区/满蓬松金环（`find_cynthia_dial_state` / `cynthia_dial_e_key`，
+> 2026-12-26 视频 `BV1J4mXzHEhn` 定标）、红黄闪光视觉 + 提示音反应；动作门控为 E/Q 按 `Assumed Actions`（默认 `skill,ultimate`）盲发带冷却、
+> F 仅在识别到处决提示且冷却结束时按（非主 C 见提示立刻抢切主 C 处决）、侦探强化长按 E 仅由满能量条门控（`require_available=False`）。
 > 技能 CD、其余角色专属资源条与切换槽数值尚未实机定标。
 
 ## 0. 结论先说
@@ -256,8 +257,24 @@
    - 「切人触发奇袭」不是单独按键：如果读屏发现切人能量满，切人本身就会触发；轴设计要把这个 QTE 的伤害/回弹/资源收益算进去。
    - 大量角色的 buff 持续 40~50s，适合给 `BaseChar.buff_time` 设 40~50 并做「buff 快到期回场续」的轮转；不要用默认 14s 一刀切。
    - 需要支持「在长动画中切走，动作在后台完成」的 Quick-Swap 语义：切人后不要立刻打断当前动作，至少要等该段完成再发下一键。
-3. **简化模式路线**：如果实机确认 Casual Mode 可用，可评估「长按左键自动连招 + 自动切人 + 只处理黄/红提示」的轻量方案；已知代价是伤害约 92%（-8%）、基础训练禁用、设置→战斗→玩法模式；这与手动角色轴不冲突，但需先确认是否允许在 ACE 保护进程内使用（按 AGENTS.md 仍需使用者单独确认）。
-4. **当前落地范围**：已用实机 1080p 队伍轮盘帧（`ok_templates/party_hud.png`、`party_hud_firtho.png` 等）标定 **6 个头像模板**与四槽位比例，`tasks/combat/characters.py` 注册侦探（女）/劳伦/阿芙/考狄莱/馨西亚二世/法索并写入首版角色轴；侦探子弹/满能量条、处决提示与红黄闪光（视觉+提示音）已定标接入，技能 CD、其余角色专属资源条与切换槽数值仍未定标，`AutoCombatTask` 仍默认关闭。
+3. **高上限合轴（Quick-Swap）框架与角色轴落地（2026-12-26，基于 B 站教学视频拆解与离线单测）**：
+   - **视频调研结论**（BV1RgUHzRE6L、BV18ASbzqENY、BV1s3URzPEhK、BV1BRSFzuEGq、BV1d1Sxz3EKx、BV1rAS3zCEky）：
+     1. **按住左键切人（Hold-LMB Quick-Swap）**：考狄莱蓄力飞锯等长按普攻合轴必须**保持左键按下状态发切人键，切人完成后再松开左键**；提前松开左键会直接取消二段锯与两枚飞锯。框架新增 `BaseCombatTask._perform_switch(..., click_on_retry=False)` 与 `BaseChar.heavy_attack_and_switch()`（`finally` 保证异常/超时/处决让位必释放 `mouse_up()`）。
+     2. **考狄莱 A4 起跳 ↔ 灰姑娘非大招短 E 微切**：框架新增 `BaseCombatTask.find_char()` 与 `BaseChar.quickswap_cast_and_return()` / `quickswap_assist()`；灰姑娘非大招短按 E 枪幕脱手持续，可在考狄莱 A4 起跳窗口微切打完短 E 立刻回考狄莱接蓄力飞锯切人。切回失败时考狄莱通过 `self.is_current_char` 感知并立刻交权给灰姑娘，不误发指令。
+     3. **灰姑娘淬火大招保护**：视频明确提示淬火 12s 内的强化重击不建议盲目合轴（易丢伤害），保留完整大招爆发，只在微切与收尾二段 Q + 短 E 后秒切取消后摇。
+     4. **侦探双连招自适应**：依据已定标的实机 6 格子弹计数，常规/高弹打 `3E + A`（E1→E2→E3→派生 5A 补 2 弹），剩余 2 弹自动切换 `2E + A + E`（E1→E2→派生蓄力射击补 2 弹→派生翻滚 E），E1/E2 段间严禁断连或切人；满能量强化长按 E 与收尾支持秒切。
+     5. **辅助秒切与热修边界**：库拉蒂 E/Q 均可秒切取消后摇；馨西亚二世奇袭入场必须打出强化 E 挂上全队增伤再切；**法索受 12 月 24 日热修影响**（长按 E 期间多人合轴刷反应釜充能已失效），仍必须完整按满 1.6s 长按 E 触发回血与 8 层增攻后再秒切；阿芙零号外壳/Artless Strike 切人会被取消，保持在场完整打完。
+     6. **辅助 Buff 周期定标**：`tasks/combat/characters.py` 为库拉蒂（45s）、馨西亚二世（35s）、法索（18s）显式配置 `buff_time`，避免 14s/28s 默认值过早抢占主 C 站场。
+     7. **UI 开关**：`AutoCombatTask` 新增「合轴模式」（兼容键 `Quickswap Mode`，默认开；关闭后退回保守非合轴节奏）；经 `combat_config_to_runtime` 同步贯通一条龙。
+   - **被打断自愈与 HUD 状态读屏（2026-12-26，基于 7 帧 1080p 实机夹具 + 20 帧 `BV1rAS3zCEky` 1080p 实战视频帧标定）**：
+     1. **闪光打断感知**：`BaseCombatTask` 统计红光 `dodge` / 黄光 `parry` 触发次数；`BaseChar.hold_skill_checked()` 与辅助关键技能前后检测是否被自己红光 Shift 闪避打断——法索长按 E、库拉蒂护盾 E、馨西亚二世强化 E 被打断时优先当场补按一次，仍未确认则经 `mark_buff_with_verification()` 把 buff 重访周期缩短至 `7s`（不再误记 18s/35s/45s 导致长期无盾/无增伤）。
+     2. **只读 HUD 状态模块 `tasks/combat/hud_state.py`**（由 `[Q]` 键帽模板锚定，兼容标准 `x≈1661` 与宽边距 `x≈1720` 两种 HUD 边距；非战斗/大招动画无锚点时返回 `None` 自动退回盲发）：
+        - **E 战技就绪 vs 暗化冷却**：检测 E 圆内高对比白图标占比与亮度；冷却/不可用时 `action_available('skill')` 直接返回 False，辅助放完后用 `verify_skill_entered_cd()` 复核是否真的进入 CD。
+        - **Q 终结技三态**：区分 `ready`（外环强发光）、`quenched`（灰姑娘淬火态白色马车二段 Q 图标 + 中下方金色长枪条）与 `cooldown`（数字 CD / 充能暗圆）。**2026-12-27 改为先验后按（防读屏滞后）**：`inspect_combat_hud/get_hud_ultimate_state` 支持 `fresh=True` 先抓新帧再判读；灰姑娘起手/收尾都先 fresh 读三态——起手仅 `ready` 按一段 Q（已淬火/冷却/读屏未命中跳过，防把一段按成二段提前退淬火），收尾仅 fresh 读屏仍为 `quenched` 才按二段 Q（已不淬火/未命中跳过，防切人前空开新淬火）；`BaseChar._press_action` 对 `ultimate` 每次调用最多发一次键，发键后只轮询新帧等状态跃迁、绝不自动补按（`skill` 保留读屏仍就绪时补按）；`click_ultimate(expected_states=...)` 发键前再复核 fresh 状态命中期望值（起手 `ready`、收尾 `quenched`），决策后状态跳变则跳过；`HUD Skill Readout=False` 的盲发口径仍每段只按一次。
+        - **血条金色护盾层**：检测玩家血条左 1/3 区域金黄色护盾覆盖（库拉蒂等护盾）；库拉蒂放完 E 若读屏显示无盾且 E 仍亮起则自动补按并走短重访保护。
+   - **未实机校准说明**：合轴切点时长与视频标定的 E 冷却/护盾/灰姑娘淬火态阈值已在 27 帧 1080p 实机+视频样本上验证（27/27），后续可在实机录屏中继续微调；考狄莱电锯速度条（40/80 档位）、灰姑娘热能/灰烟与切人槽数值仍未定标。
+4. **简化模式路线**：如果实机确认 Casual Mode 可用，可评估「长按左键自动连招 + 自动切人 + 只处理黄/红提示」的轻量方案；已知代价是伤害约 92%（-8%）、基础训练禁用、设置→战斗→玩法模式；这与手动角色轴不冲突，但需先确认是否允许在 ACE 保护进程内使用（按 AGENTS.md 仍需使用者单独确认）。
+5. **当前落地范围**：已用实机 1080p 队伍轮盘帧（`ok_templates/party_hud.png`、`party_hud_firtho.png`、`party_hud_cinderella.png` 等）标定 **8 个头像模板**与四槽位比例，`tasks/combat/characters.py` 注册侦探（女）/劳伦/阿芙/考狄莱/馨西亚二世/法索/灰姑娘/库拉蒂并写入合轴与非合轴双模式角色轴；侦探子弹/满能量条、处决提示与红黄闪光（视觉+提示音）已定标接入，技能 CD、其余角色专属资源条与切换槽数值仍未定标，`AutoCombatTask` 仍默认关闭。
 
 ## 7. 待实机核实与版本冲突清单
 

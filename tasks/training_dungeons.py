@@ -39,7 +39,7 @@ TRAINING_CATEGORIES = {
             {"name": "重力实验", "subtitle": "潜质突破材料-重力", "stamina": 30, "row": 2, "col": 1},
             {"name": "辐射实验", "subtitle": "潜质突破材料-辐射", "stamina": 30, "row": 2, "col": 2},
             {"name": "纯化实验", "subtitle": "潜质突破材料-纯化", "stamina": 30, "row": 2, "col": 3},
-            {"name": "腐化实验", "subtitle": "潜质突破材料-腐化", "stamina": None, "row": 3, "col": 1},
+            {"name": "腐化实验", "subtitle": "潜质突破材料-腐化", "stamina": None, "row": 3, "col": 1, "needs_scroll": True},
         ),
     },
     "行装整顿": {
@@ -47,10 +47,12 @@ TRAINING_CATEGORIES = {
         # 副本名对照参考实现（Els00Qan/ok-sp 的 daily_vision.py 与使用说明.md 的「行装整顿」列表）。
         "material": "",
         "dungeons": (
-            {"name": "狼王的狩猎", "subtitle": "", "stamina": 30, "row": 1, "col": 1},
-            {"name": "督察的管制", "subtitle": "", "stamina": 30, "row": 1, "col": 2},
-            {"name": "乱党的骚动", "subtitle": "", "stamina": 30, "row": 1, "col": 3},
-            {"name": "滚石的炮火", "subtitle": "", "stamina": 30, "row": 2, "col": 1},
+            {"name": "狼王的狩猎", "subtitle": "火与烬/城市的螺丝", "stamina": 30, "row": 1, "col": 1},
+            {"name": "督察的管制", "subtitle": "方块杰克/狩猎与被猎", "stamina": 30, "row": 1, "col": 2},
+            {"name": "乱党的骚动", "subtitle": "服务与保护/精英主义", "stamina": 30, "row": 1, "col": 3},
+            {"name": "滚石的炮火", "subtitle": "天授君权/生命伪像", "stamina": 30, "row": 2, "col": 1},
+            {"name": "异国的挑战", "subtitle": "街头泥土联盟/侍从的准则", "stamina": 30, "row": 2, "col": 2},
+            {"name": "骑士的决斗", "subtitle": "比银河更早的光/医者的宣誓", "stamina": 30, "row": 2, "col": 3},
         ),
     },
     "手法积累": {
@@ -68,6 +70,7 @@ TRAINING_CATEGORIES = {
         "material": "手法钻研核心材料",
         "dungeons": (
             {"name": "永恒与瞬息", "subtitle": "瓶中小人胚胎", "stamina": 60, "row": 1, "col": 1},
+            {"name": "告别与焚毁", "subtitle": "不灭的淬火链剑", "stamina": 60, "row": 1, "col": 2},
         ),
     },
 }
@@ -146,3 +149,23 @@ def training_cost(category, dungeon):
 def is_weekly(category):
     """是否重案回顾周本分类。"""
     return str(category or "").strip() == WEEKLY_CATEGORY
+
+
+def all_dungeons():
+    """按左侧分类顺序返回全部 24 座副本的 (category, item) 元组。"""
+    out = []
+    for category in CATEGORY_ORDER:
+        for item in dungeons_in(category):
+            out.append((category, item))
+    return tuple(out)
+
+
+def dungeon_count():
+    """返回登记副本总数（5 分类共 24 座）。"""
+    return len(all_dungeons())
+
+
+def fallback_dungeons(category, current_dungeon):
+    """返回同分类下除当前副本外的其余候选副本名（用于未解锁传送点自动换本）。"""
+    current = str(current_dungeon or "").strip()
+    return tuple(name for name in dungeon_names(category) if name != current)

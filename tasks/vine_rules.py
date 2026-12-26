@@ -36,7 +36,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tasks.vine import advise, market, strategy
+from tasks.vine import advise, es_solver, informants, market, strategy
 from tasks.vine.score import BASE, RANKS
 
 SUITS = "MRSF"
@@ -157,10 +157,12 @@ def role_profile(role_id=None):
 
 
 def merge_shop_weights(role_id=None):
-    """合并 MIT 基础权重 + 补充卡池 + 角色覆盖（被角色屏蔽的知情者为 0）。"""
+    """合并 MIT 基础权重 + 补充卡池 + 68 位情报商默认权重 + 角色覆盖（被角色屏蔽的知情者为 0）。"""
     profile = role_profile(role_id)
     weights = dict(market.WEIGHTS)
     for name, value in EXTRA_WEIGHTS.items():
+        weights.setdefault(name, value)
+    for name, value in informants.informant_weights().items():
         weights.setdefault(name, value)
     for name in profile.blocked_knowers:
         weights[name] = 0
@@ -442,15 +444,7 @@ def choose_knower_to_sell(state, *, target_name, target_weight, target_cost, mon
             continue
         if market.sale_status(card) is not True:
             continue
-        raw_price = card.get("sell_price")
-        sell_price = None
-        if raw_price is not None and not isinstance(raw_price, bool):
-            try:
-                parsed = int(raw_price)
-                if 1 <= parsed <= 18:
-                    sell_price = parsed
-            except (TypeError, ValueError):
-                sell_price = None
+        sell_price = es_solver.refund_for_knower(card)
         funds = money + sell_price if sell_price is not None else money
         if funds < target_cost:
             continue
@@ -472,7 +466,7 @@ def choose_knower_to_sell(state, *, target_name, target_weight, target_cost, mon
     }
 
 
-def apply_role_to_state(state, role_id=None, strategy=None):
+def apply_role_to_state(state, role_id=None, strategy=None, kurati_flush=None):
     """复制并适配状态给 MIT 策略引擎；按角色应用禁买/牌组花色/策略模式。"""
     raw = state if isinstance(state, dict) else {}
     rid = _normalize_role_number(role_id) or _normalize_role_number(raw.get("role_id"))
@@ -528,6 +522,12 @@ def apply_role_to_state(state, role_id=None, strategy=None):
         # 库拉蒂的月/羽在同盟里不合并：即使状态里残留同盟也不生效
         st["knowers"] = [k for k in st["knowers"]
                          if k.get("name") != "同盟" and k.get("id") != "alliance"]
+    if profile.role_id == "06":
+        st["moon_feather"] = True
+    if kurati_flush is not None:
+        st["kurati_flush"] = bool(kurati_flush)
+    else:
+        st["kurati_flush"] = bool(st.get("kurati_flush", False))
     if profile.save_clues:
         st["save_clues"] = True
     st["prefer_flush"] = bool(profile.prefer_flush)
@@ -663,12 +663,12 @@ def _resolve_need(state, need):
     return None
 
 
-def decide_hand(state, *, role_id=None, need=None, strategy=None):
+def decide_hand(state, *, role_id=None, need=None, strategy=None, kurati_flush=None):
     """纯逻辑手牌决策：返回 HandDecision(play/discard/stop)。
 
     state 需含 cards 与剩余 plays/disc（可含 knowers/levels/seen/played/me/opp）；
-    策略模式：classic=MIT 原版；enhanced=增强推演；flush=同色优先；
-    角色 04/05/06 另有对应偏好（见模块说明）。任何非法/信息不足都返回 stop，绝不瞎出。
+    策略模式：classic=MIT 原版；enhanced=增强推演；flush=同色优先；e_s=E_s 配对 Rollout；
+    kurati_flush=True 时库拉蒂优先走精确超几何主动弃牌追同族。任何非法/信息不足都返回 stop。
     """
     raw = state if isinstance(state, dict) else {}
     rid = _normalize_role_number(role_id) or _normalize_role_number(raw.get("role_id"))
@@ -685,19 +685,42 @@ def decide_hand(state, *, role_id=None, need=None, strategy=None):
         return HandDecision("stop", reason="目标分未识别")
     if target <= 0:
         return HandDecision("stop", reason="目标分已达成，等待回合结算")
-    st = apply_role_to_state(raw, role_id=rid, strategy=strategy)
+    st = apply_role_to_state(raw, role_id=rid, strategy=strategy, kurati_flush=kurati_flush)
     st.pop("cards", None)
     st.pop("hand", None)
     if int(st["plays"]) < 1:
         return HandDecision("stop", reason="没有剩余出牌次数")
     mode = st.get("strategy") or "classic"
     try:
-        if mode == "flush" or profile.prefer_flush:
-            decision = _plan_flush(cards, st, target, profile)
-        elif profile.save_clues:
-            decision = _plan_save_clues(cards, st, target, profile)
-        else:
-            decision = _plan_classic(cards, st, target)
+        decision = None
+        if st.get("moon_feather") and st.get("kurati_flush"):
+            choices = advise.solve(list(cards), st, discards=int(st["disc"]))
+            best = choices[0]
+            flush_move = globals()["strategy"].flush_plan(list(cards), st, target, best)
+            if flush_move is not None:
+                f_action, f_idx, f_best = flush_move
+                if f_action == "discard":
+                    decision = HandDecision(
+                        "discard", tuple(int(i) for i in f_idx), 0, "",
+                        "库拉蒂主动弃牌追同族（--kurati-flush 精确组合期望）")
+                else:
+                    decision = _play_from_choice(f_best, target)
+        if decision is None:
+            if mode == "e_s":
+                e_action, e_idx, e_best = es_solver.es_play_choose(list(cards), st, target)
+                if e_action == "discard":
+                    best_score = int(round(float(e_best.get("分数", 0) or 0)))
+                    decision = HandDecision(
+                        "discard", tuple(int(i) for i in e_idx), 0, "",
+                        f"E_s 配对推演弃牌换牌（当前最高 {best_score} < 目标 {target}）")
+                else:
+                    decision = _play_from_choice(e_best, target)
+            elif mode == "flush" or profile.prefer_flush:
+                decision = _plan_flush(cards, st, target, profile)
+            elif profile.save_clues:
+                decision = _plan_save_clues(cards, st, target, profile)
+            else:
+                decision = _plan_classic(cards, st, target)
     except (ValueError, KeyError, TypeError) as exc:
         return HandDecision("stop", reason=f"策略计算失败: {exc}")
     if decision is None:

@@ -65,8 +65,18 @@ CLAIM_ALIGN_MAX_TURNS = 12          # 单轮对准最大转向次数（与 scan_
 CLAIM_STALL_STEPS = 3               # 连续 N 步距离未缩短则判定受阻/走偏
 CLAIM_RETREAT_STEPS = 2             # 恢复时小幅后退步数（不再盲退 12 步）
 CLAIM_STRAFE_STEPS = 2              # 距离停滞恢复时小幅侧移步数（绕开 NPC/台阶）
+CLAIM_POS_STALL_DX_RATIO = 0.0125   # 像素位移停滞阈值（1080p 下 ~24px）
+CLAIM_POS_STALL_DY_RATIO = 0.0167   # 像素位移停滞阈值（1080p 下 ~18px）
+CLAIM_JUMP_WALK_SEC = 0.45          # 翻越栏杆/花坛时前推跳跃持续秒数
+CLAIM_JUMP_SETTLE_SEC = 0.25        # 跳跃落地后短暂稳定秒数
 CLAIM_MAX_RECOVERY_CYCLES = 2       # 最多恢复重试轮数
 CLAIM_LOST_SETTLE_SEC = 0.25        # 逼近时标记突然消失先等一帧确认提示是否弹出
+# 高沙漏贴近后书页徽记会升到画面顶部/头顶，距离数字随之消失；此时已在交互范围内，
+# 不能把“头顶看不到徽记/距离”误判成走丢而后退，应继续前推等 F 提示。
+CLAIM_OVERHEAD_Y_RATIO = 0.25       # 徽记中心高于此屏高比例即判「已贴到沙漏脚下」
+CLAIM_OVERHEAD_ALIGN_TOL_RATIO = 0.08  # 头顶近距放宽横向对准容差（1920 下 ±154px），少转镜头
+CLAIM_OVERHEAD_LOST_WALK_STEPS = 3  # 头顶后徽记移出视锥时继续前推等提示的步数（不立刻后退）
+CLAIM_OVERHEAD_MAX_WALK_STEPS = 6   # 头顶且无距离读数时连续前推上限，超过仍无提示按受阻恢复
 DEFAULT_CLAIM_MAX_WALK_STEPS = 24   # 闭环逼近单轮最大 W 步数（不低于 Max Approach Steps）
 DEFAULT_CLAIM_MULTIPLIER = 1
 DEFAULT_CLAIM_LOCATE_TIMEOUT = 60
@@ -83,6 +93,7 @@ TRAINING_CLAIM_DEFAULT_CONFIG = {
     "Claim Scan Max Turns": DEFAULT_CLAIM_SCAN_MAX_TURNS,
     "Claim Turn Settle Seconds": DEFAULT_CLAIM_TURN_SETTLE_SEC,
     "Claim Exit Timeout": DEFAULT_CLAIM_EXIT_TIMEOUT,
+    "Claim Unstuck Jump": True,
     # 历练增强（预算/倍率/预留/续战/页面文案）：默认值保持旧行为。
     "Training Stamina Tolerance": 0,
     "Training Repeat In Place": False,
@@ -106,6 +117,7 @@ TRAINING_CLAIM_CONFIG_DESCRIPTION = {
     "Claim Scan Max Turns": "寻找沙漏时扫描转镜头的最大步数（默认 36，覆盖一整圈；对准步数独立计数）",
     "Claim Turn Settle Seconds": "每次转镜头后的等待秒数（默认 0.25）",
     "Claim Exit Timeout": "点击「退出历练」后等待确认回到主世界的秒数（默认 30）",
+    "Claim Unstuck Jump": "沙漏逼近检测到距离/位置停滞时，在后退与侧移后追加 W+Space 跳跃翻越栏杆/花坛（默认 True）",
     "Training Stamina Tolerance": (
         "领奖前后用场景精力核对时的容差（默认 0=严格相等；参考实现因精力自然恢复放行 +3，"
         "本工程未实机验证恢复速度，默认不放宽）"),
@@ -456,18 +468,35 @@ class TrainingClaimFlowMixin:
             dx = min_dx if error > 0 else -min_dx
         return dx
 
+    def _jump_forward(self, walk_sec=None):
+        """遇栏杆/花坛等低矮障碍时前推 + 跳跃翻越（走输入守卫，finally 确保松开 W）。"""
+        duration = CLAIM_JUMP_WALK_SEC if walk_sec is None else max(0.05, float(walk_sec))
+        self._ensure_foreground()
+        self.send_key_down("w")
+        try:
+            self.send_key("space", after_sleep=0.12)
+            self._safe_sleep(duration)
+        finally:
+            self.send_key_up("w")
+        self._safe_sleep(CLAIM_JUMP_SETTLE_SEC)
+
     def _recover_claim_approach(self, step_sec, stalled, recoveries):
-        """逼近受阻/走偏后的小幅恢复：退 2 步，停滞时交替小幅侧移绕开 NPC/台阶。"""
+        """逼近受阻/走偏后的小幅恢复：退 2 步，停滞时交替侧移并可选跳跃翻越栏杆/花坛。"""
         for _ in range(CLAIM_RETREAT_STEPS):
             self._step_key("s", step_sec)
         strafe_key = None
+        jumped = False
         if stalled:
             strafe_key = "d" if recoveries % 2 == 1 else "a"
             for _ in range(CLAIM_STRAFE_STEPS):
                 self._step_key(strafe_key, step_sec)
+            if self._cfg_bool("Claim Unstuck Jump", True):
+                self._jump_forward()
+                jumped = True
         self.log_info(
             f"沙漏逼近恢复第 {recoveries} 轮：后退 {CLAIM_RETREAT_STEPS} 步"
             + (f" + 侧移 {strafe_key.upper()} {CLAIM_STRAFE_STEPS} 步" if strafe_key else "")
+            + (" + 跳跃翻越脱困" if jumped else "")
             + "，重新对准")
 
     def _locate_claim_prompt(self, run_index):
@@ -490,8 +519,12 @@ class TrainingClaimFlowMixin:
         walking = False
         lost_frames = 0
         last_dist = None
+        last_marker_pos = None
         stall_steps = 0
         recoveries = 0
+        overhead = False
+        overhead_lost_walks = 0
+        overhead_walk_steps = 0
         last_diag = "无标记"
         last_scan_dir = 1
 
@@ -515,18 +548,25 @@ class TrainingClaimFlowMixin:
                     "training_claim_not_cleared")
             if state == "marker":
                 lost_frames = 0
+                overhead_lost_walks = 0
                 size = self._frame_size()
                 error = None
                 if size is not None:
-                    width, _ = size
+                    width, height = size
                     marker_cx, marker_cy = self._box_center(box)
                     error = marker_cx - width / 2.0
                     last_scan_dir = 1 if error >= 0 else -1
-                    tol = width * CLAIM_ALIGN_TOLERANCE_RATIO
+                    # 沙漏较高：贴近时书页徽记升到画面上方/头顶，距离数字也会消失；
+                    # 此时已进入交互范围，放宽横向容差、优先继续前推等 F 提示（少转镜头）。
+                    overhead = marker_cy <= height * CLAIM_OVERHEAD_Y_RATIO
+                    tol = width * (
+                        CLAIM_OVERHEAD_ALIGN_TOL_RATIO if overhead
+                        else CLAIM_ALIGN_TOLERANCE_RATIO)
                     last_diag = (
                         f"src={source}, pos=({marker_cx:.0f},{marker_cy:.0f}), "
                         f"err={error:+.0f}px, dist={dist_m if dist_m is not None else '?'}m, "
                         f"recoveries={recoveries}"
+                        + (", overhead" if overhead else "")
                     )
                     if abs(error) > tol:
                         if align_turns >= CLAIM_ALIGN_MAX_TURNS:
@@ -539,7 +579,11 @@ class TrainingClaimFlowMixin:
                             walk_steps = 0
                             stall_steps = 0
                             last_dist = None
+                            last_marker_pos = None
                             walking = False
+                            overhead = False
+                            overhead_lost_walks = 0
+                            overhead_walk_steps = 0
                             continue
                         dx = self._compute_align_dx(error, width, turn_px)
                         self._turn_camera_step(dx)
@@ -556,19 +600,37 @@ class TrainingClaimFlowMixin:
                         f"recoveries={recoveries}"
                     )
 
-                # 已对准：结合距离变化判断是否受阻/走偏，不再盲走固定 12 步后倒退
+                # 已对准：结合距离变化或标记像素位移判断是否受阻/走偏（栏杆/花坛/NPC）
                 if dist_m is not None:
                     if last_dist is not None:
                         if dist_m < last_dist:
                             stall_steps = 0
                             align_turns = 0
                             last_dist = dist_m
+                            last_marker_pos = None
                         else:
                             stall_steps += 1
                     else:
                         last_dist = dist_m
+                elif walking and size is not None:
+                    w_px, h_px = size
+                    cur_pos = self._box_center(box)
+                    if last_marker_pos is not None:
+                        if (abs(cur_pos[0] - last_marker_pos[0]) < w_px * CLAIM_POS_STALL_DX_RATIO
+                                and abs(cur_pos[1] - last_marker_pos[1]) < h_px * CLAIM_POS_STALL_DY_RATIO):
+                            stall_steps += 1
+                        else:
+                            stall_steps = 0
+                    last_marker_pos = cur_pos
 
                 stalled = stall_steps >= CLAIM_STALL_STEPS
+                if overhead and walking and dist_m is None:
+                    # 头顶阶段距离读数消失是正常现象；连续前推仍等不到提示就按受阻处理
+                    overhead_walk_steps += 1
+                    if overhead_walk_steps >= CLAIM_OVERHEAD_MAX_WALK_STEPS:
+                        stalled = True
+                else:
+                    overhead_walk_steps = 0
                 if stalled or walk_steps >= max_walk_steps:
                     if recoveries >= CLAIM_MAX_RECOVERY_CYCLES:
                         self.log_info(
@@ -580,7 +642,11 @@ class TrainingClaimFlowMixin:
                     walk_steps = 0
                     stall_steps = 0
                     last_dist = None
+                    last_marker_pos = None
                     walking = False
+                    overhead = False
+                    overhead_lost_walks = 0
+                    overhead_walk_steps = 0
                     continue
 
                 prev_dist = dist_m
@@ -602,6 +668,20 @@ class TrainingClaimFlowMixin:
                 lost_frames += 1
                 self._safe_sleep(CLAIM_LOST_SETTLE_SEC)
                 continue
+            if (walking and overhead
+                    and overhead_lost_walks < CLAIM_OVERHEAD_LOST_WALK_STEPS):
+                # 沙漏较高：贴近后徽记升到头顶直至移出视锥、距离文字消失；
+                # 继续前推等「领取奖励」提示，不把头顶看不到误判成走丢而后退。
+                overhead_lost_walks += 1
+                overhead_walk_steps += 1
+                if overhead_lost_walks == 1:
+                    self.log_info(
+                        f"沙漏徽记已到头顶/移出视锥（距离文字消失），继续前推 "
+                        f"{CLAIM_OVERHEAD_LOST_WALK_STEPS} 步等「{prompt_text}」提示")
+                self._step_key("w", step_sec)
+                walk_steps += 1
+                total_walks += 1
+                continue
             if walking and lost_frames == 1 and recoveries < CLAIM_MAX_RECOVERY_CYCLES:
                 lost_frames += 1
                 recoveries += 1
@@ -610,7 +690,11 @@ class TrainingClaimFlowMixin:
                 walk_steps = 0
                 stall_steps = 0
                 last_dist = None
+                last_marker_pos = None
                 walking = False
+                overhead = False
+                overhead_lost_walks = 0
+                overhead_walk_steps = 0
                 continue
 
             walking = False
@@ -646,7 +730,14 @@ class TrainingClaimFlowMixin:
         hints = self._claim_dialog_hints()
         prompt_text = self._claim_prompt_text()
         giveup_text = self._claim_giveup_text()
-        weekly = training_dungeons.is_weekly(training_plan.config_category(getattr(self, "config", None)))
+        ledger = getattr(self, "_training_ledger", None)
+        if isinstance(ledger, dict) and "weekly" in ledger:
+            weekly = bool(ledger.get("weekly"))
+        elif callable(getattr(self, "_training_is_weekly", None)):
+            weekly = bool(self._training_is_weekly())
+        else:
+            weekly = training_dungeons.is_weekly(
+                training_plan.config_category(getattr(self, "config", None)))
         texts = [self._box_text(box) for box in boxes]
         if not all(any(fragment in text for text in texts) for fragment in hints):
             return None

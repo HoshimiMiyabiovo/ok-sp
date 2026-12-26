@@ -578,6 +578,19 @@ class ReviveTest(unittest.TestCase):
             MallFlowMixin._close_mall_reward_overlay,
         )
 
+    def test_roam_and_signin_skeleton_hooks_do_not_collide_in_mro(self):
+        from tasks.roam import RoamGiftFlowMixin, RoamGiftTask
+        from tasks.signin import SignInFlowMixin, SignInTask
+        bare = ("read_view", "decide", "verify", "point_key_for", "action_effect", "run_module")
+        for mixin in (RoamGiftFlowMixin, SignInFlowMixin):
+            for name in bare:
+                self.assertNotIn(name, mixin.__dict__, f"{mixin.__name__}.{name}")
+        for leaf in (RoamGiftTask, SignInTask):
+            for name in bare:
+                self.assertIn(name, leaf.__dict__, f"{leaf.__name__}.{name}")
+        for name in bare:
+            self.assertIsNone(getattr(OneDragonTask, name, None), name)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -10,10 +10,15 @@ from tasks.combat.character import BaseChar
 class Detective(BaseChar):
     """侦探（女）— 5★ 重力·直伤主C。
 
-    输出轴依据 docs/silver_palace_combat_rotations.md 3.1：
-    能量条已满时进场先长按 E「贯穿蓄力射击」（再由 Q 取消后摇，避免 Q 动画吞掉长 E）→
-    Q 铺重力场 → 连续干净短按 E 三段（E1/E2/E3 分别 +10/+20/+30 势能，段间不插普攻打断）→
-    每段 E 与重击后立刻检测满能量并释放长按 E → 蓄力攻击补弹/势能 → 处决提示按 F → 交棒。
+    输出轴依据 docs/silver_palace_combat_rotations.md 3.1 与视频教学（BV1BRSFzuEGq）：
+    - 能量条已满时进场先长按 E「贯穿蓄力射击」（再由 Q 取消后摇，避免 Q 动画吞掉长 E）；
+    - 双核心连招（依据实机 6 格子弹读屏自动切换）：
+      1. 常规/合轴主力 **3E + A**（E1 → E2 → E3 → 派生 5A 普攻补 2 弹）：E1/E2 段间严禁插普攻
+         或切人打断连段；每段 E 后立刻检满能量释放长按 E；
+      2. 低弹（剩 2 弹）**2E + A + E**（E1 → E2 → 派生蓄力射击补 2 弹 → 派生翻滚 E）：
+         在 2 弹时不断弹并流畅回弹续轴；
+    - 合轴模式优化：满能量强化长按 E 与派生 5A/翻滚 E 结尾可立刻切人取消后摇，
+      减少无意义普攻填充；E1/E2 途中永不切人。
     6 格子弹计数（get_player_ammo_count，0 弹时优先普攻补弹）与满能量条（is_player_energy_full）已按实机定标：
     E 本身没有 CD，短按 E 只受子弹数量限制；强化长按 E 不受子弹数量限制，只由能量条满门控
     （require_available=False，HUD 会显示 HOLD）；E/Q 按 Assumed Actions（默认 skill,ultimate）盲发带发键冷却；
@@ -79,43 +84,92 @@ class Detective(BaseChar):
             self.sleep(step)
         return self.skill_available()
 
-    def _run_cycle(self, start: float, heavy_hits: int):
-        # 干净连续短按 E 三段（E1→E2→E3，共 +60 势能）；E 无 CD 只受子弹限制：
-        # 0 发时立刻转去普攻/蓄力补弹，不空按 E；段间绝不插普攻打断连招。
-        need_ammo_refill = False
-        for hit_idx in range(self.SKILL_CHAIN_HITS):
+    def _press_chain_skill(self, start: float, hit_idx: int, *, final_hit: bool = False) -> tuple[bool, bool]:
+        """在 E 连段中打出单段短 E；返回 ``(skill_sent, charged_fired)``。"""
+        if self.time_left(start) <= 0:
+            return False, False
+        if self._try_charged_skill(start):
+            return False, True
+        ammo = self.task.get_player_ammo_count()
+        if ammo is not None and ammo <= 0:
+            return False, False
+        if hit_idx > 0 and not self._wait_skill_ready_for_chain(start):
             if self.time_left(start) <= 0:
-                break
-            if self._try_charged_skill(start):
-                break
-            ammo = self.task.get_player_ammo_count()
-            if ammo is not None and ammo <= 0:
-                need_ammo_refill = True
-                break
-            if hit_idx > 0 and not self._wait_skill_ready_for_chain(start):
+                return False, False
+            if not self.skill_available():
+                self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
+                return False, False
+        if not self.click_skill(time_out=self.SKILL_TIMEOUT):
+            self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
+            return False, False
+        if self.time_left(start) > 0:
+            gap = min(0.12, self.SKILL_CHAIN_INTERVAL) if final_hit else self.SKILL_CHAIN_INTERVAL
+            self.sleep(gap)
+        if self._try_charged_skill(start):
+            return True, True
+        return True, False
+
+    def _run_two_ammo_eeae(self, start: float) -> bool:
+        """低弹（2 弹）专属连招 2E + A + E（BV1BRSFzuEGq）：
+        E1 → E2（严禁断连）→ 左键触发派生蓄力射击补 2 弹 → 派生翻滚 E。
+        返回本段是否已打出满能量强化长按 E。
+        """
+        for hit_idx in range(2):
+            sent, charged = self._press_chain_skill(start, hit_idx, final_hit=(hit_idx == 1))
+            if charged:
+                return True
+            if not sent:
+                return False
+        # E2 后点左键触发派生蓄力射击（+2 弹）
+        if self.time_left(start) > 0:
+            self.normal_attack()
+            self.sleep(min(0.15, self.ATTACK_BURST))
+        if self._try_charged_skill(start):
+            return True
+        # 派生蓄力后接翻滚 E
+        if self.time_left(start) > 0:
+            _, charged = self._press_chain_skill(start, 2, final_hit=True)
+            if charged:
+                return True
+        return False
+
+    def _run_cycle(self, start: float, heavy_hits: int) -> bool:
+        """执行一轮核心连招（2 弹走 2E+A+E，其余走 3E+A）+ 处决 + 重击补弹。
+        返回本轮末尾是否刚刚打出满能量强化长按 E（可供合轴模式顺势切人）。
+        """
+        quickswap = self.quickswap_enabled()
+        initial_ammo = self.task.get_player_ammo_count()
+        charged_fired = False
+        need_ammo_refill = False
+        if initial_ammo == 2:
+            charged_fired = self._run_two_ammo_eeae(start)
+        else:
+            # 干净连续短按 E 三段（E1→E2→E3，共 +60 势能）；E 无 CD 只受子弹限制：
+            # 0 发时立刻转去普攻/蓄力补弹，不空按 E；段间绝不插普攻打断连招。
+            for hit_idx in range(self.SKILL_CHAIN_HITS):
                 if self.time_left(start) <= 0:
                     break
-                if not self.skill_available():
-                    # 读屏/配置本身不可用或超冷却上限：回退普攻并结束本段 E 链
-                    self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
+                if self._try_charged_skill(start):
+                    charged_fired = True
                     break
-            if not self.click_skill(time_out=self.SKILL_TIMEOUT):
-                self.continues_normal_attack(self.ATTACK_BURST, interval=self.ATTACK_INTERVAL)
-                break
-            if self.time_left(start) > 0:
-                gap = (
-                    self.SKILL_CHAIN_INTERVAL
-                    if hit_idx + 1 < self.SKILL_CHAIN_HITS
-                    else min(0.12, self.SKILL_CHAIN_INTERVAL)
+                ammo = self.task.get_player_ammo_count()
+                if ammo is not None and ammo <= 0:
+                    need_ammo_refill = True
+                    break
+                sent, charged = self._press_chain_skill(
+                    start, hit_idx, final_hit=(hit_idx + 1 >= self.SKILL_CHAIN_HITS)
                 )
-                self.sleep(gap)
-            if self._try_charged_skill(start):
-                break
-        # 第 3 段 E 结束（或没子弹时）再接普攻补弹与蓄力攻击，不打断前两段 E
-        if self.time_left(start) > 0:
-            burst = self.ATTACK_BURST if need_ammo_refill else min(0.15, self.ATTACK_BURST)
-            self.continues_normal_attack(burst, interval=self.ATTACK_INTERVAL)
-        self._try_charged_skill(start)
+                if charged:
+                    charged_fired = True
+                    break
+                if not sent:
+                    break
+            # 第 3 段 E 结束（或没子弹时）接派生 5A 普攻补弹（3E+A），绝不打断 E1/E2
+            if not charged_fired and self.time_left(start) > 0:
+                burst = self.ATTACK_BURST if need_ammo_refill else min(0.15, self.ATTACK_BURST)
+                self.continues_normal_attack(burst, interval=self.ATTACK_INTERVAL)
+            if not charged_fired and self._try_charged_skill(start):
+                charged_fired = True
         # 处决提示出现时按 F（读屏不可用时不按，避免 F 兼交互键误触）
         if self.time_left(start) > 0:
             self.try_execute()
@@ -124,27 +178,43 @@ class Detective(BaseChar):
             if self.time_left(start) <= 0:
                 break
             self.heavy_attack(self.HEAVY_ATTACK_DURATION)
-            self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
-            self._try_charged_skill(start)
+            if not quickswap:
+                self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
+            if self._try_charged_skill(start):
+                charged_fired = True
+            elif quickswap and self.time_left(start) > 0:
+                # 能量未满时仅补一下轻普攻衔接，避免合轴多余后摇
+                self.normal_attack()
+                self.sleep(min(0.08, self.ATTACK_INTERVAL))
+                if self._try_charged_skill(start):
+                    charged_fired = True
+        return charged_fired
 
     def do_perform(self):
         start = time.time()
         self.check_combat()
+        quickswap = self.quickswap_enabled()
         # 能量条（重力势能）已满：进场先打强化长按 E，再用 Q 取消后摇；
         # 避免先按 Q 进入 ~1.8s 大招动画把紧随其后的长按 E 吞掉。
         self._try_charged_skill(start)
         # Q：铺重力场（持续伤害 + 时缓）；Use Ultimate 由任务配置控制
         if self.time_left(start) > 0:
             self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
-            self.sleep(0.1)
+            self.sleep(min(0.05, self.ATTACK_INTERVAL) if quickswap else 0.1)
         self._try_charged_skill(start)
+        last_charged = False
         for cycle in range(self.MAX_CYCLES):
             if cycle > 0 and self.time_left(start) <= self.EXTRA_CYCLE_MIN_LEFT:
                 break
             if self.time_left(start) <= 0:
                 break
-            self._run_cycle(start, self.HEAVY_ATTACK_HITS)
+            last_charged = self._run_cycle(start, self.HEAVY_ATTACK_HITS)
         if self.time_left(start) > 0:
-            self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
-            self._try_charged_skill(start)
+            if quickswap:
+                # 合轴模式：满能量先打长按 E 后直接秒切，不补多余普攻后摇
+                if not last_charged:
+                    self._try_charged_skill(start)
+            else:
+                self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
+                self._try_charged_skill(start)
         self.switch_next_char()

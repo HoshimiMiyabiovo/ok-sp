@@ -155,6 +155,7 @@ class FakeClaimTask(TrainingClaimFlowMixin, GameTaskBase):
         self.logs = []
         self.shots = []
         self.keys = []
+        self.key_events = []
         self.clicks = []
         self.turns = []
         self.steps = []
@@ -234,6 +235,12 @@ class FakeClaimTask(TrainingClaimFlowMixin, GameTaskBase):
 
     def send_key(self, key, down_time=0.02, interval=-1, after_sleep=0):
         self.keys.append((key, after_sleep))
+
+    def send_key_down(self, key):
+        self.key_events.append(("down", key))
+
+    def send_key_up(self, key):
+        self.key_events.append(("up", key))
 
     def click(self, x=-1, y=-1, move_back=False, name=None, interval=-1, move=True,
               down_time=0.02, after_sleep=0, key="left", hcenter=False, vcenter=False):
@@ -716,6 +723,57 @@ class TrainingClaimFlowTest(unittest.TestCase):
         keys = [k for k, _ in task.steps]
         self.assertEqual(keys, ["w", "w", "w", "s", "s", "d", "d", "w"])
         self.assertTrue(task.has_log("沙漏逼近恢复第 1 轮"))
+        self.assertTrue(task.has_log("跳跃翻越脱困"))
+        self.assertIn(("space", 0.12), task.keys)
+        self.assertIn(("down", "w"), task.key_events)
+        self.assertIn(("up", "w"), task.key_events)
+
+    def test_stalled_jump_disabled_skips_space(self):
+        frames = [
+            (None, [B("10m", 940, 320, 40, 16)]),
+            (None, [B("10m", 940, 320, 40, 16)]),
+            (None, [B("10m", 940, 320, 40, 16)]),
+            (None, [B("10m", 940, 320, 40, 16)]),
+            (None, [B("6m", 940, 320, 40, 16)]),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ]
+        task = FakeClaimTask({"Claim Unstuck Jump": False}, frames=frames)
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertFalse(any(key == "space" for key, _ in task.keys))
+        self.assertEqual(task.key_events, [])
+
+    def test_pixel_stall_without_distance_triggers_recovery_and_jump(self):
+        marker_same = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, []),
+            (None, []),
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [
+            [marker_same],
+            [marker_same],
+            [marker_same],
+            [marker_same],
+            [marker_same],
+            [],
+            [],
+            [],
+            [],
+        ]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertIn(("space", 0.12), task.keys)
+        self.assertTrue(task.has_log("跳跃翻越脱困"))
 
     def test_marker_lost_one_frame_while_walking_waits_before_turning(self):
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
@@ -732,6 +790,63 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertEqual(claim["cost"], 30)
         self.assertEqual(task.turns, [])
         self.assertEqual(task.steps, [("w", 0.18)])
+
+    def test_overhead_marker_relaxes_align_and_walks_to_prompt(self):
+        # 高沙漏：徽记到画面上方后距离文字消失；-140px 偏差在常规容差外，
+        # 但头顶近距放宽后不应再转镜头，直接前推等「领取奖励」提示。
+        marker_high = B(CLAIM_MARKER_FEATURE, 800, 180, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_high], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [])
+        self.assertEqual(task.steps, [("w", 0.18)])
+        self.assertTrue(any("overhead" in line for line in task.logs))
+
+    def test_overhead_marker_lost_keeps_walking_instead_of_retreat(self):
+        # 徽记升到头顶后移出视锥（state=none）应继续前推等提示，不能当丢失立刻后退
+        marker_high = B(CLAIM_MARKER_FEATURE, 940, 180, 39, 27)
+        task = FakeClaimTask(frames=[
+            (None, []),
+            (None, []),
+            (None, []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_high], [], [], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [])
+        self.assertEqual([k for k, _ in task.steps], ["w", "w"])
+        self.assertFalse(any(k == "s" for k, _ in task.steps))
+        self.assertFalse(any("沙漏逼近恢复" in line for line in task.logs))
+        self.assertTrue(any("头顶" in line for line in task.logs))
+
+    def test_overhead_walk_limit_triggers_stalled_recovery(self):
+        # 头顶且无距离读数时连续前推 6 步仍无提示 -> 按受阻恢复（侧移+跳跃），不再盲转镜头
+        marker_high = B(CLAIM_MARKER_FEATURE, 940, 180, 39, 27)
+        empty_frames = [(None, []) for _ in range(7)]
+        tail = [
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ]
+        task = FakeClaimTask(frames=empty_frames + tail)
+        task.marker_frames = [[marker_high]] * 12
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertIn(("space", 0.12), task.keys)
+        self.assertTrue(any("跳跃翻越脱困" in line for line in task.logs))
+        self.assertTrue(any("overhead" in line for line in task.logs))
 
     def test_region_ocr_skips_distance_when_template_hits_without_need_distance(self):
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)

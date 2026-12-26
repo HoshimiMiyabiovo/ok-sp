@@ -203,7 +203,7 @@
 ## 自动战斗框架（仿 ok-ww，默认关闭）
 
 - 代码在 `tasks/combat/`：`character.py`（`BaseChar`/`CharType`/`SwitchPriority`，`TEAM_SIZE=4`）、
-  `char_registry.py` + `characters.py`（6 角色注册与头像模板识别）、`chars/`（6 个内置角色轴）、
+  `char_registry.py` + `characters.py`（8 角色注册与头像模板识别）、`chars/`（8 个内置角色轴）、
   `custom_team.py`（4 人队自定义队伍包）、`base_task.py`（`BaseCombatTask` 切人投票/切换执行/freeze 计时/
   读屏扩展点/`poll_flash()` 红黄闪光与提示音反应）、`auto_combat.py`（`AutoCombatTask(TriggerTask)` 主循环）、
   `hotkeys.py`（全局设置页「战斗按键」，兼容旧 `Combat Hotkey`）、`execute_prompt.py`（处决提示圆环校验）、
@@ -309,12 +309,26 @@
   （1 号侦探/2 号劳伦/3 号馨西亚二世/4 号法索；左下 UID/延迟已涂黑）标注 `char_firtho` bbox (278,858,34,38)、
   `char_cynthia_ii` bbox (198,962,42,40)；同帧 detective 0.930 / lorin 0.893，两个新模板自匹配 1.000；
   旧夹具 4 号槽位框内对 `char_firtho` 最高 0.493、3 号槽位框内对 `char_cynthia_ii` 最高 0.626（阈值 0.70 不误报）。
-  内置 6 个角色模板均已补齐。
+  截至 2026-12-20 内置 6 个角色模板均已补齐（2026-12-26 起为 8 名，见下一条）。
+  **2026-12-26 灰姑娘/库拉蒂头像模板与角色轴**：使用者实机 1080p 轮盘截图 `ok_templates/party_hud_cinderella.png`
+  （1918×1079，1 号灰姑娘/2 号考狄莱/3 号馨西亚二世/4 号库拉蒂；左下 UID/延迟已涂黑）标注 `char_cinderella`
+  bbox (174,774,48,52)、`char_gratia` bbox (278,858,36,38)，导出 `assets/templates/char_cinderella_1918x1079_174_774.png` /
+  `char_gratia_1918x1079_278_858.png`；源图自匹配 1.000，同帧 2 号位 `char_cordelia`、3 号位 `char_cynthia_ii`
+  仍命中，1 号位不误报侦探、4 号位不误报法索（阈值 0.70）；四槽位 `get_team_state()` 全中、当前位=1 号灰姑娘、
+  `load_chars()` 得 Cinderella/Cordelia/CynthiaII/Gratia。该队即公开攻略的「灰姑娘 + 考狄莱 + 馨西亚二世 +
+  库拉蒂」配置（主C + 破势压制 + 增伤聚怪 + 护盾生存）。独立视频战斗帧 `combat_flash_fire_negative_n8_10515.jpg`
+  跨槽位命中（1 号库拉蒂 0.870 / 4 号灰姑娘 0.845），720p 缩放与 3x3 模糊退化帧仍命中；其余旧夹具槽位框内
+  最高 0.494（`title_screen.png`）不误报。新增 `tasks/combat/chars/cinderella.py`（5★ 燃烧·直伤主C，Q 进淬火→E→
+  4 段普攻攒 120 热能→强化重击→烈焰灰烟追击→收尾二段 Q，严禁连按两次 Q）与 `tasks/combat/chars/gratia.py`
+  （5★ 凝结·生存护盾，E 套盾→Q 增伤→记 buff 交棒），内置角色增至 8 名。离线回归
+  `tests/test_launcher_page.py`（cinderella/gratia 5 项：源图命中/跨槽位/退化帧/旧夹具不误报/四槽位识别/UID 脱敏）
+  与 `tests/test_combat_chars.py`（27 项）。
   `char_registry.available_character_names(task)` 在头像匹配前按 `task.feature_exists` 过滤运行时未导出
   模板的已注册角色（当前内置角色已全部补齐，过滤保留给以后先注册后补裁的角色）：`FeatureSet` 对缺失
   特征会抛 `ValueError`，不过滤会让 `get_team_state()/load_chars()/seed_team_memory()` 整批匹配失败。
-- 内置角色轴在 `tasks/combat/chars/`（detective/lorin/afu/cordelia/cynthia_ii/firtho 共 6 名，按 docs 调研轴、有界循环；满弹药/6 格子弹计数/满能量条
-  读屏已定标，Detective 强化长按 E 只受能量条满门控（E 无 CD、长 E 不受子弹数量限制）；势能数值、电锯速度、甜度/蓬松、血清数、技能 CD、
+- 内置角色轴在 `tasks/combat/chars/`（detective/lorin/afu/cordelia/cynthia_ii/firtho/cinderella/gratia 共 8 名，按 docs 调研轴、有界循环；满弹药/6 格子弹计数/满能量条
+  读屏已定标，Detective 强化长按 E 只受能量条满门控（E 无 CD、长 E 不受子弹数量限制）；势能数值、电锯速度、甜度/蓬松、血清数、
+  灰姑娘淬火 12s/热能 120/烈焰灰烟 102、库拉蒂护盾/肌肉记忆、技能 CD、
   化解提示读屏仍未校准；处决提示读屏 `is_execute_prompt_visible()` 已接入 `action_available('execute')`
   门控——E/Q 按 Assumed Actions 盲发带冷却，F 仅识别到提示且冷却结束时按（不再盲发），化解只由闪光
   判定触发），离线测试
@@ -361,13 +375,44 @@
     0.79/0.77；全部现有夹具只有这 3 帧命中，力竭/交互 F/E 键帽/战斗/脱战/主世界/菜单/闪光帧全不命中；
     1280x720 与 3x3 模糊帧仍命中。离线测试 `tests/test_combat.py::ExecutePromptTest` +
      `tests/test_launcher_page.py` 6 项。
-  - **动作门控（2026-12-19 使用者要求「识别到处决提示才按 F / 取消 execute 盲发」）**：
+  - **动作门控（2026-12-19 使用者要求「识别到处决提示才按 F / 取消 execute 盲发」；2026-12-26 优先主 C 处决）**：
     `DEFAULT_ASSUMED_ACTIONS = "skill,ultimate"`；`_assumed_actions()` 丢弃 `execute`（旧配置残留
     execute 也不盲发）；`action_available('execute')` 需 `_action_cooldown_elapsed('execute')` 且
-    `is_execute_prompt_visible()` 为 True；`BaseChar.try_execute()` 随之为「识别到提示且冷却结束才按 F」；
-    `Assumed Action Cooldown`（0.5s）同样约束处决避免提示持续时连按；配置描述/角色轴文档同步更新。
+    `is_execute_prompt_visible()` 为 True；`BaseChar.try_execute()` / `execute()` 在非主 C 且队内存在
+    可切换的已知主 C 时不按 F，改为在 `perform()` / `combat_sleep()`（按 `EXECUTE_HANDOFF_POLL_INTERVAL=0.20s`
+    节流）抛 `ExecuteHandoffException` 中断剩余填充动作（`finally` 释放长按 E/鼠标左键）并立即 `switch_to_char`
+    切到主 C，由主 C 在 `perform()` 入口优先按 F 处决；若队内无主 C 或切主 C 失败被退避屏蔽，则由当前角色
+    兜底按 F 避免浪费窗口。`Assumed Action Cooldown`（0.5s）同样约束处决避免提示持续时连按；配置描述/角色轴文档同步更新。
     离线测试更新 `BlindActionTest`（默认 E/Q 盲发、execute 默认 False、旧配置 execute 忽略、提示可见才按 F
     且冷却不连按、四角色轴无提示不发 F/有提示发一次 F）。
+- **2026-12-26 视频取证：馨西亚二世空中 E 猫耳轮盘高亮区 QTE**（B 站 1080p 攻略 `BV1J4mXzHEhn` + `BV1N8C1zaEAP` 交叉验证）：
+  - 新增 `tasks/combat/cynthia_dial.py`（极坐标 180 档/2° 采样，单帧 <1ms）；脱敏夹具
+    `ok_templates/cynthia_dial_outside.jpg` / `cynthia_dial_inside.jpg` / `cynthia_dial_full.jpg`
+    （已涂黑右上水印与左下延迟/UID 区），标注导出 `cynthia_dial_e_key`（`1920x1080`, `[1186,625,28,29]`）。
+  - `BaseCombatTask.find_cynthia_dial_state()` 仅在小区域 `CYNTHIA_DIAL_KEY_SEARCH_RECT` 跑原匹配（禁多尺度兜底），
+    再校验外框环 + 轨道黄弧 + 白金指针（`POINTER_LEAD_BINS=3`，约 6°/36ms 顺时针提前量）；
+    `CynthiaII._perform_leaping_skill_qte()` 在指针进黄弧或满蓬松全环金光时直接 `send_action_key("skill")`
+    （绕开 0.5s 盲发冷却，改由 `DIAL_POST_PRESS_COOLDOWN=0.65s` 防爆炸动画连按），等待期间走 `combat_sleep`
+    不阻塞 30fps 红黄闪光与主 C 处决抢切，并保留合轴模式与 `mark_buff_with_verification`。
+- **2026-12-27 灰姑娘 Q「先验后按」防读屏滞后误按（review med 修复，勿改回先按后验/补按 Q）**：
+  - `BaseCombatTask.inspect_combat_hud(...)` / `get_hud_skill_ready` / `get_hud_ultimate_state` /
+    `is_cinderella_quenched` / `has_player_shield` 新增 `fresh=True`（先 `_grab_flash_frame()` 抓新帧再判读，
+    不复用 `task.frame` 旧缓存帧）；`hud_action_confirmed_used(action, initial_ult_state, frame=None)` 可按新帧确认。
+  - `BaseChar._press_action` 改为先验后按：发键前刷新新帧再判 `action_available` 与发键前状态；发键后每轮
+    先取新帧再确认。`AUTO_REPRESS_ACTIONS` 只含 `skill`：`skill` 读数仍就绪时每 `CONFIRM_PRESS_INTERVAL`（0.1s）
+    补按；`ultimate` 每次调用最多发一次键、绝不自动补按（Q 常是开关型：灰姑娘一段进淬火/二段退淬火，
+    读屏滞后时补按 = 提前退淬火/空开大），超时未确认返回 False，由下一次先验后按的调用重新决策；
+    `click_ultimate(time_out, expected_states=(...))` 发键前额外复核 fresh 读屏状态必须命中期望值（防决策到
+    发键之间状态跳变），不符直接不发键。
+  - `Cinderella.do_perform` 起手与收尾 Q 都先 `fresh=True` 读 Q 三态：起手仅 `ready` 按一段 Q；收尾仅
+    fresh 读屏仍为 `quenched` 才按二段 Q；`HUD Skill Readout` 开启但本帧无锚点（None）/读屏冷却中一律跳过
+    Q 不盲按；`HUD Skill Readout=False` 的盲发口径仍每段 Q 只按一次。
+  - 离线回归 `tests/test_combat.py::FlashRecoveryAndRetryTest`（`test_press_action_ultimate_quenched_transition_stops_immediately`
+    改为单次发键、`test_press_action_ultimate_never_represses_during_hud_lag`、
+    `test_press_action_ultimate_timeout_under_lag_returns_false_without_repress`、
+    `HudStateAndInterruptTest.test_synthetic_e_cd_shield_and_cinderella_quenched_detection` 的 fresh 读帧）
+    与 `tests/test_combat_chars.py`（`test_cinderella_hud_q_first_and_second_verified_before_press_under_lag` 等
+    6 项 + 盲发口径轮转）；Q 三态读屏的实机延迟/阈值仍待实机验收。
 - 实机校准顺序：确认 ACE 口径 → 截图定标战斗状态模板、队伍头像栏/当前角色高亮、技能 CD、
   切换槽（坐标用比例，1080p/2K 同一帧读数一致）→ 覆写 `BaseCombatTask` 读屏扩展点并注册角色
   → 写角色轴/自定义队伍包 → 最后在 GUI 启用。新页面/新判定先落 `ok_templates/` 夹具 + 回归。
@@ -640,6 +685,11 @@
 或 `OFFLINE_VERIFIED`。**2026-12-24 提权实机取证进展**（详见 `docs/validation.md`）：
 - **活动签到**（`signin.py`）：实机确认入口 `ESC → 城中大事 → 十四日推演`（08–14），点 08 格一次领完 08–11 四格
   （夹具 `signin_before/after.png`，`sign_rules` 支持 `allow_multi_ready=True`，校准常量在 `SIGNIN_CALIBRATED_DEFAULTS`，尚未并入默认配置）；
+  2026-12-26 新增 `Sign Entry Open Key`（按键入口，默认空；校准值 `f1`）：主世界按 F1 打开活动后先等签到页直接出现，
+  直达则不再点击入口；未直达先做左栏页签兜底（`Sign Panel Tab Texts` 校准值 `十四日推演,一四日推演`，
+  `Sign Panel Tab Rect`=`0,0.08,0.20,0.95`，只认区域内唯一命中、避免点右上同名标题，一次打开最多点一次，
+  点后等页面；左栏区域内的同名文字不再算签到页标题），仍不到再回退原 ESC → 城中大事 点击
+  （`tests/test_signin.py` 43 项离线通过 + 实机夹具 `signin_before/after` 左栏区域唯一命中回归，实机手跑待验）；
 - **漫游足迹礼盒**（`roam.py`）：实机领取 20 档（0→20），夹具 `roam_locked/ready/checked.png`，导出模板
   `roam_gift_ready`/`roam_gift_checked`（校准常量在 `ROAM_CALIBRATED_DEFAULTS`，尚未并入默认配置）；
 - **咖啡工坊**（`coffee_flow.py`）：导航 `城中动向 → 万能事务 → 咖啡工坊 → 快速移动 → [F] → 营业菜单` 实机跑通
@@ -697,6 +747,47 @@
   `test_vine_strategy.py`、`test_vine_rules.py`、`test_vine_flow.py`、`test_hotel.py`、`test_race.py`、
   `test_quest_flow.py`、`test_clues_flow.py`、`test_one_dragon_extended_20261221.py`、
   `test_launcher_entry_20261221.py`。全量离线 `.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -q`。
+
+## 2026-12-26 新增能力（均为 OFFLINE_VERIFIED，待实机验收）
+
+- **历练细节增强**：
+  - `tasks/training_dungeons.py` 补齐 5 分类共 **24 座副本**（新增行装整顿「异国的挑战」「骑士的决斗」、
+    重案回顾「告别与焚毁」，并新增 `all_dungeons()` / `dungeon_count()` / `fallback_dungeons()`）；
+  - `tasks/stamina.py` / `tasks/training_flow.py` / `tasks/ui_config.py` 新增未解锁传送点自动切换下一本
+    （地图无「快速移动」且连续 2 帧命中「追踪/未解锁/暂未解锁」→ `LockedWaypointError`，
+    `Auto Skip Locked Dungeon` / 中文 UI「未解锁自动换本」默认开，队列/培养目标同步跳过，全锁失败取证）；
+    培养目标跳过统一走 `StaminaFlowMixin._open_goal_entry_with_skips` / `_skip_goal_entry`
+    （排除材料键与副本地名 → `_training_return_to_main_world()` 有界 ESC 回主世界 → 才重新
+    `_open_training_tab()` 开下一项，最多 `MAX_GOAL_SKIPS=16` 次；`training_flow._run_cultivation_goal_session`
+    拆出配置/账本/精力核对/选目标/周本预检，不再各自复制跳过块）；
+  - `tasks/training_claim.py` / `tasks/stamina.py` 新增战后遇栏杆/花坛像素位移停滞检测 +
+    `W+Space` 跳跃翻越脱困（`Claim Unstuck Jump` 默认开，在后退与侧移后追加；`Approach Obstacle Unstuck` 默认关）。
+- **地图快速传送 & 实时视觉导航与宝箱标记（含手机无线副屏）**：
+  - `tasks/map_travel_rules.py` + `tasks/map_fast_travel.py`（`MapFastTravelTask`，注册于 `trigger_tasks`，
+    默认 `_enabled=False`）：大地图自动确认「快速移动」，拦截禁词与未解锁「追踪」；
+  - `tasks/nav/`（设计参考 MIT `666181/silver-palace-nav`，零新增 pip 依赖）+ `tasks/nav_task.py`
+    （`VisualNavTask`，只读零输入，注册于 `trigger_tasks`，默认 `_enabled=False`）+ `tools/start_nav.py`：
+    小地图环形掩膜边缘匹配 + 72-bin 视野朝向估计、1.6s 位置回溯宝箱自动标记（重叠/偏远保守 `confirm`）、
+    原子写 + 10 份滚动备份进度存储（Gucia JSON 互通、25 条可撤销且保护手动新编辑）、
+    标准库 `asyncio` HTTP + RFC 6455 WebSocket 服务端（默认仅 `127.0.0.1`，开启局域网后启用 Token + 6 位配对码与纯标准库 QR SVG）。
+- **红藤秘弈新策略**：
+  - `tasks/vine/informants.py` + `tasks/vine/cards.json` 补齐全部 **68 位情报商**声明式词条（修正 10 项 `knower` 标记、
+    补入 `博爱`/`宽容`/`群像`/`两面派`/`交易`），`tasks/vine/advise.py` 补全 `宽容` 4 张同族/连环、`群像` 全员人物传闻、
+    `众者之冠`/`三位之冠`/`奇巧之冠`/`公信之冠`/`高等教育`；
+  - `tasks/vine/strategy.py` 新增 `unseen()`（库拉蒂 `MMFF` 52 张牌组）与 `flush_plan()` 精确超几何组合期望追同族/升级，
+    接入 UI「库拉蒂主动弃牌追同族」与 CLI `tools/vine_advise.py --kurati-flush`；
+  - `tasks/vine/es_solver.py` 移植 MIT `Gloaming02/silverpalace-auto` 配对 Rollout 求解器与满槽换卡净价值评估
+    （`paid // 2` 退还 + 利息惩罚 + 核心成长卡保护），`ScarletGambitFlowTask` 在 `E_s 策略` `sub_configs` 下挂载「满槽自动卖知情者换卡」。
+- **新增测试**：`tests/test_training_enhancements.py`、`tests/test_map_fast_travel.py`、
+  `tests/test_visual_nav.py`、`tests/test_vine_new_strategies.py`。
+- **日常扩展模块与培养目标补齐（同日补充，均为 PLANNED/OFFLINE_VERIFIED，默认关闭、任务页隐藏、接入一条龙实验性日常多选）**：
+  - `tasks/game_base.py` 覆写受守卫的 `move`/`swipe`，新增 `build_l_drag_waypoints`、`interpolate_polyline_points` 与 `drag_path`（确保失焦/异常必释放鼠标键）；
+  - `tasks/telegraph_rules.py` + `tasks/telegraph.py`（`TelegraphFlowMixin` / `DailyTelegraphTask`）：每日发报 L 形拖拽 4 栏讯息并交付领奖，风险词拦截、讯息不足跳过、`ActionJournal` 回执核验；
+  - `tasks/partner_gift_rules.py` + `tasks/partner_gift.py`（`PartnerGiftFlowMixin` / `PartnerGiftTask`）：同谋赠礼，角色名归一 + 多时装头像匹配（`filter_available_portrait_specs` 防缺模板崩溃、冲突拒送）+ HSV 红心喜爱与金/紫/蓝/绿品质条检测，严禁点击购买/商行入口；**2026-12-26 随轮盘取证补齐灰姑娘/库拉蒂**：`PARTNER_ALIASES` 加「库拉蒂」「厄什栗→灰姑娘」，`PARTNER_PORTRAIT_SPECS` 的 default 头像覆盖全部 8 名内置角色（灰姑娘=`char_cinderella`、库拉蒂=`char_gratia`，均为 2026-12-26 实机轮盘导出切片），skin_1 时装槽位仍是占位、缺模板自动过滤；**赠礼页本身仍无实机取证**，这些头像在赠礼页能否命中、入口文案/网格比例是否照默认配置，都待实机校准；
+  - `tasks/bounty_rules.py` + `tasks/bounty.py`（`BountyFlowMixin` / `AutoBountyTask`）：自动悬赏，星级/分类/门槛/风险拦截，默认仅巡街清剿，遇证物提交/逻辑链页面安全中止；战斗完成只认通关回执（OCR 命中 `BOUNTY_COMPLETE_TEXTS`，或注入的 `_bounty_combat_runner` 显式返回 `completed`），`run_combat_round()` 返回/超时/关闭自动战斗都不计完成，超时与无法核验走 `_fail_with_evidence`（`bounty_combat_unverified`）失败取证；
+  - `tasks/training_goal.py` + `tasks/stamina.py` + `tasks/training_flow.py`：培养目标自动过滤不消耗体力途径（商店/合成/探索/委托等），并在 `_wait_goal_entry_arrival` 与 `StaminaTask.run()` 补齐未解锁传送点检测与自动换下一条目标；
+  - 新增测试：`tests/test_telegraph.py`、`tests/test_partner_gift.py`、`tests/test_bounty.py`。
+
 ## 变更记录
 
 改动行为/约定时在提交信息里写清「做了什么 / 为什么」。

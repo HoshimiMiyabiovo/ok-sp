@@ -21,7 +21,7 @@ from tasks.flow_modules import SignInFlowTask
 from tasks.framework.evidence import EvidenceLevel, ModuleStatus
 from tasks.framework.journal import PendingOperationError
 from tasks.sign_rules import DONE, READY, WAIT
-from tasks.signin import SignInTask
+from tasks.signin import SIGNIN_CALIBRATED_DEFAULTS, SignInTask
 
 
 def make_box(name, x, y, width=140, height=50):
@@ -235,17 +235,28 @@ class SignInTaskDefaultsTest(unittest.TestCase):
         self.assertEqual(task.name, "活动签到")
         self.assertFalse(task.visible)
         self.assertFalse(task.default_config["启用活动签到"])
+        self.assertEqual(task.default_config["Sign Entry Open Key"], "")
         self.assertEqual(task.default_config["Sign Entry Texts"], "")
         self.assertEqual(task.default_config["Sign Entry Point"], "")
+        self.assertEqual(task.default_config["Sign Panel Tab Texts"], "")
+        self.assertEqual(task.default_config["Sign Panel Tab Rect"], "0,0.08,0.20,0.95")
         self.assertEqual(task.default_config["Sign Done Text"], DONE)
         self.assertEqual(task.default_config["Sign Ready Text"], READY)
         self.assertEqual(task.default_config["Sign Wait Text"], WAIT)
         self.assertEqual(task.evidence, EvidenceLevel.OFFLINE_VERIFIED)
         self.assertLessEqual(self._columns(task.description), 34)
         self.assertTrue(str(task.page_unavailable_reason).strip())
-        for key in ("Sign Entry Texts", "Sign Entry Point", "Sign Cell Rects", "Sign Claim Point",
-                    "Sign Verify Timeout", "Sign Verify Poll Seconds", "Sign Entry Open Esc"):
+        for key in ("Sign Entry Open Key", "Sign Entry Texts", "Sign Entry Point", "Sign Cell Rects",
+                    "Sign Claim Point", "Sign Verify Timeout", "Sign Verify Poll Seconds",
+                    "Sign Entry Open Esc", "Sign Panel Tab Texts", "Sign Panel Tab Rect"):
             self.assertIn(key, task.config_description)
+
+    def test_calibrated_defaults_include_left_panel_tab_fallback(self):
+        self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Entry Open Key"], "f1")
+        self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Entry Open Esc"], True)
+        self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Entry Texts"], "城中大事")
+        self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Panel Tab Texts"], "十四日推演,一四日推演")
+        self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Panel Tab Rect"], "0,0.08,0.20,0.95")
 
     def test_rule_mapping_reuses_sign_rules(self):
         task = FakeSignInTask()
@@ -360,6 +371,18 @@ class SignInReadViewTest(unittest.TestCase):
                               ocr_provider=lambda: page_boxes((DONE, READY) + (WAIT,) * 5))
         self.assertEqual(task.decide(task.read_view()), "unknown")
 
+    def test_left_tab_same_title_does_not_make_other_activity_a_sign_page(self):
+        boxes = [make_box("十四日推演", 60, 300, 120, 40),
+                 make_box("拾星入夜", 880, 80, 160, 40),
+                 make_box("待领取", 1400, 500, 140, 50)]
+        task = FakeSignInTask(
+            config={"Sign Page Title Texts": "十四日推演,活动签到,开幕签到,签到"},
+            ocr_provider=lambda: boxes)
+        self.assertFalse(task._signin_is_page())
+        view = task.read_view()
+        self.assertEqual(view.page, "")
+        self.assertEqual(task.decide(view), "unknown")
+
 
 class SignInFlowTest(unittest.TestCase):
     def test_happy_path_clicks_unique_ready_cell_and_confirms_journal(self):
@@ -410,6 +433,11 @@ class SignInFlowTest(unittest.TestCase):
             ({"Sign Cell Rects": "0.1,0.1,0.2"}, "Sign Cell Rects"),
             ({"Sign Claim Point": "nope"}, "Sign Claim Point"),
             ({"Sign Ready Text": "已领取"}, "重复"),
+            ({"Sign Entry Open Key": "f13"}, "Sign Entry Open Key"),
+            ({"Sign Entry Open Key": "ctrl+f1"}, "Sign Entry Open Key"),
+            ({"Sign Panel Tab Rect": "0.1,0.2,0.3"}, "Sign Panel Tab Rect"),
+            ({"Sign Panel Tab Rect": "0.5,0.1,0.4,0.9"}, "Sign Panel Tab Rect"),
+            ({"Sign Panel Tab Rect": "0,0.08,0.20,1.2"}, "Sign Panel Tab Rect"),
         ]
         for overrides, marker in cases:
             with self.subTest(overrides=overrides):
@@ -481,6 +509,275 @@ class SignInFlowTest(unittest.TestCase):
         self.assertAlmostEqual(task.clicks[0].x + task.clicks[0].width / 2.0, 0.8, places=5)
         self.assertAlmostEqual(task.clicks[0].y + task.clicks[0].height / 2.0, 0.3, places=5)
 
+    def test_open_key_direct_page_skips_entry_click(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        phase = {"value": "main"}
+
+        def provider():
+            if phase["value"] == "main":
+                return entry_boxes()
+            return page_boxes(states if phase["value"] == "sign" else after)
+
+        def on_key(key):
+            if key == "f1" and phase["value"] == "main":
+                phase["value"] = "sign"
+
+        def on_click(box):
+            if box.name == "signin_claim" and phase["value"] == "sign":
+                phase["value"] = "claimed"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True, "Sign Entry Open Key": "f1",
+            "Sign Entry Texts": "", "Sign Entry Point": "",
+        }, ocr_provider=provider, on_click=on_click, on_key=on_key)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["f1"])
+        self.assertEqual([box.name for box in task.clicks], ["signin_claim"])
+        self.assertTrue(any("直接进入活动签到页" in line for line in task.logs))
+
+    def test_open_key_not_direct_falls_back_to_entry_click(self):
+        _state, provider, on_click = make_scene()
+        task = FakeSignInTask(config={"启用活动签到": True, "Sign Entry Open Key": "F1"},
+                              ocr_provider=provider, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys[0], "f1")
+        self.assertEqual([box.name for box in task.clicks], ["活动签到", "signin_claim"])
+        self.assertTrue(any("回退入口点击" in line for line in task.logs))
+
+    def test_open_key_without_fallback_fails_with_evidence(self):
+        task = FakeSignInTask(config={
+            "启用活动签到": True, "Sign Entry Open Key": "f1",
+            "Sign Entry Texts": "", "Sign Entry Point": "",
+        }, ocr_provider=lambda: [])
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.keys, ["f1"])
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.failures[-1][1], "signin_entry_not_found")
+        self.assertIn("F1", task.failures[-1][0])
+
+    def test_left_tab_fallback_clicks_only_inside_left_region_then_enters_page(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        state = {"phase": "main"}
+
+        def provider():
+            phase = state["phase"]
+            if phase == "main":
+                return entry_boxes()
+            if phase == "panel":
+                return [make_box("一四日推演", 60, 300, 120, 40),
+                        make_box("十四日推演", 1400, 80, 160, 40),
+                        make_box("拾星入夜", 60, 380, 120, 40)]
+            if phase == "sign":
+                return page_boxes(states)
+            return page_boxes(after)
+
+        def on_key(key):
+            if key == "f1" and state["phase"] == "main":
+                state["phase"] = "panel"
+
+        def on_click(box):
+            if box.name in ("十四日推演", "一四日推演"):
+                if (box.x + box.width / 2.0) / 1920.0 <= 0.20:
+                    state["phase"] = "sign"
+            elif box.name == "signin_claim" and state["phase"] == "sign":
+                state["phase"] = "claimed"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True,
+            "Sign Entry Open Key": "f1",
+            "Sign Entry Texts": "城中大事",
+            "Sign Panel Tab Texts": "十四日推演,一四日推演",
+            "Sign Panel Tab Rect": "0,0.08,0.20,0.95",
+        }, ocr_provider=provider, on_key=on_key, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["f1"], "左栏页签兜底成功时不应再按 ESC")
+        self.assertEqual([box.name for box in task.clicks], ["一四日推演", "signin_claim"])
+        self.assertAlmostEqual(task.clicks[0].x, 60, places=3,
+                               msg="必须点左栏区域内那一处，不是右上同名标题")
+        self.assertTrue(any("左栏页签" in line for line in task.logs))
+        self.assertEqual(task.failures, [])
+
+    def test_entry_fallback_panel_on_other_tab_clicks_left_tab_once(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        state = {"phase": "main"}
+
+        def provider():
+            phase = state["phase"]
+            if phase == "main":
+                return entry_boxes()
+            if phase == "panel_title_only":
+                return [make_box("十四日推演", 1400, 80, 160, 40),
+                        make_box("拾星入夜", 60, 300, 120, 40)]
+            if phase == "esc_menu":
+                return [make_box("城中大事", 1150, 280, 120, 36)]
+            if phase == "panel_tab":
+                return [make_box("十四日推演", 60, 300, 120, 40),
+                        make_box("十四日推演", 1400, 80, 160, 40)]
+            if phase == "sign":
+                return page_boxes(states)
+            return page_boxes(after)
+
+        def on_key(key):
+            if key == "f1" and state["phase"] == "main":
+                state["phase"] = "panel_title_only"
+            elif key == "esc" and state["phase"] == "panel_title_only":
+                state["phase"] = "esc_menu"
+
+        def on_click(box):
+            if box.name == "城中大事":
+                state["phase"] = "panel_tab"
+            elif box.name == "十四日推演":
+                state["phase"] = "sign"
+            elif box.name == "signin_claim":
+                state["phase"] = "claimed"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True,
+            "Sign Entry Open Key": "f1",
+            "Sign Entry Open Esc": True,
+            "Sign Entry Texts": "城中大事",
+            "Sign Panel Tab Texts": "十四日推演",
+            "Sign Panel Tab Rect": "0,0.08,0.20,0.95",
+        }, ocr_provider=provider, on_key=on_key, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["f1", "esc"])
+        self.assertEqual([box.name for box in task.clicks],
+                         ["城中大事", "十四日推演", "signin_claim"])
+        self.assertAlmostEqual(task.clicks[1].x, 60, places=3)
+
+    def test_right_side_same_name_title_is_never_clicked(self):
+        state = {"phase": "main"}
+
+        def provider():
+            if state["phase"] == "panel":
+                return [make_box("十四日推演", 1400, 80, 160, 40),
+                        make_box("拾星入夜", 60, 300, 120, 40)]
+            return []
+
+        def on_key(key):
+            if key == "f1":
+                state["phase"] = "panel"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True,
+            "Sign Entry Open Key": "f1",
+            "Sign Entry Texts": "",
+            "Sign Entry Point": "",
+            "Sign Panel Tab Texts": "十四日推演",
+        }, ocr_provider=provider, on_key=on_key)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.failures[-1][1], "signin_entry_not_found")
+
+    def test_other_activity_page_state_text_does_not_block_left_tab_fallback(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        phase = {"value": "main"}
+
+        def provider():
+            if phase["value"] == "main":
+                return entry_boxes()
+            if phase["value"] == "panel_other":
+                return [make_box("十四日推演", 60, 300, 120, 40),
+                        make_box("拾星入夜", 880, 80, 160, 40),
+                        make_box("待领取", 1400, 500, 140, 50)]
+            if phase["value"] == "sign":
+                return page_boxes(states)
+            return page_boxes(after)
+
+        def on_key(key):
+            if key == "f1" and phase["value"] == "main":
+                phase["value"] = "panel_other"
+
+        def on_click(box):
+            if box.name == "十四日推演":
+                phase["value"] = "sign"
+            elif box.name == "signin_claim":
+                phase["value"] = "claimed"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True,
+            "Sign Entry Open Key": "f1",
+            "Sign Entry Texts": "城中大事",
+            "Sign Page Title Texts": "十四日推演,活动签到,开幕签到,签到",
+            "Sign Panel Tab Texts": "十四日推演",
+            "Sign Panel Tab Rect": "0,0.08,0.20,0.95",
+        }, ocr_provider=provider, on_key=on_key, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["f1"])
+        self.assertEqual([box.name for box in task.clicks], ["十四日推演", "signin_claim"])
+
+    def test_ambiguous_left_tab_is_not_clicked(self):
+        state = {"phase": "main"}
+
+        def provider():
+            if state["phase"] == "panel":
+                return [make_box("十四日推演", 20, 300, 120, 40),
+                        make_box("十四日推演", 200, 300, 120, 40)]
+            return []
+
+        def on_key(key):
+            if key == "f1":
+                state["phase"] = "panel"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True,
+            "Sign Entry Open Key": "f1",
+            "Sign Entry Texts": "",
+            "Sign Entry Point": "",
+            "Sign Panel Tab Texts": "十四日推演",
+        }, ocr_provider=provider, on_key=on_key)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.clicks, [])
+        self.assertTrue(any("需唯一" in line for line in task.logs))
+        self.assertEqual(task.failures[-1][1], "signin_entry_not_found")
+
+    def test_panel_tab_is_clicked_at_most_once_per_open_flow(self):
+        state = {"phase": "main"}
+
+        def provider():
+            phase = state["phase"]
+            if phase in ("panel", "stuck", "panel_again"):
+                return [make_box("十四日推演", 60, 300, 120, 40)]
+            if phase == "esc_menu":
+                return [make_box("城中大事", 1150, 280, 120, 36)]
+            return []
+
+        def on_key(key):
+            if key == "f1" and state["phase"] == "main":
+                state["phase"] = "panel"
+            elif key == "esc" and state["phase"] == "stuck":
+                state["phase"] = "esc_menu"
+
+        def on_click(box):
+            if box.name == "十四日推演":
+                state["phase"] = "stuck"
+            elif box.name == "城中大事":
+                state["phase"] = "panel_again"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True,
+            "Sign Entry Open Key": "f1",
+            "Sign Entry Open Esc": True,
+            "Sign Entry Texts": "城中大事",
+            "Sign Panel Tab Texts": "十四日推演",
+        }, ocr_provider=provider, on_key=on_key, on_click=on_click)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual([box.name for box in task.clicks], ["十四日推演", "城中大事"])
+        self.assertEqual(task.failures[-1][1], "signin_page_failed")
+
     def test_all_done_skips_without_clicking(self):
         states = (DONE,) * 7
         _state, provider, on_click = make_scene(before_states=states, after_states=states)
@@ -497,8 +794,9 @@ class SignInFlowTest(unittest.TestCase):
         states = (READY, READY) + (WAIT,) * 5
         _state, provider, on_click = make_scene(before_states=states, after_states=states)
         journal = FakeJournal()
-        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
-                              journal=journal, on_click=on_click)
+        task = FakeSignInTask(
+            config={"启用活动签到": True, "Sign Multi Ready": False},
+            ocr_provider=provider, journal=journal, on_click=on_click)
         result = run_task(task)
         self.assertEqual(result.status, ModuleStatus.UNCONFIRMED)
         self.assertTrue(result.returned_home)
@@ -604,6 +902,26 @@ class SignInFlowTest(unittest.TestCase):
         task = FakeSignInTask(ocr_provider=lambda: page_boxes((DONE, READY) + (WAIT,) * 5))
         task._executor.frame = None
         self.assertIsNone(task.read_view())
+
+    def test_multi_ready_provides_first_ready_claim_point_and_verifies(self):
+        before = (READY, READY, READY, READY, WAIT, WAIT, WAIT)
+        after = (DONE, DONE, DONE, DONE, WAIT, WAIT, WAIT)
+        state, provider, on_click = make_scene(before_states=before, after_states=after)
+        task = FakeSignInTask(
+            config={"启用活动签到": True, "Sign Multi Ready": True},
+            ocr_provider=provider,
+            on_click=on_click,
+        )
+        state["phase"] = "sign"
+        view = task.read_view()
+        self.assertIsNotNone(view)
+        self.assertEqual(view.states, before)
+        self.assertIsNotNone(view.claim_point)
+        state["phase"] = "main"
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(result.actions, 1)
+        self.assertEqual(result.verified_actions, 1)
 
 
 if __name__ == "__main__":

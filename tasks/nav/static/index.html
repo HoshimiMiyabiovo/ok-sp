@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+  <meta name="theme-color" content="#101217"/>
+  <link rel="manifest" href="/manifest.webmanifest"/>
+  <link rel="stylesheet" href="/app.css"/>
+  <title>白银之城 · 实时视觉导航副屏</title>
+</head>
+<body>
+  <div id="app">
+    <canvas id="mapCanvas"></canvas>
+
+    <button id="fab" class="fab" title="展开/收起导航面板">⌖</button>
+
+    <aside id="panel" class="panel">
+      <div class="panel-header">
+        <span class="title">实时视觉导航</span>
+        <span id="statusBadge" class="badge idle">待机</span>
+        <button id="collapseBtn" class="icon-btn" title="收起">—</button>
+      </div>
+      <div class="metrics">
+        <div>坐标：<span id="coordText">--</span></div>
+        <div>朝向：<span id="headingText">--</span></div>
+        <div>已清：<span id="progressText">0 / 0</span></div>
+      </div>
+      <div class="controls">
+        <button id="centerBtn">回中</button>
+        <button id="batchBtn">框选批清</button>
+        <button id="undoBtn">撤销</button>
+        <button id="pairBtn">手机配对</button>
+      </div>
+      <div class="section-title">附近未清 Top 5</div>
+      <ul id="nearbyList" class="nearby-list">
+        <li class="empty">暂无定位数据</li>
+      </ul>
+    </aside>
+
+    <div id="toast" class="toast hidden">
+      <span id="toastText"></span>
+      <button id="toastUndoBtn">撤销</button>
+    </div>
+
+    <div id="confirmBox" class="confirm-box hidden">
+      <div id="confirmText"></div>
+      <div class="confirm-actions">
+        <button id="confirmOkBtn" class="primary">确认已清</button>
+        <button id="confirmDismissBtn">忽略</button>
+      </div>
+    </div>
+
+    <div id="qrModal" class="modal hidden">
+      <div class="modal-card">
+        <div class="panel-header">
+          <span class="title">手机 / 平板无线副屏</span>
+          <button id="closeQrBtn" class="icon-btn">×</button>
+        </div>
+        <img id="qrImg" src="" alt="配对二维码"/>
+        <div id="pairInfo" class="pair-info"></div>
+      </div>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -6,6 +6,8 @@
 - cordelia.py   Cordelia   考狄莱     4★ 燃烧·直伤压制（坏学生）
 - cynthia_ii.py CynthiaII  馨西亚二世 5★ 纯化·战技辅助（朔那家族千金）
 - firtho.py     Firtho     法索       4★ 辐射·生存治疗（斜角诊所医生）
+- cinderella.py Cinderella 灰姑娘     5★ 燃烧·直伤主C（厄什栗 / Ashley）
+- gratia.py     Gratia     库拉蒂     5★ 凝结·生存治疗/护盾（女王的恩宠）
 
 输出轴按 docs/silver_palace_combat_rotations.md 整理，只使用 BaseChar 的动作封装；
 侦探满弹药/6 格子弹计数（is_player_ammo_full / get_player_ammo_count）与满能量条（is_player_energy_full）

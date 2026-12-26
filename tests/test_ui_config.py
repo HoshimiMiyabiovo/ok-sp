@@ -73,9 +73,14 @@ class VisibleTaskSettingsContractTest(unittest.TestCase):
             "AutoCombatTask",
             "QuestFlowTask",
             "CluesFlowTask",
+            "MapFastTravelTask",
+            "VisualNavTask",
             "CoffeeWorkshopFlowTask",
             "ScarletGambitFlowTask",
             "HilbertHotelFlowTask",
+            "DailyTelegraphTask",
+            "PartnerGiftTask",
+            "AutoBountyTask",
         ]
         forbidden_desc_tokens = (".json", "Mixin", "PLANNED", "ActionJournal", "offline")
         for cls_name in checked:
@@ -139,6 +144,16 @@ class VisibleTaskSettingsContractTest(unittest.TestCase):
         self.assertIn("多副本队列", keys_weekly)
         self.assertIn("结算直接再来一次", keys_weekly)
 
+        stamina.config["历练分类"] = "培养目标"
+        stamina.config["高级选项"] = False
+        fields_goal = build_config_fields(
+            stamina.config, stamina.config_description, stamina.config_type, stamina.default_config)
+        keys_goal = [f["key"] for f in fields_goal]
+        self.assertIn("培养目标材料范围", keys_goal)
+        self.assertNotIn("日常筹备副本", keys_goal)
+        self.assertNotIn("重案回顾副本", keys_goal)
+        self.assertLessEqual(len(keys_goal), 9)
+
     def test_auto_combat_audio_sub_config_hides_when_flash_disabled(self):
         tasks = load_all_tasks()
         combat = tasks["AutoCombatTask"]
@@ -192,6 +207,13 @@ class MasterSlaveConfigBridgeTest(unittest.TestCase):
         self.assertEqual(stamina_overlay["Training Stamina Budget"], 180)
         self.assertEqual(stamina_overlay["Training Reserve Stamina"], 30)
         self.assertFalse(stamina_overlay["Fight In Dungeon"])
+        self.assertFalse(stamina_overlay["Training Follow Goal"])
+
+        stamina.config["历练分类"] = "培养目标"
+        stamina.config["培养目标材料范围"] = "跳过周本"
+        goal_overlay, _ = one_dragon._stamina_combat_overlays()
+        self.assertTrue(goal_overlay["Training Follow Goal"])
+        self.assertEqual(goal_overlay["Training Goal Scope"], "skip_weekly")
 
         self.assertFalse(combat_overlay["Use Ultimate"])
         self.assertFalse(combat_overlay["React to Flash"])
@@ -208,7 +230,10 @@ class MasterSlaveConfigBridgeTest(unittest.TestCase):
         coffee.config["营业模式"] = "峰值营业"
         coffee.config["结算处理"] = "领取奖励"
         coffee.config["领奖行程预算"] = 40
+        coffee.config["空闲行程防溢出上限"] = 240
         vine.config["打牌策略"] = "E_s 策略"
+        vine.config["满槽自动卖知情者换卡"] = True
+        vine.config["库拉蒂主动弃牌追同族"] = True
         vine.config["领取奖励"] = True
         vine.config["最多领取份数"] = 4
         hotel.config["关卡"] = "摩登时代"
@@ -224,9 +249,12 @@ class MasterSlaveConfigBridgeTest(unittest.TestCase):
         self.assertEqual(c["Coffee Mode"], "peak")
         self.assertEqual(c["Coffee Claim Mode"], "claim")
         self.assertEqual(c["Coffee Claim Budget"], 40)
+        self.assertEqual(c["Coffee Overflow Threshold"], 240)
 
         v = one_dragon._vine_overlay()
         self.assertEqual(v["Strategy"], "e_s")
+        self.assertTrue(v["Allow Sell Knower"])
+        self.assertTrue(v["Kurati Flush"])
         self.assertTrue(v["Claim Rewards"])
         self.assertEqual(v["Max Claim Count"], 4)
 
@@ -235,6 +263,49 @@ class MasterSlaveConfigBridgeTest(unittest.TestCase):
         self.assertEqual(h["Hotel Difficulty"], "IV")
         self.assertTrue(h["Hotel Claim Incentive"])
         self.assertEqual(h["Hotel Incentive Budget"], 120)
+
+    def test_one_dragon_reads_new_daily_extension_subtask_configs(self):
+        tasks = load_all_tasks()
+        one_dragon = tasks["OneDragonTask"]
+        telegraph = tasks["DailyTelegraphTask"]
+        gift = tasks["PartnerGiftTask"]
+        bounty = tasks["AutoBountyTask"]
+        combat = tasks["AutoCombatTask"]
+
+        telegraph.config["L形拖拽方向"] = "纵向优先"
+        telegraph.config["交付后自动领奖"] = False
+        telegraph.config["单栏拖拽重试次数"] = 3
+
+        gift.config["目标角色"] = "劳伦,灰姑娘"
+        gift.config["礼物筛选策略"] = "红心优先"
+        gift.config["品质偏好"] = "金色优先"
+        gift.config["每人每日赠送次数"] = 2
+
+        bounty.config["允许悬赏类型"] = "巡街与讨伐"
+        bounty.config["最高接取星级"] = 4
+        bounty.config["最多完成轮数"] = 5
+        combat.config["单轮最长战斗（秒）"] = 180
+
+        one_dragon._executor = SimpleNamespace(
+            onetime_tasks=[one_dragon, telegraph, gift, bounty],
+            trigger_tasks=[combat],
+        )
+        t = one_dragon._telegraph_overlay()
+        self.assertEqual(t["Telegraph Drag Mode"], "vertical_first")
+        self.assertFalse(t["Telegraph Auto Claim"])
+        self.assertEqual(t["Telegraph Drag Retries"], 3)
+
+        g = one_dragon._partner_gift_overlay()
+        self.assertEqual(g["Gift Target Partners"], "劳伦,灰姑娘")
+        self.assertEqual(g["Gift Policy"], "favorite_first")
+        self.assertEqual(g["Gift Rarity Mode"], "gold_first")
+        self.assertEqual(g["Gift Max Per Partner"], 2)
+
+        b, c = one_dragon._bounty_overlays()
+        self.assertEqual(b["Bounty Category Mode"], "patrol_and_boss")
+        self.assertEqual(b["Bounty Max Stars"], 4)
+        self.assertEqual(b["Bounty Max Rounds"], 5)
+        self.assertEqual(c["Max Combat Seconds"], 180)
 
 
 class ConfigMigrationTest(unittest.TestCase):

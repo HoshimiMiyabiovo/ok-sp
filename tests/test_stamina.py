@@ -339,5 +339,42 @@ class RunTest(unittest.TestCase):
         self.assertTrue(any("实战锻炼" in line for line in task.logs))
 
 
+class TrainingReturnToMainWorldTest(unittest.TestCase):
+    def test_prefers_host_return_helper(self):
+        task = FakeStamina()
+        task._return_to_main_world = mock.Mock()
+        with mock.patch.object(task, "send_key") as send:
+            task._training_return_to_main_world()
+        task._return_to_main_world.assert_called_once()
+        send.assert_not_called()
+
+    def test_escapes_until_main_world(self):
+        task = FakeStamina()
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_main_world", side_effect=[False, True]), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "send_key") as send, \
+                mock.patch.object(task, "_wait_main_world", return_value=True), \
+                mock.patch.object(task, "_ui_timeout", return_value=1):
+            task._training_return_to_main_world()
+        send.assert_called_once_with("esc", after_sleep=1.5)
+
+    def test_fails_with_evidence_when_never_main_world(self):
+        task = FakeStamina()
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_main_world", return_value=False), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "send_key") as send, \
+                mock.patch.object(task, "_wait_main_world", return_value=False), \
+                mock.patch.object(task, "_ui_timeout", return_value=1), \
+                mock.patch.object(task, "screenshot") as shot, \
+                mock.patch.object(task, "ocr"):
+            with self.assertRaises(TaskDisabledException) as ctx:
+                task._training_return_to_main_world()
+        self.assertIn("回到主世界", str(ctx.exception))
+        self.assertEqual(send.call_count, 3)
+        shot.assert_called_once_with("training_return_world_failed")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

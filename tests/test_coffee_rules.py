@@ -639,6 +639,25 @@ class CoffeeRulesTest(unittest.TestCase):
             cups_attempted=5, cups_failed=1, cups_redone=2, orders_completed_ocr=4)
         self.assertEqual(stats_ocr["cups_succeeded"], 4)
 
+    def test_overflow_threshold_and_fullwidth_balance_parse(self):
+        self.assertEqual(rules.COFFEE_DEFAULT_CONFIG["Coffee Overflow Threshold"], 0)
+        self.assertIn("Coffee Overflow Threshold", rules.COFFEE_CONFIG_DESCRIPTION)
+        self.assertEqual(rules.parse_balance_points(["空闲行程 240／300"]), 240)
+        self.assertEqual(rules.normalize_overflow_threshold(0), 0)
+        self.assertEqual(rules.normalize_overflow_threshold(-10), 0)
+        self.assertEqual(rules.normalize_overflow_threshold(999), 300)
+        self.assertEqual(rules.normalize_overflow_threshold("240"), 240)
+        self.assertEqual(rules.normalize_overflow_threshold(True), 0)
+        self.assertEqual(rules.normalize_overflow_threshold("bad"), 0)
+
+        self.assertEqual(rules.should_skip_by_overflow(100, 0), (False, ""))
+        self.assertEqual(rules.should_skip_by_overflow(None, 0), (False, ""))
+        self.assertEqual(rules.should_skip_by_overflow(None, 240), (False, "balance_unreadable"))
+        self.assertEqual(rules.should_skip_by_overflow(200, 240), (True, "balance_within_threshold"))
+        self.assertEqual(rules.should_skip_by_overflow(240, 240), (True, "balance_within_threshold"))
+        self.assertEqual(rules.should_skip_by_overflow(241, 240), (False, ""))
+        self.assertEqual(rules.should_skip_by_overflow(300, 240), (False, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

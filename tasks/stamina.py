@@ -24,7 +24,7 @@ import time
 from ok import TaskDisabledException
 from ok.util.process import is_admin
 
-from tasks import training_dungeons, training_plan, training_rules
+from tasks import training_dungeons, training_goal, training_plan, training_rules
 from tasks.daily import TODO_PAGE_TEXTS
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
 from tasks.task_ui import apply_task_ui
@@ -43,7 +43,20 @@ TRAINING_CARD_TEXTS = ("实战锻炼", "动机分析", "资金筹集")
 TRAINING_DUNGEON_TEXT = "实战锻炼"
 GO_TEXT = "前往"
 QUICK_MOVE_TEXT = "快速移动"
+LOCKED_WAYPOINT_TEXTS = ("追踪", "未解锁", "暂未解锁")
 OPEN_PROMPT_TEXT = "开启历练"
+MAX_GOAL_SKIPS = 16
+GOAL_SKIP_LIMIT_TEXT = "跳过不可用培养目标次数达到上限"
+
+
+class LockedWaypointError(Exception):
+    """目标副本传送点未解锁（地图页无「快速移动」，只见「追踪/未解锁」）。"""
+
+    def __init__(self, category, dungeon, reason=""):
+        self.category = str(category or "")
+        self.dungeon = str(dungeon or "")
+        self.reason = str(reason or f"副本「{self.dungeon}」传送点未解锁")
+        super().__init__(self.reason)
 ENTER_DUNGEON_TEXT = "进入历练"
 DIALOG_MARKER_TEXTS = ("敌方情报", "进入历练")
 COMBAT_MARKER_TEXT = "击败所有敌人"
@@ -87,6 +100,8 @@ TRAINING_FLOW_DEFAULT_CONFIG = {
     "Weekly Cancel Text": WEEKLY_CANCEL_TEXT,
     "Weekly Exit Text": WEEKLY_EXIT_TEXT,
     "Weekly Complete Text": WEEKLY_COMPLETE_TEXT,
+    "Auto Skip Locked Dungeon": True,
+    "Approach Obstacle Unstuck": False,
 }
 
 TRAINING_FLOW_CONFIG_DESCRIPTION = {
@@ -108,6 +123,8 @@ TRAINING_FLOW_CONFIG_DESCRIPTION = {
     "Weekly Cancel Text": "周本次数已满确认弹窗「取消」按钮文案（默认「取消」，只读确认，PLANNED）",
     "Weekly Exit Text": "周本无奖励试炼结束后退出副本的按钮/菜单文案（默认「退出战斗」，PLANNED）",
     "Weekly Complete Text": "周本战斗完成 HUD 文案（默认「历练完成」，参考实现文案，PLANNED）",
+    "Auto Skip Locked Dungeon": "传送点未解锁（地图仅显示「追踪/未解锁」）时是否自动切换同分类下一座副本（默认 True）",
+    "Approach Obstacle Unstuck": "靠近沙漏前进/后退仍无「开启历练」提示时是否执行侧移+跳跃脱困（默认 False）",
 }
 
 STAMINA_DEFAULT_CONFIG = {
@@ -195,10 +212,67 @@ class StaminaFlowMixin:
         return str(value).strip()
 
     def _training_category_name(self):
+        active = str(getattr(self, "_active_training_category", "") or "").strip()
+        if active:
+            return active
         return training_plan.config_category(getattr(self, "config", None))
 
     def _training_dungeon_name(self):
+        active = str(getattr(self, "_active_training_dungeon", "") or "").strip()
+        if active:
+            return active
         return training_plan.config_dungeon(getattr(self, "config", None))
+
+    def _set_active_training_target(self, category=None, dungeon=None):
+        self._active_training_category = str(category or "").strip() or None
+        self._active_training_dungeon = str(dungeon or "").strip() or None
+
+    def _clear_active_training_target(self):
+        self._active_training_category = None
+        self._active_training_dungeon = None
+
+    def _training_return_to_main_world(self):
+        """收尾/跳过目标后回主世界：优先复用宿主 _return_to_main_world，否则有界 ESC + 确认。"""
+        helper = getattr(self, "_return_to_main_world", None)
+        if callable(helper):
+            helper()
+            return
+        self._foreground_frame()
+        if self._is_main_world():
+            return
+        for attempt in range(1, 4):
+            self._ensure_foreground()
+            self.log_info("历练：按 ESC 返回主世界（%d/3）" % attempt)
+            self.send_key("esc", after_sleep=ESC_SETTLE_SEC)
+            if self._wait_main_world(max(1, self._ui_timeout())):
+                self.log_info("已确认回到主世界")
+                return
+        self._fail_with_evidence(
+            "历练结束/跳过不可用目标后未能确认回到主世界",
+            "training_return_world_failed")
+
+    def _skip_goal_entry(self, excluded_keys, skip_state, key=None, dungeon=None, log_message=""):
+        """排除一个不可用培养目标项并回主世界；返回 True 表示达到跳过上限。
+
+        跳过未解锁传送点/不可用目标后，下一轮会重新 `_open_training_tab()`（从主世界
+        ESC → 待办事项 → 历练）；停在分类页/地图页直接再按 ESC 会进错页面，所以这里统一
+        先确认回到主世界，调用方不需要再各自处理。
+        """
+        if log_message:
+            self.log_info(log_message)
+        if key:
+            excluded_keys.add(key)
+        if dungeon:
+            excluded_keys.add(dungeon)
+        skip_state["count"] = int(skip_state.get("count") or 0) + 1
+        self._training_return_to_main_world()
+        return skip_state["count"] >= MAX_GOAL_SKIPS
+
+    def _training_follow_goal(self):
+        return training_goal.config_follow_goal(getattr(self, "config", None))
+
+    def _training_goal_scope(self):
+        return training_goal.config_goal_scope(getattr(self, "config", None))
 
     def _training_is_weekly(self):
         return training_dungeons.is_weekly(self._training_category_name())
@@ -283,6 +357,197 @@ class StaminaFlowMixin:
         return bool(self._find_boxes(dungeon)) and any(
             self._find_boxes(name) for name in names)
 
+    def _goal_frame_size(self):
+        frame = getattr(self, "frame", None)
+        if frame is None or getattr(frame, "ndim", 0) < 2:
+            return None
+        height, width = frame.shape[:2]
+        if width <= 0 or height <= 0:
+            return None
+        return width, height
+
+    def _read_goal_overview(self):
+        self._foreground_frame()
+        boxes = list(self.ocr(log=False) or [])
+        size = self._goal_frame_size()
+        empty_texts = training_goal.parse_text_list(
+            self._training_config_text(
+                training_goal.CONFIG_GOAL_EMPTY_TEXTS,
+                ",".join(training_goal.GOAL_EMPTY_TEXTS)),
+            training_goal.GOAL_EMPTY_TEXTS,
+        )
+        completed_texts = training_goal.parse_text_list(
+            self._training_config_text(
+                training_goal.CONFIG_GOAL_COMPLETED_TEXTS,
+                ",".join(training_goal.GOAL_COMPLETED_TEXTS)),
+            training_goal.GOAL_COMPLETED_TEXTS,
+        )
+        left_ratio = self._cfg_float(
+            training_goal.CONFIG_GOAL_LEFT_RATIO,
+            training_goal.DEFAULT_GOAL_LEFT_RATIO)
+        top_ratio = self._cfg_float(
+            training_goal.CONFIG_GOAL_TOP_RATIO,
+            training_goal.DEFAULT_GOAL_TOP_RATIO)
+        return training_goal.parse_goal_overview(
+            boxes,
+            size,
+            go_text=GO_TEXT,
+            empty_texts=empty_texts,
+            completed_texts=completed_texts,
+            left_ratio=left_ratio,
+            top_ratio=top_ratio,
+        )
+
+    def _select_goal_tab(self, timeout=None):
+        self._foreground_frame()
+        boxes = self._find_boxes(training_goal.GOAL_TAB_TEXT)
+        if not boxes:
+            self._fail_with_evidence(
+                f"历练页未识别到「{training_goal.GOAL_TAB_TEXT}」页签",
+                "stamina_goal_tab_missing")
+        item = min(boxes, key=lambda b: b.y)
+        self.log_info(f"选择「{training_goal.GOAL_TAB_TEXT}」页签: {item.name} {item}")
+        self._ensure_foreground()
+        self.click(item, after_sleep=ESC_SETTLE_SEC)
+        deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
+        overview = None
+        while True:
+            overview = self._read_goal_overview()
+            if overview.state != "unreadable":
+                return overview
+            if time.time() >= deadline:
+                self._fail_with_evidence(
+                    f"「{training_goal.GOAL_TAB_TEXT}」总览页无法识别：{overview.reason}",
+                    "stamina_goal_overview_unreadable")
+            self._safe_sleep(0.8)
+
+    @staticmethod
+    def _same_box_position(box_a, box_b, tol=20.0):
+        if box_a is None or box_b is None:
+            return False
+        ax = float(box_a.x) + float(box_a.width) / 2.0
+        ay = float(box_a.y) + float(box_a.height) / 2.0
+        bx = float(box_b.x) + float(box_b.width) / 2.0
+        by = float(box_b.y) + float(box_b.height) / 2.0
+        return abs(ax - bx) <= tol and abs(ay - by) <= tol
+
+    def _resolve_dungeon_from_dialog(self):
+        self._foreground_frame()
+        boxes = list(self.ocr(log=False) or [])
+        texts = [self._training_box_text(b) for b in boxes]
+        parsed = training_rules.parse_difficulty_title(texts)
+        category = str(getattr(self, "_active_training_category", "") or "").strip()
+        dungeon = str(getattr(self, "_active_training_dungeon", "") or "").strip()
+        if parsed is not None:
+            name, _ = parsed
+            inferred_cat = training_dungeons.category_of(name)
+            if inferred_cat:
+                category, dungeon = inferred_cat, name
+            elif not dungeon:
+                dungeon = name
+        if not category or not dungeon:
+            inf_cat, inf_dungeon, _ = training_goal.infer_dungeon_from_texts(texts)
+            if not category and inf_cat:
+                category = inf_cat
+            if not dungeon and inf_dungeon:
+                dungeon = inf_dungeon
+        if category or dungeon:
+            self._set_active_training_target(category or None, dungeon or None)
+        return category, dungeon
+
+    def _open_goal_entry(self, entry):
+        progress = f"{entry.owned}/{entry.needed}" if entry.owned is not None and entry.needed is not None else "进度未知"
+        self.log_info(
+            f"培养目标：选择「{entry.label}」（进度 {progress}，推断={entry.category or '未知'}/{entry.dungeon or '未知'}）")
+        if entry.category or entry.dungeon:
+            self._set_active_training_target(entry.category or None, entry.dungeon or None)
+            self._training_goal_dynamic_target = not bool(entry.dungeon)
+        else:
+            self._clear_active_training_target()
+            self._training_goal_dynamic_target = True
+        self._ensure_foreground()
+        self.click(entry.go_box, after_sleep=ESC_SETTLE_SEC)
+        self._training_detail_open = False
+        result = self._wait_goal_entry_arrival(entry)
+        self.log_info(f"培养目标：跳转落地={result}（当前目标={self._training_category_name()}/{self._training_dungeon_name()}）")
+        return result
+
+    def _wait_goal_entry_arrival(self, entry, timeout=None):
+        deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
+        quick_move_clicked = False
+        secondary_go_clicked = False
+        locked_hits = 0
+        while True:
+            self._foreground_frame()
+            if self._is_dungeon_dialog():
+                self._resolve_dungeon_from_dialog()
+                self._training_detail_open = True
+                return "detail"
+            quick_buttons = self._find_boxes(QUICK_MOVE_TEXT)
+            if not quick_move_clicked and quick_buttons:
+                button = max(quick_buttons, key=lambda b: b.y)
+                self.log_info(f"培养目标：进入副本详情地图页，点击「{QUICK_MOVE_TEXT}」: {button}")
+                self._ensure_foreground()
+                self.click(button, after_sleep=ESC_SETTLE_SEC)
+                quick_move_clicked = True
+                locked_hits = 0
+                deadline = time.time() + self._ui_timeout()
+                continue
+            if self._at_entrance():
+                return "entrance"
+            if not quick_move_clicked and not quick_buttons and self._is_waypoint_locked():
+                locked_hits += 1
+                if locked_hits >= 2:
+                    self._handle_locked_waypoint(entry.category, entry.dungeon or entry.label)
+            else:
+                locked_hits = 0
+            if not secondary_go_clicked and not quick_buttons and entry.dungeon:
+                cards = self._find_boxes(entry.dungeon)
+                if cards:
+                    card = min(cards, key=lambda b: b.y)
+                    card_go = self._find_card_go_button(card)
+                    if card_go is not None and not self._same_box_position(card_go, entry.go_box):
+                        self.log_info(f"培养目标：跳转后识别到「{entry.dungeon}」卡片，点击「{GO_TEXT}」: {card_go}")
+                        self._ensure_foreground()
+                        self.click(card_go, after_sleep=ESC_SETTLE_SEC)
+                        secondary_go_clicked = True
+                        locked_hits = 0
+                        deadline = time.time() + self._ui_timeout()
+                        continue
+            if time.time() >= deadline:
+                self._fail_with_evidence(
+                    f"培养目标：点击「{entry.label}」的「{GO_TEXT}」后未到达详情页、地图页或传送点",
+                    "stamina_goal_arrive_failed")
+            self._safe_sleep(0.8)
+
+    def _open_goal_entry_with_skips(self, select_entry, excluded_keys, skip_state, after_open_tab=None):
+        """从培养目标总览选并打开一个可用条目；未解锁传送点自动排除并回主世界重选。
+
+        `select_entry(overview) -> (entry, reason)` 负责挑选本轮要打开的条目（调用方可在
+        总览页内自行排除周本/预算不足项）；`after_open_tab()` 在每次进入历练页签后调用
+        （历练增强路线用来读取/核对场景精力）。返回 `(entry, overview, reason)`；
+        `entry` 非 None 表示入口已打开，否则 `reason` 为停止原因，跳过次数达到
+        `MAX_GOAL_SKIPS` 时为 `GOAL_SKIP_LIMIT_TEXT`。
+        """
+        while True:
+            self._training_detail_open = False
+            self._open_training_tab()
+            if callable(after_open_tab):
+                after_open_tab()
+            overview = self._select_goal_tab()
+            if overview.state in ("empty", "completed", "unreadable"):
+                return None, overview, overview.reason
+            entry, reason = select_entry(overview)
+            if entry is None:
+                return None, overview, reason
+            try:
+                self._open_goal_entry(entry)
+                return entry, overview, ""
+            except LockedWaypointError as exc:
+                log_message = f"培养目标：跳过未解锁传送点「{entry.label}」（{exc.reason}）"
+                if self._skip_goal_entry(excluded_keys, skip_state, entry.key, entry.dungeon, log_message):
+                    return None, overview, GOAL_SKIP_LIMIT_TEXT
+
     # ---------------- 关卡「前往」→ 传送点 ----------------
 
     def _open_dungeon_entry(self):
@@ -307,25 +572,103 @@ class StaminaFlowMixin:
             if self._wait_weekly_entry():
                 self.log_info("已到达重案回顾入口/详情页")
                 return
+            if getattr(self, "_last_entrance_status", None) == "locked":
+                self._handle_locked_waypoint(self._training_category_name(), dungeon)
             self._fail_with_evidence(
                 f"点「{GO_TEXT}」后未进入重案回顾详情页或传送点"
                 f"（未确认「{ENTER_DUNGEON_TEXT}」详情与地图「{QUICK_MOVE_TEXT}」）",
                 "stamina_arrive_failed")
         if not self._wait_at_entrance():
+            if getattr(self, "_last_entrance_status", None) == "locked":
+                self._handle_locked_waypoint(self._training_category_name(), dungeon)
             self._fail_with_evidence(
                 f"点「{GO_TEXT}」后未到达副本传送点"
                 f"（地图页「{QUICK_MOVE_TEXT}」与主世界传送点均未确认）",
                 "stamina_arrive_failed")
         self.log_info("已到达副本传送点")
 
+    def _auto_skip_locked_enabled(self):
+        return self._cfg_bool("Auto Skip Locked Dungeon", True)
+
+    def _is_waypoint_locked(self, boxes=None):
+        """地图页存在「追踪/未解锁」且无「快速移动」、不在主世界/详情页时判定未解锁。"""
+        if self._at_entrance() or self._is_dungeon_dialog():
+            return False
+        if self._find_boxes(QUICK_MOVE_TEXT):
+            return False
+        if boxes is None:
+            try:
+                for marker in LOCKED_WAYPOINT_TEXTS:
+                    if self._find_boxes_containing(marker):
+                        return True
+            except AttributeError:
+                return False
+            return False
+        texts = [self._training_box_text(b) for b in boxes]
+        if any(QUICK_MOVE_TEXT in t for t in texts):
+            return False
+        return any(marker in t for t in texts for marker in LOCKED_WAYPOINT_TEXTS)
+
+    def _dismiss_locked_map_to_training(self):
+        """从传送点未解锁的地图页按 ESC 退回历练分类页。"""
+        category = self._training_category_name()
+        for _ in range(3):
+            self._foreground_frame()
+            if self._training_cards_visible(category) or self._is_training_page():
+                return True
+            self._ensure_foreground()
+            self.send_key("esc", after_sleep=ESC_SETTLE_SEC)
+        return self._is_training_page() or self._training_cards_visible(category)
+
+    def _handle_locked_waypoint(self, category, dungeon):
+        reason = f"副本「{dungeon}」传送点未解锁（地图页未出现「{QUICK_MOVE_TEXT}」）"
+        if not self._auto_skip_locked_enabled():
+            self._fail_with_evidence(reason, "stamina_waypoint_locked")
+        self.log_info(f"{reason}，退回历练列表准备切换下一本")
+        self._dismiss_locked_map_to_training()
+        raise LockedWaypointError(category, dungeon, reason)
+
+    def _open_dungeon_entry_with_fallback(self, candidates=None):
+        """打开目标副本入口；传送点未解锁且开启自动换本时切换同分类下一本。"""
+        category = self._training_category_name()
+        current = self._training_dungeon_name()
+        if candidates is None:
+            if self._auto_skip_locked_enabled():
+                ordered = [current, *training_dungeons.fallback_dungeons(category, current)]
+            else:
+                ordered = [current]
+        else:
+            ordered = list(candidates)
+        last_error = None
+        for idx, dungeon in enumerate(ordered):
+            if idx > 0:
+                self.log_info(f"未解锁自动换本：{category} → 尝试下一本「{dungeon}」")
+                self._set_active_training_target(category, dungeon)
+                if not self._training_cards_visible(category):
+                    self._select_training_category()
+            try:
+                self._open_dungeon_entry()
+                return dungeon
+            except LockedWaypointError as exc:
+                last_error = exc
+                if not self._auto_skip_locked_enabled():
+                    self._fail_with_evidence(exc.reason, "stamina_waypoint_locked")
+        self._fail_with_evidence(
+            f"分类「{category}」下所有候选副本传送点均未解锁（已尝试：{'、'.join(ordered)}）"
+            + (f"；最后原因：{last_error.reason}" if last_error else ""),
+            "stamina_all_waypoints_locked")
+
     def _wait_weekly_entry(self, timeout=None):
         """重案回顾「前往」后等待直接打开详情页或到达传送点；失败返回 False。"""
+        self._last_entrance_status = "timeout"
         deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
         quick_move_clicked = False
+        locked_hits = 0
         while True:
             self._foreground_frame()
             if self._is_dungeon_dialog():
                 self._training_detail_open = True
+                self._last_entrance_status = "arrived"
                 self.log_info("重案回顾「前往」直接打开详情/难度页")
                 return True
             if not quick_move_clicked:
@@ -336,8 +679,17 @@ class StaminaFlowMixin:
                     self._ensure_foreground()
                     self.click(button, after_sleep=ESC_SETTLE_SEC)
                     quick_move_clicked = True
+                    locked_hits = 0
                     deadline = time.time() + self._ui_timeout()
+                elif self._is_waypoint_locked():
+                    locked_hits += 1
+                    if locked_hits >= 2:
+                        self._last_entrance_status = "locked"
+                        return False
+                else:
+                    locked_hits = 0
             if self._at_entrance():
+                self._last_entrance_status = "arrived"
                 return True
             if time.time() >= deadline:
                 return False
@@ -350,9 +702,11 @@ class StaminaFlowMixin:
             return None
         return min(below, key=lambda b: abs((b.x + b.width / 2) - card_cx))
 
-    def _wait_at_entrance(self, timeout=None):
+    def _wait_at_entrance_status(self, timeout=None):
+        """等待到达传送点：返回 'arrived' / 'locked' / 'timeout'。"""
         deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)
         quick_move_clicked = False
+        locked_hits = 0
         while True:
             self._foreground_frame()
             if not quick_move_clicked:
@@ -363,15 +717,39 @@ class StaminaFlowMixin:
                     self._ensure_foreground()
                     self.click(button, after_sleep=ESC_SETTLE_SEC)
                     quick_move_clicked = True
+                    locked_hits = 0
                     deadline = time.time() + self._ui_timeout()
+                elif self._is_waypoint_locked():
+                    locked_hits += 1
+                    if locked_hits >= 2:
+                        self._last_entrance_status = "locked"
+                        return "locked"
+                else:
+                    locked_hits = 0
             if self._at_entrance():
-                return True
+                self._last_entrance_status = "arrived"
+                return "arrived"
             if time.time() >= deadline:
-                return False
+                self._last_entrance_status = "timeout"
+                return "timeout"
             self._safe_sleep(0.8)
+
+    def _wait_at_entrance(self, timeout=None):
+        return self._wait_at_entrance_status(timeout=timeout) == "arrived"
 
     def _at_entrance(self):
         if not self._is_main_world():
+            return False
+        if (getattr(self, "_training_goal_dynamic_target", False)
+                and not getattr(self, "_active_training_dungeon", None)):
+            if self._find_boxes(OPEN_PROMPT_TEXT):
+                return True
+            for cat in training_dungeons.CATEGORY_ORDER:
+                if self._find_boxes(cat):
+                    return True
+                for name in training_dungeons.dungeon_names(cat):
+                    if self._find_boxes(name):
+                        return True
             return False
         return bool(self._find_boxes(self._training_dungeon_name())
                     or self._find_boxes(self._training_category_name()))
@@ -395,9 +773,27 @@ class StaminaFlowMixin:
         if self._prompt_visible():
             self.log_info(f"走到沙漏边缘识别到「{OPEN_PROMPT_TEXT}」交互提示")
             return
+        if self._cfg_bool("Approach Obstacle Unstuck", False):
+            for strafe in ("d", "a"):
+                self._step_key(strafe, step)
+                self._jump_forward_obstacle(0.45)
+                if self._prompt_visible():
+                    self.log_info(f"侧移 {strafe.upper()} + 跳跃脱困后识别到「{OPEN_PROMPT_TEXT}」交互提示")
+                    return
         self._fail_with_evidence(
             f"前进 {max_steps} 步 + 后退 {max_steps} 步仍未识别到「{OPEN_PROMPT_TEXT}」交互提示",
             "stamina_open_prompt_failed")
+
+    def _jump_forward_obstacle(self, walk_sec=0.45):
+        """遇低矮栏杆/花坛时前推 + 跳跃翻越（经过输入守卫，finally 确保松开 W）。"""
+        self._ensure_foreground()
+        self.send_key_down("w")
+        try:
+            self.send_key("space", after_sleep=0.12)
+            self._safe_sleep(max(0.05, float(walk_sec)))
+        finally:
+            self.send_key_up("w")
+        self._safe_sleep(APPROACH_SETTLE_SEC)
 
     def _step_key(self, key, seconds):
         self._ensure_foreground()
@@ -438,8 +834,16 @@ class StaminaFlowMixin:
             self._safe_sleep(1)
 
     def _is_dungeon_dialog(self):
-        return (all(self._find_boxes(text) for text in self._training_dialog_markers())
-                and bool(self._find_boxes_containing(self._training_dungeon_name())))
+        if not all(self._find_boxes(text) for text in self._training_dialog_markers()):
+            return False
+        if (getattr(self, "_training_goal_dynamic_target", False)
+                and not getattr(self, "_active_training_dungeon", None)):
+            texts = [self._training_box_text(box) for box in (self.ocr(log=False) or [])]
+            if training_rules.parse_difficulty_title(texts) is not None:
+                return True
+            _, inf_dungeon, _ = training_goal.infer_dungeon_from_texts(texts)
+            return bool(inf_dungeon)
+        return bool(self._find_boxes_containing(self._training_dungeon_name()))
 
     # ---------------- 难度选择（PLANNED：需实机取证标题/选项坐标） ----------------
 
@@ -646,6 +1050,7 @@ class StaminaFlowMixin:
 
 STAMINA_UI_DEFAULT_CONFIG = {
     "历练分类": "日常筹备",
+    "培养目标材料范围": "全部材料",
     "日常筹备副本": "实战锻炼",
     "潜质探索副本": "燃烧实验",
     "行装整顿副本": "狼王的狩猎",
@@ -660,10 +1065,12 @@ STAMINA_UI_DEFAULT_CONFIG = {
     "高级选项": False,
     "多副本队列": "",
     "结算直接再来一次": False,
+    "未解锁自动换本": True,
 }
 
 STAMINA_UI_CONFIG_DESCRIPTION = {
-    "历练分类": "选择要刷的历练大类，下方会自动显示对应分类的副本列表",
+    "历练分类": "选择要刷的历练大类，或选择「培养目标」自动跟随当前目标刷材料",
+    "培养目标材料范围": "选择「培养目标」时限定刷取的材料分类，或按全部材料自动循环",
     "日常筹备副本": "日常筹备分类下要刷的副本（单场 30 精力）",
     "潜质探索副本": "潜质探索分类下要刷的副本（单场 30 精力）",
     "行装整顿副本": "行装整顿分类下要刷的副本（单场 30 精力）",
@@ -678,13 +1085,21 @@ STAMINA_UI_CONFIG_DESCRIPTION = {
     "高级选项": "展开多副本队列与原地续战等进阶设置",
     "多副本队列": "按顺序刷多个副本，如「实战锻炼x2;动机分析x1」，留空则只刷上方单个副本",
     "结算直接再来一次": "领奖结算页直接点「再来一次」继续挑战（未实机校准，默认关闭）",
+    "未解锁自动换本": "目标副本传送点未解锁时自动切换同分类下一座已解锁副本",
 }
 
 STAMINA_UI_CONFIG_TYPE = {
     "历练分类": {
         "type": "drop_down",
-        "options": list(training_dungeons.CATEGORY_ORDER),
-        "sub_configs": dict(TRAINING_CATEGORY_DUNGEON_KEYS),
+        "options": [training_goal.GOAL_TAB_TEXT, *training_dungeons.CATEGORY_ORDER],
+        "sub_configs": {
+            training_goal.GOAL_TAB_TEXT: ["培养目标材料范围"],
+            **TRAINING_CATEGORY_DUNGEON_KEYS,
+        },
+    },
+    "培养目标材料范围": {
+        "type": "drop_down",
+        "options": list(training_goal.GOAL_SCOPE_LABELS),
     },
     **{
         key: {
@@ -707,7 +1122,7 @@ STAMINA_UI_CONFIG_TYPE = {
     "预留精力": {"min": 0, "max": 240, "step": 10},
     "高级选项": {
         "sub_configs": {
-            True: ["多副本队列", "结算直接再来一次"],
+            True: ["多副本队列", "结算直接再来一次", "未解锁自动换本"],
         },
     },
 }
@@ -739,12 +1154,62 @@ class StaminaTask(StaminaFlowMixin, GameTaskBase):
             self._assert_claim_journal_clear()
             self._attach_game()
             self._ensure_main_world("清体力", "stamina_not_main_world")
+            if self._training_follow_goal():
+                self._enter_goal_dungeon_from_goal_tab()
+                return
             self._open_training_tab()
             self._select_training_category()
-            self._open_dungeon_entry()
+            self._open_dungeon_entry_with_fallback()
             self._approach_open_prompt()
             self._press_open_prompt()
             self._enter_dungeon()
             self.log_info(
                 "已进入历练副本「%s」（清体力只负责开启副本；战斗/回主世界请用一条龙）"
                 % self._training_dungeon_name())
+
+    def _enter_goal_dungeon_from_goal_tab(self):
+        """清体力单跑：按培养目标总览选可用条目并进入副本（未解锁自动换下一个）。"""
+        excluded_keys = set()
+        skip_state = {"count": 0}
+        mult_mode = training_plan.normalize_multiplier(
+            self.config.get("Training Multiplier", "single"))[0] or "single"
+        skip_non_stamina = self._cfg_bool(
+            training_goal.CONFIG_GOAL_SKIP_NON_STAMINA, True)
+        scope = self._training_goal_scope()
+
+        def select_entry(overview):
+            return training_goal.select_goal_entry(
+                overview,
+                scope=scope,
+                multiplier_mode=mult_mode,
+                skip_non_stamina=skip_non_stamina,
+                excluded_keys=excluded_keys,
+            )
+
+        try:
+            entry, overview, reason = self._open_goal_entry_with_skips(
+                select_entry, excluded_keys, skip_state)
+            if entry is None:
+                if overview is not None and overview.state in ("empty", "completed"):
+                    self.log_info(f"培养目标：{overview.reason}，跳过开启副本")
+                    return
+                if reason == GOAL_SKIP_LIMIT_TEXT:
+                    self._fail_with_evidence(
+                        "培养目标：跳过未解锁传送点次数达到上限",
+                        "stamina_all_goal_waypoints_locked")
+                if skip_state["count"] > 0:
+                    self._fail_with_evidence(
+                        f"培养目标：所有候选副本传送点均未解锁或不可用（{reason}）",
+                        "stamina_all_goal_waypoints_locked")
+                self.log_info(f"培养目标：{reason}，跳过开启副本")
+                return
+            self._approach_open_prompt()
+            self._press_open_prompt()
+            self._resolve_dungeon_from_dialog()
+            self._enter_dungeon()
+            self.log_info(
+                "已进入培养目标历练副本「%s」（清体力只负责开启副本；战斗/回主世界请用一条龙）"
+                % self._training_dungeon_name())
+        finally:
+            self._clear_active_training_target()
+            self._training_goal_dynamic_target = False

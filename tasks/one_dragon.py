@@ -46,6 +46,7 @@ from ok import TaskDisabledException
 from ok.util.process import is_admin
 
 from tasks.active_boost import ActiveBoostFlowMixin
+from tasks.bounty import AutoBountyTask, BountyFlowMixin
 from tasks.coffee_flow import CoffeeFlowMixin, CoffeeWorkshopFlowTask
 from tasks.combat.auto_combat import AutoCombatTask
 from tasks.combat.base_task import BaseCombatTask
@@ -56,22 +57,27 @@ from tasks.estate import EstateFlowMixin
 from tasks.hotel import HilbertHotelFlowTask, HotelFlowMixin
 from tasks.mail import MailClaimMixin
 from tasks.mall import MallFlowMixin
+from tasks.partner_gift import PartnerGiftFlowMixin, PartnerGiftTask
 from tasks.resilience import ResilienceMixin
-from tasks.roam import RoamGiftFlowMixin
-from tasks.signin import SignInFlowMixin
+from tasks.roam import ROAM_CALIBRATED_DEFAULTS, RoamGiftFlowMixin, RoamGiftTask
+from tasks.signin import SIGNIN_CALIBRATED_DEFAULTS, SignInFlowMixin, SignInTask
 from tasks.stage_plan import StagePlanFlowMixin
 from tasks.stamina import StaminaFlowMixin, StaminaTask
 from tasks.task_ui import apply_task_ui
+from tasks.telegraph import DailyTelegraphTask, TelegraphFlowMixin
 from tasks.training_claim import TrainingClaimFlowMixin
 from tasks.training_flow import TrainingFlowMixin
 from tasks.ui_config import (
+    bounty_config_to_runtime,
     cfg_bool,
     coffee_config_to_runtime,
     combat_config_to_runtime,
     hotel_config_to_runtime,
     lookup_registered_task,
     merged_task_config,
+    partner_gift_config_to_runtime,
     stamina_config_to_runtime,
+    telegraph_config_to_runtime,
     vine_config_to_runtime,
 )
 from tasks.vine_flow import ScarletGambitFlowTask, VineFlowMixin
@@ -91,6 +97,9 @@ EXPERIMENTAL_DAILY_OPTIONS = [
     "活动签到",
     "一键派遣",
     "阶段计划",
+    "每日发报",
+    "同谋赠礼",
+    "自动悬赏",
     "补活跃",
 ]
 EXPERIMENTAL_ACTIVITY_OPTIONS = [
@@ -135,7 +144,8 @@ ONEDRAGON_CONFIG_TYPE = {
 
 class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlowMixin,
                     ActiveBoostFlowMixin, TodoDailyFlowMixin, RoamGiftFlowMixin, SignInFlowMixin,
-                    StagePlanFlowMixin, StaminaFlowMixin, MailClaimMixin, TrainingClaimFlowMixin,
+                    StagePlanFlowMixin, TelegraphFlowMixin, PartnerGiftFlowMixin, BountyFlowMixin,
+                    StaminaFlowMixin, MailClaimMixin, TrainingClaimFlowMixin,
                     TrainingFlowMixin, DetectivePassFlowMixin, CoffeeFlowMixin, VineFlowMixin,
                     HotelFlowMixin, BaseCombatTask):
     """一条龙：商城月度检测 → 日常（待办/邮箱/城市地产等）→ 历练清体力（进本+自动战斗+领奖）→ 侦探行令 → 可选实验性活动 → 收尾确认。"""
@@ -184,6 +194,18 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             return {}
         return converter(getattr(sub, "config", None) or {})
 
+    def _subtask_raw_overlay(self, task_class) -> dict:
+        sub = lookup_registered_task(self, task_class)
+        if sub is None:
+            return {}
+        cfg = getattr(sub, "config", None) or {}
+        if not isinstance(cfg, dict):
+            return {}
+        return {
+            key: value for key, value in cfg.items()
+            if value is not None and (not isinstance(value, str) or value.strip() != "")
+        }
+
     def _stamina_combat_overlays(self):
         return (
             self._subtask_runtime_overlay(StaminaTask, stamina_config_to_runtime),
@@ -199,6 +221,18 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
     def _hotel_overlays(self):
         return (
             self._subtask_runtime_overlay(HilbertHotelFlowTask, hotel_config_to_runtime),
+            self._subtask_runtime_overlay(AutoCombatTask, combat_config_to_runtime),
+        )
+
+    def _telegraph_overlay(self):
+        return self._subtask_runtime_overlay(DailyTelegraphTask, telegraph_config_to_runtime)
+
+    def _partner_gift_overlay(self):
+        return self._subtask_runtime_overlay(PartnerGiftTask, partner_gift_config_to_runtime)
+
+    def _bounty_overlays(self):
+        return (
+            self._subtask_runtime_overlay(AutoBountyTask, bounty_config_to_runtime),
             self._subtask_runtime_overlay(AutoCombatTask, combat_config_to_runtime),
         )
 
@@ -219,6 +253,7 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             "Claim Coffee Reward": True,
             "Coffee Claim Cost": 0,  # 0 = 按峰值营业默认 10 点
             "Coffee Claim Budget": max(0, leisure_points),
+            "Coffee Overflow Threshold": 0,
             "Coffee Leave At Settlement": False,
         }
         saved = {key: self.config.get(key, None) for key in overrides}
@@ -269,17 +304,23 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             summary.append(f"待办领取 {self._todo_claimed} 项")
         if self._experimental_enabled("实验性日常项目", "漫游足迹礼盒", "Run Roam Gifts"):
             self.log_info("一条龙：开始城中漫游足迹礼盒（最高亮档，20/40/60/80/100）")
-            roam_result = self._step_resilient(
-                "漫游足迹礼盒", lambda: self.run_roam_flow(respect_enable_flag=False))
+            with merged_task_config(
+                self, ROAM_CALIBRATED_DEFAULTS, self._subtask_raw_overlay(RoamGiftTask)
+            ):
+                roam_result = self._step_resilient(
+                    "漫游足迹礼盒", lambda: self.run_roam_flow(respect_enable_flag=False))
             summary.append(f"漫游足迹礼盒 {getattr(roam_result, 'note', roam_result)}")
         if self._step_enabled("邮箱领取", "Claim Mail", True):
             self.log_info("一条龙：开始邮箱领取（ESC → 邮件图标 →「领取全部」）")
             self._step_resilient("邮箱领取", self._claim_mail_rewards)
             summary.append("邮箱领取完成")
         if self._experimental_enabled("实验性日常项目", "活动签到", "Run Sign In"):
-            self.log_info("一条龙：开始活动签到（7 格唯一待领取）")
-            sign_result = self._step_resilient(
-                "活动签到", lambda: self.run_signin_flow(respect_enable_flag=False))
+            self.log_info("一条龙：开始活动签到（7 格待领取）")
+            with merged_task_config(
+                self, SIGNIN_CALIBRATED_DEFAULTS, self._subtask_raw_overlay(SignInTask)
+            ):
+                sign_result = self._step_resilient(
+                    "活动签到", lambda: self.run_signin_flow(respect_enable_flag=False))
             summary.append(f"活动签到 {getattr(sign_result, 'note', sign_result)}")
         if self._step_enabled("城市地产收益", "Run Estate", True):
             self.log_info("一条龙：开始城市地产收益（ESC → 地产 → 可领则点标签）")
@@ -293,6 +334,16 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             self.log_info("一条龙：开始阶段计划奖励（只领最左可领）")
             stage_result = self._step_resilient("阶段计划", self._claim_stage_plan)
             summary.append(f"阶段计划 {stage_result}")
+        if self._experimental_enabled("实验性日常项目", "每日发报", "Run Daily Telegraph"):
+            self.log_info("一条龙：开始每日发报（L形拖拽 4 栏讯息并交付领奖）")
+            with merged_task_config(self, self._telegraph_overlay(), {"Run Daily Telegraph": True}):
+                telegraph_result = self._step_resilient("每日发报", self._run_daily_telegraph)
+            summary.append(f"每日发报 {telegraph_result}")
+        if self._experimental_enabled("实验性日常项目", "同谋赠礼", "Run Partner Gift"):
+            self.log_info("一条龙：开始同谋赠礼（识别红心喜爱与品质条，严禁付费购买）")
+            with merged_task_config(self, self._partner_gift_overlay(), {"Run Partner Gift": True}):
+                gift_result = self._step_resilient("同谋赠礼", self._run_partner_gift)
+            summary.append(f"同谋赠礼 {gift_result}")
         if self._step_enabled("历练清体力", "Run Stamina", True):
             with merged_task_config(self, *self._stamina_combat_overlays()):
                 if self._is_legacy_training_config():
@@ -324,6 +375,11 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
                             summary.append(self._training_summary(max(1, rounds)))
                     else:
                         summary.append("历练会话已执行")
+        if self._experimental_enabled("实验性日常项目", "自动悬赏", "Run Auto Bounty"):
+            self.log_info("一条龙：开始自动悬赏（默认仅巡街清剿，证物界面安全中止）")
+            with merged_task_config(self, *self._bounty_overlays(), {"Run Auto Bounty": True}):
+                bounty_result = self._step_resilient("自动悬赏", self._run_auto_bounty)
+            summary.append(f"自动悬赏 {bounty_result}")
         if self._experimental_enabled("实验性日常项目", "补活跃", "Run Active Boost"):
             self.log_info("一条龙：开始补活跃（活跃<100 且精力消耗<150 时，峰值咖啡/绿色消耗品）")
             with merged_task_config(self, self._coffee_overlay()):

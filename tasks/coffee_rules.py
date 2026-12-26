@@ -139,6 +139,7 @@ DEFAULT_COFFEE_MODE = MODE_DAILY
 DEFAULT_MAX_ROUNDS = 1
 DEFAULT_CLAIM_BUDGET = 0
 DEFAULT_CLAIM_COST = 0  # 0 = 按模式默认（日常 20 / 峰值 10）
+DEFAULT_OVERFLOW_THRESHOLD = 0  # 0 = 不启用空闲行程防溢出跳过
 DEFAULT_START_TIMEOUT = 60
 DEFAULT_NAV_TIMEOUT = 12
 DEFAULT_ARRIVAL_TIMEOUT = 40
@@ -159,6 +160,7 @@ COFFEE_DEFAULT_CONFIG = {
     "Claim Coffee Reward": False,
     "Coffee Claim Budget": DEFAULT_CLAIM_BUDGET,
     "Coffee Claim Cost": DEFAULT_CLAIM_COST,
+    "Coffee Overflow Threshold": DEFAULT_OVERFLOW_THRESHOLD,
     "Coffee Start Timeout": DEFAULT_START_TIMEOUT,
     "Coffee Nav Timeout": DEFAULT_NAV_TIMEOUT,
     "Coffee Arrival Timeout": DEFAULT_ARRIVAL_TIMEOUT,
@@ -204,6 +206,9 @@ COFFEE_CONFIG_DESCRIPTION = {
         "领取奖励的空闲行程预算上限（默认 0 = 不领奖）；开启 Claim Coffee Reward 且预算足够才开局领奖，"
         "用完即停"),
     "Coffee Claim Cost": "每局领取消耗的空闲行程点数（0=按模式默认：日常 20 / 峰值 10）",
+    "Coffee Overflow Threshold": (
+        "空闲行程防溢出保留上限（0=不启用防溢出跳过；1~300：仅当空闲行程余额超过该上限时才执行/继续营业，"
+        "余额 <= 上限时直接跳过并回大世界）"),
     "Coffee Start Timeout": "点「开始制作」后等待进入制作画面（识别到 step1~step4）的秒数（默认 60）",
     "Coffee Nav Timeout": "导航途中每一步页面切换（ESC 菜单/城中动向/万能事务/工坊地图/营业菜单）"
                          "的等待秒数（默认 12）",
@@ -411,7 +416,7 @@ def parse_balance_points(texts):
 
     readings = set()
     for item in texts or ():
-        text = normalize_text(item)
+        text = normalize_text(item).replace("／", "/")
         for match in re.finditer(r"(?<!\d)(\d{1,3})/(\d{1,3})(?!\d)", text):
             current, denominator = int(match.group(1)), int(match.group(2))
             if denominator == BALANCE_DENOMINATOR and current <= denominator:
@@ -419,6 +424,35 @@ def parse_balance_points(texts):
     if len(readings) != 1:
         return None
     return readings.pop()
+
+
+def normalize_overflow_threshold(value):
+    """归一化空闲行程防溢出保留上限（0..300；bool/非法返回 0=不启用）。"""
+
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(BALANCE_DENOMINATOR, number))
+
+
+def should_skip_by_overflow(balance, threshold):
+    """空闲行程防溢出跳过判定：返回 (should_skip, reason)。"""
+
+    limit = normalize_overflow_threshold(threshold)
+    if limit <= 0:
+        return False, ""
+    if balance is None or isinstance(balance, bool):
+        return False, "balance_unreadable"
+    try:
+        current = int(balance)
+    except (TypeError, ValueError):
+        return False, "balance_unreadable"
+    if current <= limit:
+        return True, "balance_within_threshold"
+    return False, ""
 
 
 def claim_allowed(budget, spent, cost, balance=None):

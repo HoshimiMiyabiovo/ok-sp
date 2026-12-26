@@ -50,6 +50,12 @@ from tasks.combat.execute_prompt import (  # noqa: E402
     execute_prompt_ring_present,
 )
 from tasks.combat.ammo_state import count_bullets  # noqa: E402
+from tasks.combat.hud_state import (  # noqa: E402
+    ULTIMATE_STATE_COOLDOWN,
+    ULTIMATE_STATE_QUENCHED,
+    ULTIMATE_STATE_READY,
+    inspect_combat_hud,
+)
 
 FIXTURE_DIR = ROOT / "ok_templates"
 
@@ -297,7 +303,7 @@ class DefaultsTest(unittest.TestCase):
         self.assertFalse(task.default_config["_enabled"])
         # 配置直接带 _enabled=true 启动（不走 disable()）时 run() 也必须能读到该标志
         self.assertFalse(task._reset_combat_on_run)
-        for key in ("释放终结技（大招）", "红黄闪光化解/闪避", "闪光提示音辅助",
+        for key in ("释放终结技（大招）", "合轴模式", "红黄闪光化解/闪避", "闪光提示音辅助",
                     "战前战后切治疗", "单轮最长战斗（秒）"):
             self.assertIn(key, task.default_config)
             self.assertIn(key, task.config_description)
@@ -305,10 +311,12 @@ class DefaultsTest(unittest.TestCase):
             if not key.startswith("_"):
                 self.assertIn(key, task.config_description, f"{key} 缺少 config_description")
         self.assertTrue(task.default_config["释放终结技（大招）"])
+        self.assertTrue(task.default_config["合轴模式"])
         self.assertTrue(task.default_config["红黄闪光化解/闪避"])
         self.assertTrue(task.default_config["闪光提示音辅助"])
         self.assertFalse(task.default_config["战前战后切治疗"])
         self.assertEqual(task.default_config["单轮最长战斗（秒）"], 600)
+        self.assertTrue(DEFAULT_COMBAT_CONFIG["Quickswap Mode"])
         # 底层特征名/阈值保留在 DEFAULT_COMBAT_CONFIG 常量中，不暴露在 GUI 面板
         self.assertEqual(DEFAULT_COMBAT_CONFIG["Combat Exit Frames"], 12)
         self.assertEqual(DEFAULT_COMBAT_CONFIG["Assumed Actions"], "skill,ultimate")
@@ -1898,6 +1906,529 @@ class ExecutePromptTest(unittest.TestCase):
         with mock.patch.object(task, "find_feature") as find_feature:
             self.assertFalse(task.is_execute_prompt_visible(frame=frame))
             find_feature.assert_not_called()
+
+
+class QuickswapPrimitiveTest(unittest.TestCase):
+    """合轴框架原语：按住左键切人（不发重试单击、finally 必松键）、队友查找与微切往返。"""
+
+    def test_heavy_attack_and_switch_holds_mouse_across_switch_without_retry_click(self):
+        task = FakeCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=0
+        )
+        ok = main.heavy_attack_and_switch(
+            hold_before_switch=0.01,
+            hold_after_switch=0.01,
+            fallback_hold=0.01,
+            target=sub,
+        )
+        self.assertTrue(ok)
+        self.assertTrue(sub.is_current_char)
+        self.assertFalse(main.is_current_char)
+        self.assertEqual(task.clicks, [], "按住左键切人期间不得调用 click() 提前打断左键按住状态")
+        self.assertEqual(
+            task.events,
+            ["mouse_down", ("switch", sub.index), "mouse_up"],
+            "必须保持 mouse_down 直到切人完成后再 mouse_up",
+        )
+
+    def test_heavy_attack_and_switch_always_releases_mouse_on_timeout_and_exception(self):
+        # 1) 切人超时退避：仍不发 retry click，且 finally 必释放左键
+        task = FakeCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        main, sub, healer = build_team(task, current_index=0)
+        task.press_switch_effect = False
+        task.switch_time_out = 0.06
+        task.switch_char_time_out = 0.06
+        ok = main.heavy_attack_and_switch(
+            hold_before_switch=0.01,
+            hold_after_switch=0.01,
+            fallback_hold=0.01,
+            target=sub,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.events[0], "mouse_down")
+        self.assertEqual(task.events[-1], "mouse_up")
+        self.assertEqual(task.events.count("mouse_down"), task.events.count("mouse_up"))
+
+        # 2) 切人途中离战抛 NotInCombatException：finally 必释放左键不卡键
+        task2 = FakeCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        main2, sub2, _ = build_team(task2, current_index=0)
+        orig_down = task2.mouse_down
+
+        def leave_combat_after_down(*args, **kwargs):
+            orig_down(*args, **kwargs)
+            task2.combat = False
+
+        task2.mouse_down = leave_combat_after_down
+        with self.assertRaises(NotInCombatException):
+            main2.heavy_attack_and_switch(
+                hold_before_switch=0.01,
+                hold_after_switch=0.01,
+                fallback_hold=0.01,
+                target=sub2,
+            )
+        self.assertEqual(task2.events, ["mouse_down", "mouse_up"])
+
+    def test_find_char_and_quickswap_cast_and_return(self):
+        task = FakeCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=1
+        )
+        self.assertIs(sub.find_char(CharA), main)
+        self.assertIs(sub.find_char("char_0"), main)
+        self.assertIs(sub.find_char("CharC"), healer)
+        self.assertIsNone(sub.find_char(CharB), "find_char 应排除自身")
+        task._switch_target_block_until[main.index] = time.time() + 30
+        self.assertIsNone(sub.find_char(CharA), "被超时屏蔽的队友不应返回")
+        self.assertIs(sub.find_char(CharA, require_switchable=False), main)
+        task._switch_target_block_until.clear()
+
+        # 正常微切往返：sub -> main 执行脱手技 -> 切回 sub
+        task.action_state = {"skill": True}
+        acted = []
+        returned = sub.quickswap_cast_and_return(
+            main, action=lambda partner: acted.append((partner.name, task._performing_char is partner))
+        )
+        self.assertTrue(returned)
+        self.assertEqual(acted, [("CharA", True)])
+        self.assertTrue(sub.is_current_char)
+        self.assertFalse(main.is_current_char)
+        self.assertEqual(
+            [e for e in task.events if isinstance(e, tuple)],
+            [("switch", main.index), ("switch", sub.index)],
+        )
+
+        # 切回失败：停留在队友位，返回 False，调用方可通过 is_current_char 感知并让出控制权
+        task2 = FakeCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        main2, sub2, _ = build_team(task2, current_index=1)
+        task2.switch_time_out = 0.05
+        task2.switch_char_time_out = 0.05
+        orig_press = task2.press_switch
+
+        def fail_return_switch(index):
+            if index == sub2.index:
+                return False
+            return orig_press(index)
+
+        task2.press_switch = fail_return_switch
+        returned2 = sub2.quickswap_cast_and_return(main2, action=lambda p: None)
+        self.assertFalse(returned2)
+        self.assertFalse(sub2.is_current_char)
+        self.assertTrue(main2.is_current_char)
+
+
+class HudStateAndInterruptTest(unittest.TestCase):
+    """战斗 HUD 读屏（E/Q 冷却、血条金色护盾、灰姑娘淬火态）与闪光打断缩短 buff 重访测试。"""
+
+    def test_real_fixtures_skill_ultimate_and_shield_readout(self):
+        expected = [
+            ("combat_hud.png", True, ULTIMATE_STATE_COOLDOWN, False, False),
+            ("combat_hud_energy_full.png", True, ULTIMATE_STATE_READY, False, False),
+            ("combat_hud_energy_partial.png", True, ULTIMATE_STATE_READY, False, False),
+            ("combat_hud_full_ammo.png", True, ULTIMATE_STATE_READY, False, False),
+            ("daily_training_combat.png", True, ULTIMATE_STATE_READY, False, False),
+            ("combat_execute_prompt.png", True, ULTIMATE_STATE_COOLDOWN, False, False),
+            ("combat_party_exhausted.png", True, ULTIMATE_STATE_COOLDOWN, False, False),
+        ]
+        for filename, exp_e, exp_q, exp_quenched, exp_shield in expected:
+            with self.subTest(fixture=filename):
+                frame = cv2.imread(str(FIXTURE_DIR / filename))
+                self.assertIsNotNone(frame, filename)
+                state = inspect_combat_hud(frame)
+                self.assertIsNotNone(state, f"{filename} 应命中 [Q] 锚点")
+                self.assertEqual(state.skill_ready, exp_e)
+                self.assertEqual(state.ultimate_state, exp_q)
+                self.assertEqual(state.cinderella_quenched, exp_quenched)
+                self.assertEqual(state.has_shield, exp_shield)
+
+        # 非战斗主世界画面返回 None（不误报）
+        world = cv2.imread(str(FIXTURE_DIR / "main_world.png"))
+        self.assertIsNotNone(world)
+        self.assertIsNone(inspect_combat_hud(world))
+
+        # 接入 BaseCombatTask.action_available：Q 冷却/充能暗态返回 False，就绪返回 True
+        task = FakeBlindCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        exh_frame = cv2.imread(str(FIXTURE_DIR / "combat_party_exhausted.png"))
+        task._current_frame = lambda: exh_frame
+        self.assertTrue(task.action_available("skill"))
+        self.assertFalse(task.action_available("ultimate"), "Q 读秒 1.1 时应判不可用")
+        ready_frame = cv2.imread(str(FIXTURE_DIR / "combat_hud_energy_full.png"))
+        task._current_frame = lambda: ready_frame
+        self.assertTrue(task.action_available("ultimate"), "Q 亮圈就绪时应判可用")
+
+    def test_synthetic_e_cd_shield_and_cinderella_quenched_detection(self):
+        # 用真实 [Q] 键帽贴到 1080p 暗色画布上构造可控测试帧，验证 E 冷却、护盾与灰姑娘淬火态
+        q_tpl = cv2.imread(str(ROOT / "assets" / "templates" / "combat_ultimate_q_1920x1080_1651_982.png"))
+        self.assertIsNotNone(q_tpl)
+        base = np.full((1080, 1920, 3), 60, dtype=np.uint8)
+        th, tw = q_tpl.shape[:2]
+        base[982 : 982 + th, 1651 : 1651 + tw] = q_tpl
+
+        # 1) E 暗化（冷却）、无护盾、Q 暗圆
+        st_cd = inspect_combat_hud(base)
+        self.assertIsNotNone(st_cd)
+        self.assertFalse(st_cd.skill_ready)
+        self.assertEqual(st_cd.ultimate_state, ULTIMATE_STATE_COOLDOWN)
+        self.assertFalse(st_cd.has_shield)
+        self.assertFalse(st_cd.cinderella_quenched)
+
+        task = FakeBlindCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        task._current_frame = lambda: base
+        self.assertFalse(task.action_available("skill"), "E 图标暗化冷却时应判不可用")
+
+        # 2) 加血条左侧金色护盾 + 灰姑娘金色长枪条 + Q 内圆白色马车图标（无强外环）
+        quenched_frame = base.copy()
+        # 血条左 1/3 金色护盾（BGR=(110, 210, 240) -> HSV 约 H=23, S=138, V=240）
+        quenched_frame[997:1011, 785:900] = (110, 210, 240)
+        # 灰姑娘金色长枪条（BGR=(50, 165, 245) -> HSV 约 H=18, S=203, V=245）
+        quenched_frame[925:985, 780:1140] = (50, 165, 245)
+        # Q 内圆中心 (1702, 982) 画白色马车图标轮廓（约占内圆 15%）
+        cv2.circle(quenched_frame, (1702, 982), 11, (245, 245, 245), -1)
+        st_q = inspect_combat_hud(quenched_frame)
+        self.assertIsNotNone(st_q)
+        self.assertTrue(st_q.has_shield)
+        self.assertEqual(st_q.ultimate_state, ULTIMATE_STATE_QUENCHED)
+        self.assertTrue(st_q.cinderella_quenched)
+        self.assertTrue(st_q.ultimate_ready)
+
+        # 3) 灰姑娘非淬火读秒（Q 内圆仅极小数字亮像素）
+        nonq_frame = base.copy()
+        nonq_frame[925:985, 780:1140] = (50, 165, 245)
+        cv2.circle(nonq_frame, (1702, 982), 4, (240, 240, 240), -1)
+        st_nonq = inspect_combat_hud(nonq_frame)
+        self.assertIsNotNone(st_nonq)
+        self.assertEqual(st_nonq.ultimate_state, ULTIMATE_STATE_COOLDOWN)
+        self.assertFalse(st_nonq.cinderella_quenched)
+
+        # 4) fresh=True 先经 next_frame 抓新帧：缓存帧仍是 ready、新帧已 quenched 时必须读到新状态
+        #    （灰姑娘 Q 决策先验新帧，避免拿上一帧旧画面把二段 Q 误判成一段 Q）
+        ready_frame = cv2.imread(str(FIXTURE_DIR / "combat_hud_energy_full.png"))
+        self.assertIsNotNone(ready_frame)
+        task_fresh = FakeBlindCombatTask(
+            config={"React to Flash": False, "React to Flash Audio": False}
+        )
+        task_fresh._current_frame = lambda: ready_frame
+        task_fresh.next_frame = lambda: quenched_frame
+        self.assertEqual(task_fresh.get_hud_ultimate_state(), ULTIMATE_STATE_READY)
+        self.assertEqual(task_fresh.get_hud_ultimate_state(fresh=True), ULTIMATE_STATE_QUENCHED)
+        self.assertTrue(task_fresh.is_cinderella_quenched(fresh=True))
+        self.assertFalse(task_fresh.is_cinderella_quenched())
+
+    def test_missing_q_template_is_retried_instead_of_cached_as_failure(self):
+        from tasks.combat import hud_state
+        tpl = np.full((8, 10), 200, dtype=np.uint8)
+        with mock.patch.object(hud_state, "_Q_TEMPLATE_CACHE", None), \
+                mock.patch.object(hud_state.cv2, "imread", side_effect=[None, tpl]) as imread:
+            self.assertIsNone(hud_state._load_q_keycap_template())
+            self.assertIs(hud_state._load_q_keycap_template(), tpl)
+        self.assertEqual(imread.call_count, 2)
+
+    def test_flash_interrupt_count_and_short_buff_retry(self):
+        task = FakeCombatTask(config={"React to Flash": True, "React to Flash Audio": False})
+        healer = CharC(task, 2, char_name="char_c", char_type=CharType.HEALER, buff_time=45.0)
+        task.chars = [None, None, healer, None]
+        self.assertEqual(task.flash_interrupt_count(("dodge",)), 0)
+        before = healer.flash_interrupt_count(("dodge",))
+        self.assertEqual(task._trigger_flash_action("red", "visual"), "red")
+        self.assertEqual(task.flash_interrupt_count(("dodge",)), 1)
+        self.assertTrue(healer.was_interrupted_since(before, ("dodge",)))
+        healer.mark_buff_with_verification(interrupted=True, retry_seconds=7.0)
+        self.assertTrue(healer.has_buff(), "短重访期仍应避免立刻鬼畜回切")
+        remaining = task._buff_remaining(healer)
+        self.assertGreater(remaining, 5.0)
+        self.assertLessEqual(remaining, 7.5, f"被打断后不应记满 45s，应缩短至 ~7s: {remaining:.2f}s")
+
+
+class FlashRecoveryAndRetryTest(unittest.TestCase):
+    """闪避/化解后摇保护窗、蓄力打断提前松开与重蓄、HUD 读屏确认防吞键补按测试。"""
+
+    def test_flash_recovery_guard_waits_and_records_freeze(self):
+        slept: list[float] = []
+        sent: list[str] = []
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": True,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.35,
+                "Parry Recovery Seconds": 0.45,
+            }
+        )
+        task.send_hotkey = lambda key: sent.append(key)
+
+        def fake_combat_sleep(sec, *, stop_on_interrupt=None):
+            slept.append(float(sec))
+            time.sleep(0.01)  # 让 wall-clock 真实前进以验证 add_freeze_duration 写入
+            # 模拟等待完成，清掉时间戳以防真实时钟未推进导致重复循环
+            task._last_flash_reaction_at.clear()
+            return False
+
+        task.combat_sleep = fake_combat_sleep
+
+        # 刚触发黄光化解（0.45s 保护窗）
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        timer_start = time.time() - 0.1
+        self.assertEqual(task._trigger_flash_action("yellow", "visual"), "yellow")
+        self.assertEqual(sent, ["right"], "化解本身不应等待保护窗")
+        rem = task.flash_recovery_remaining()
+        self.assertGreater(rem, 0.35)
+        self.assertLessEqual(rem, 0.46)
+
+        # 发 E 战技前先等待保护窗并计入 freeze_durations
+        self.assertTrue(task.send_action_key("skill", char))
+        self.assertEqual(len(slept), 1)
+        self.assertGreater(slept[0], 0.35)
+        self.assertEqual(sent, ["right", "e"])
+        self.assertTrue(task.freeze_durations, "后摇等待应计入 freeze_durations 不扣站场时间")
+        # 配置为 0 时关闭等待
+        task.config["Dodge Recovery Seconds"] = 0.0
+        task._last_flash_reaction_at["dodge"] = time.time()
+        slept.clear()
+        self.assertEqual(task.wait_for_flash_recovery(("dodge",)), 0.0)
+        self.assertEqual(slept, [])
+        # timer_start 仅确认 freeze 减免公式有效
+        self.assertGreaterEqual(task.time_elapsed_accounting_for_freeze(timer_start), 0.0)
+
+    def test_hold_action_key_releases_early_on_flash_interrupt(self):
+        events: list[str] = []
+        polls = {"n": 0}
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": True,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.0,
+                "Parry Recovery Seconds": 0.0,
+            }
+        )
+        task.send_key_down = lambda k: events.append(f"down:{k}")
+        task.send_key_up = lambda k: events.append(f"up:{k}")
+        task.send_hotkey = lambda k: events.append(f"tap:{k}")
+        task.sleep = lambda sec: None
+
+        def fake_poll_flash(frame=None):
+            polls["n"] += 1
+            if polls["n"] == 2:
+                return task._trigger_flash_action("red", "visual")
+            return None
+
+        task.poll_flash = fake_poll_flash
+        ok = task.hold_action_key("skill", 1.2)
+        self.assertTrue(ok)
+        self.assertTrue(task._last_hold_interrupted, "长按期间触发闪避应标记为被打断")
+        self.assertEqual(polls["n"], 2, "触发闪避后应立刻提前结束等待，而不是空按完 1.2s")
+        self.assertEqual(events, ["down:e", "tap:lshift", "up:e"])
+
+    def test_heavy_attack_early_release_and_single_retry_on_interrupt(self):
+        events: list[str] = []
+        polls = {"n": 0}
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": True,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.0,
+                "Parry Recovery Seconds": 0.0,
+            }
+        )
+        task.mouse_down = lambda: events.append("mouse_down")
+        task.mouse_up = lambda: events.append("mouse_up")
+        task.send_hotkey = lambda k: events.append(f"tap:{k}")
+        task.sleep = lambda sec: None
+
+        # 第 1 次蓄力途中触发红光闪避 → 提前松开并重蓄 1 次（第 2 次无打断）
+        def fake_poll_once(frame=None):
+            polls["n"] += 1
+            if polls["n"] == 2:
+                return task._trigger_flash_action("red", "visual")
+            return None
+
+        task.poll_flash = fake_poll_once
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        char.heavy_attack(0.6)
+        self.assertEqual(events.count("mouse_down"), 2)
+        self.assertEqual(events.count("mouse_up"), 2)
+        self.assertEqual(events[:4], ["mouse_down", "tap:lshift", "mouse_up", "mouse_down"])
+
+        # 持续被闪避打断也最多重蓄 1 次（共 2 次），不死循环
+        events.clear()
+        task.poll_flash = lambda frame=None: task._trigger_flash_action("red", "visual")
+        char.heavy_attack(0.6)
+        self.assertEqual(events.count("mouse_down"), 2)
+        self.assertEqual(events.count("mouse_up"), 2)
+
+        # 关闭重蓄时仅提前松开 1 次
+        events.clear()
+        char.heavy_attack(0.6, retry_on_interrupt=False)
+        self.assertEqual(events.count("mouse_down"), 1)
+        self.assertEqual(events.count("mouse_up"), 1)
+
+    def test_press_action_retries_when_hud_skill_still_ready(self):
+        presses: list[str] = []
+        # 每次发键后：前 2 次 HUD 仍亮起（被吞），第 3 次发键后才暗化进入 CD
+        skill_ready = {"val": True}
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.0,
+                "Parry Recovery Seconds": 0.0,
+            }
+        )
+        task.get_hud_skill_ready = lambda frame=None: skill_ready["val"]
+
+        def fake_send(key):
+            presses.append(key)
+            if len(presses) >= 3:
+                skill_ready["val"] = False
+
+        task.send_hotkey = fake_send
+        task.sleep = lambda sec: None
+        task.next_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        char.CONFIRM_PRESS_INTERVAL = 0.0  # 加速离线测试，避免真实 sleep
+
+        self.assertTrue(char.click_skill(time_out=0.5))
+        self.assertEqual(presses, ["e", "e", "e"], "HUD 显示未进 CD 时应忽略盲发冷却自动补按")
+
+    def test_press_action_ultimate_quenched_transition_stops_immediately(self):
+        presses: list[str] = []
+        # 发键前为 ready，发键后跃迁为 quenched（灰姑娘一段 Q 进淬火）→ 立即返回 True 不连按第二次 Q
+        ult_state = {"val": ULTIMATE_STATE_READY}
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.0,
+                "Parry Recovery Seconds": 0.0,
+            }
+        )
+        task.get_hud_ultimate_state = lambda frame=None: ult_state["val"]
+
+        def fake_send(key):
+            presses.append(key)
+            ult_state["val"] = ULTIMATE_STATE_QUENCHED
+
+        task.send_hotkey = fake_send
+        task.sleep = lambda sec: None
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        self.assertTrue(char.click_ultimate(time_out=0.5))
+        self.assertEqual(presses, ["q"], "ready->quenched 跃迁代表大招成功，绝不能连按退出淬火")
+
+        # 若 Q 被吞仍停留在 ready：同一次调用内绝不补按（读屏滞后时连按 Q 会提前退淬火/空开大），
+        # 超时返回 False；由下一次先验后按的调用重新决策（清掉上一次盲发时间戳模拟新轮次）
+        presses.clear()
+        task._blind_action_sent_at.clear()
+        ult_state["val"] = ULTIMATE_STATE_READY
+        task.send_hotkey = lambda key: presses.append(key)
+        task.next_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        char.CONFIRM_PRESS_INTERVAL = 0.0
+        self.assertFalse(char.click_ultimate(time_out=0.08))
+        self.assertEqual(presses, ["q"], "Q 状态未变时绝不自动补按，只发一次键")
+
+        # 下一次独立调用（重新先验后按）可以再试一次；这次按键生效进入 cooldown 即确认成功
+        presses.clear()
+        task._blind_action_sent_at.clear()
+        ult_state["val"] = ULTIMATE_STATE_READY
+
+        def fake_send_effective(key):
+            presses.append(key)
+            ult_state["val"] = ULTIMATE_STATE_COOLDOWN
+
+        task.send_hotkey = fake_send_effective
+        self.assertTrue(char.click_ultimate(time_out=0.5))
+        self.assertEqual(presses, ["q"], "下一轮重新决策只按一次，进入 cooldown 即成功")
+
+    def test_press_action_ultimate_never_represses_during_hud_lag(self):
+        # 读屏滞后（大招动画/状态未刷新）：Q 发键后连续多帧仍读成 ready，之后才变 quenched。
+        # 旧实现每 0.1s 补按一次 Q，灰姑娘会直接按出二段 Q 提前退淬火；现在最多按一次只等新帧。
+        presses: list[str] = []
+        state = {"after_press_reads": 0, "pressed": False}
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.0,
+                "Parry Recovery Seconds": 0.0,
+            }
+        )
+
+        def read_state(frame=None, fresh=False):
+            if not state["pressed"]:
+                return ULTIMATE_STATE_READY
+            state["after_press_reads"] += 1
+            if state["after_press_reads"] <= 4:
+                return ULTIMATE_STATE_READY  # 发键后前 4 次读屏仍是旧状态（滞后）
+            return ULTIMATE_STATE_QUENCHED
+
+        task.get_hud_ultimate_state = read_state
+
+        def fake_send(key):
+            presses.append(key)
+            state["pressed"] = True
+
+        task.send_hotkey = fake_send
+        task.sleep = lambda sec: None
+        task.next_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        char.CONFIRM_PRESS_INTERVAL = 0.0
+
+        self.assertTrue(char.click_ultimate(time_out=0.5))
+        self.assertEqual(presses, ["q"], "读屏滞后时 Q 只能按一次，绝不能补按")
+        self.assertGreaterEqual(state["after_press_reads"], 5, "确认必须轮询到新帧上的状态跃迁")
+
+    def test_press_action_ultimate_timeout_under_lag_returns_false_without_repress(self):
+        presses: list[str] = []
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.0,
+                "Parry Recovery Seconds": 0.0,
+            }
+        )
+        task.get_hud_ultimate_state = lambda frame=None, fresh=False: ULTIMATE_STATE_READY
+        task.send_hotkey = lambda key: presses.append(key)
+        task.sleep = lambda sec: None
+        task.next_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        char.CONFIRM_PRESS_INTERVAL = 0.0
+
+        self.assertFalse(char.click_ultimate(time_out=0.06))
+        self.assertEqual(presses, ["q"], "读屏始终未确认时只按一次并返回 False，不自动补按")
+
+    def test_press_action_ultimate_expected_state_guard_blocks_mismatch(self):
+        # 先验后按：发键前刷新帧读到的 Q 三态与期望不符时一次都不按（不空开大/不误退淬火）
+        presses: list[str] = []
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Dodge Recovery Seconds": 0.0,
+                "Parry Recovery Seconds": 0.0,
+            }
+        )
+        read_state = {"n": 0}
+
+        def get_state(frame=None, fresh=False):
+            if read_state["n"] == 0:
+                return ULTIMATE_STATE_QUENCHED
+            return ULTIMATE_STATE_COOLDOWN
+
+        def fake_send(key):
+            presses.append(key)
+            read_state["n"] += 1
+
+        task.get_hud_ultimate_state = get_state
+        task.send_hotkey = fake_send
+        task.next_frame = lambda: np.zeros((10, 10, 3), dtype=np.uint8)
+        char = CharA(task, 0, char_name="char_a", char_type=CharType.MAIN_DPS)
+        char.CONFIRM_PRESS_INTERVAL = 0.0
+
+        # 期望 ready（一段 Q）但当前读屏是 quenched（已在淬火态）→ 不得按 Q 退淬火
+        self.assertFalse(char.click_ultimate(time_out=0.2, expected_states=(ULTIMATE_STATE_READY,)))
+        self.assertEqual(presses, [], "状态不匹配时不得发 Q")
+        # 期望 quenched（二段 Q）→ 允许按一次，按后跃迁为 cooldown 即确认成功
+        self.assertTrue(char.click_ultimate(time_out=0.2, expected_states=(ULTIMATE_STATE_QUENCHED,)))
+        self.assertEqual(presses, ["q"])
 
 
 if __name__ == "__main__":

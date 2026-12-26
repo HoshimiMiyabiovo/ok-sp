@@ -16,7 +16,7 @@ import json
 from contextlib import contextmanager
 from pathlib import Path
 
-from tasks import training_dungeons
+from tasks import training_dungeons, training_goal
 
 # ---------------- 公共中文配置读取工具 ----------------
 
@@ -180,6 +180,63 @@ HOTEL_CARD_STRATEGY_FROM_INTERNAL = {
 
 HOTEL_KEEP_LABEL = "沿用当前"
 
+TELEGRAPH_DRAG_MODE_LABELS = ("横向优先", "纵向优先", "自动")
+TELEGRAPH_DRAG_MODE_TO_INTERNAL = {
+    "横向优先": "horizontal_first",
+    "纵向优先": "vertical_first",
+    "自动": "auto",
+    "horizontal_first": "horizontal_first",
+    "vertical_first": "vertical_first",
+    "auto": "auto",
+}
+TELEGRAPH_DRAG_MODE_FROM_INTERNAL = {
+    "horizontal_first": "横向优先",
+    "vertical_first": "纵向优先",
+    "auto": "自动",
+}
+
+GIFT_POLICY_LABELS = ("仅红心喜爱", "红心优先")
+GIFT_POLICY_TO_INTERNAL = {
+    "仅红心喜爱": "favorite_only",
+    "红心优先": "favorite_first",
+    "favorite_only": "favorite_only",
+    "favorite_first": "favorite_first",
+}
+GIFT_POLICY_FROM_INTERNAL = {
+    "favorite_only": "仅红心喜爱",
+    "favorite_first": "红心优先",
+}
+
+GIFT_RARITY_LABELS = ("优先紫色（保留金色）", "金色优先", "紫色优先（含金色）")
+GIFT_RARITY_TO_INTERNAL = {
+    "优先紫色（保留金色）": "purple_keep_gold",
+    "金色优先": "gold_first",
+    "紫色优先（含金色）": "purple_with_gold",
+    "purple_keep_gold": "purple_keep_gold",
+    "gold_first": "gold_first",
+    "purple_with_gold": "purple_with_gold",
+}
+GIFT_RARITY_FROM_INTERNAL = {
+    "purple_keep_gold": "优先紫色（保留金色）",
+    "gold_first": "金色优先",
+    "purple_with_gold": "紫色优先（含金色）",
+}
+
+BOUNTY_CATEGORY_MODE_LABELS = ("仅巡街清剿", "巡街与讨伐", "全部战斗类")
+BOUNTY_CATEGORY_MODE_TO_INTERNAL = {
+    "仅巡街清剿": "patrol_only",
+    "巡街与讨伐": "patrol_and_boss",
+    "全部战斗类": "all_combat",
+    "patrol_only": "patrol_only",
+    "patrol_and_boss": "patrol_and_boss",
+    "all_combat": "all_combat",
+}
+BOUNTY_CATEGORY_MODE_FROM_INTERNAL = {
+    "patrol_only": "仅巡街清剿",
+    "patrol_and_boss": "巡街与讨伐",
+    "all_combat": "全部战斗类",
+}
+
 
 # ---------------- 子任务中文配置 -> 内部运行时键转换 ----------------
 
@@ -192,7 +249,7 @@ def normalize_training_multiplier(value) -> str:
 def resolve_stamina_dungeon(config) -> tuple[str, str]:
     """从新中文键或旧英文键解析 (category, dungeon)。"""
     category = cfg_str(config, "历练分类", "Training Category", "日常筹备")
-    if category not in TRAINING_CATEGORY_DUNGEON_KEYS:
+    if category == training_goal.GOAL_TAB_TEXT or category not in TRAINING_CATEGORY_DUNGEON_KEYS:
         category = "日常筹备"
     dungeon_key = TRAINING_CATEGORY_DUNGEON_KEYS[category]
     default_dungeon = training_dungeons.dungeon_names(category)[0]
@@ -203,6 +260,14 @@ def resolve_stamina_dungeon(config) -> tuple[str, str]:
 def stamina_config_to_runtime(config: dict | None) -> dict:
     """将历练清体力（StaminaTask）的中文配置映射为流程 Mixin 使用的运行时键。"""
     src = dict(config or {})
+    raw_category = cfg_str(src, "历练分类", "Training Category", "日常筹备")
+    follow_goal = (
+        raw_category == training_goal.GOAL_TAB_TEXT
+        or cfg_bool(src, "跟随培养目标", "Training Follow Goal", False)
+    )
+    goal_scope = training_goal.normalize_goal_scope(
+        cfg_str(src, "培养目标材料范围", "Training Goal Scope", "全部材料")
+    )
     category, dungeon = resolve_stamina_dungeon(src)
     mult_internal = normalize_training_multiplier(
         cfg_get(src, "领奖倍率", "Training Multiplier",
@@ -222,9 +287,12 @@ def stamina_config_to_runtime(config: dict | None) -> dict:
         if (advanced or "Training Repeat In Place" in src)
         else False
     )
+    auto_skip_locked = cfg_bool(src, "未解锁自动换本", "Auto Skip Locked Dungeon", True)
     return {
         "Training Category": category,
         "Training Dungeon": dungeon,
+        "Training Follow Goal": follow_goal,
+        "Training Goal Scope": goal_scope,
         "Training Multiplier": mult_internal,
         "Claim Reward Multiplier": claim_mult,
         "Training Drain All": drain_all,
@@ -234,6 +302,7 @@ def stamina_config_to_runtime(config: dict | None) -> dict:
         "Training Reserve Stamina": reserve,
         "Training Queue": queue,
         "Training Repeat In Place": repeat_in_place,
+        "Auto Skip Locked Dungeon": auto_skip_locked,
         "Fight In Dungeon": fight,
     }
 
@@ -245,6 +314,7 @@ def combat_config_to_runtime(config: dict | None) -> dict:
     react_audio = cfg_bool(src, "闪光提示音辅助", "React to Flash Audio", True) if react_flash else False
     return {
         "Use Ultimate": cfg_bool(src, "释放终结技（大招）", "Use Ultimate", True),
+        "Quickswap Mode": cfg_bool(src, "合轴模式", "Quickswap Mode", True),
         "React to Flash": react_flash,
         "React to Flash Audio": react_audio,
         "Switch to Healer before and after Combat": cfg_bool(
@@ -270,6 +340,8 @@ def coffee_config_to_runtime(config: dict | None) -> dict:
     milk_raw = cfg_str(src, "牛奶打发模式", "Coffee Milk Mode", "precise")
     milk = COFFEE_MILK_MODE_TO_INTERNAL.get(milk_raw, "precise")
     budget = max(0, cfg_int(src, "领奖行程预算", "Coffee Claim Budget", 0))
+    overflow_threshold = max(0, min(300, cfg_int(
+        src, "空闲行程防溢出上限", "Coffee Overflow Threshold", 0)))
     return {
         "Coffee Mode": mode,
         "Max Coffee Rounds": max(1, cfg_int(src, "最多营业局数", "Max Coffee Rounds", 1)),
@@ -277,6 +349,7 @@ def coffee_config_to_runtime(config: dict | None) -> dict:
         "Claim Coffee Reward": claim_mode == "claim",
         "Coffee Leave At Settlement": claim_mode == "stay",
         "Coffee Claim Budget": budget,
+        "Coffee Overflow Threshold": overflow_threshold,
         "Coffee Milk Mode": milk,
     }
 
@@ -287,8 +360,13 @@ def vine_config_to_runtime(config: dict | None) -> dict:
     prog_raw = cfg_str(src, "关卡模式", "Progress Mode", "advance")
     mult_raw = cfg_str(src, "领奖倍率", "Claim Reward Multiplier", "1")
     claim_rewards = cfg_bool(src, "领取奖励", "Claim Rewards", False)
+    strategy_internal = VINE_STRATEGY_TO_INTERNAL.get(strat_raw, "classic")
+    kurati_flush = cfg_bool(src, "库拉蒂主动弃牌追同族", "Kurati Flush", False)
+    allow_sell = cfg_bool(src, "满槽自动卖知情者换卡", "Allow Sell Knower", False)
     return {
-        "Strategy": VINE_STRATEGY_TO_INTERNAL.get(strat_raw, "classic"),
+        "Strategy": strategy_internal,
+        "Kurati Flush": kurati_flush,
+        "Allow Sell Knower": allow_sell if (strategy_internal == "e_s" or "Allow Sell Knower" in src) else False,
         "Progress Mode": VINE_PROGRESS_TO_INTERNAL.get(prog_raw, "advance"),
         "Max Games": max(1, cfg_int(src, "最多局数", "Max Games", 1)),
         "Only Advise": cfg_bool(src, "仅输出建议（不操作）", "Only Advise", False),
@@ -318,6 +396,47 @@ def hotel_config_to_runtime(config: dict | None) -> dict:
         "Hotel Incentive Budget": cfg_int(src, "激励预算", "Hotel Incentive Budget", 60),
         "Hotel Incentive Priority Double": cfg_bool(src, "优先双倍激励", "Hotel Incentive Priority Double", True),
         "Hotel Incentive Drops": cfg_str(src, "指定掉落", "Hotel Incentive Drops", ""),
+    }
+
+
+def telegraph_config_to_runtime(config: dict | None) -> dict:
+    src = dict(config or {})
+    mode_raw = cfg_str(src, "L形拖拽方向", "Telegraph Drag Mode", "horizontal_first")
+    return {
+        "Run Daily Telegraph": cfg_bool(src, "启用每日发报", "Run Daily Telegraph", False),
+        "Telegraph Drag Mode": TELEGRAPH_DRAG_MODE_TO_INTERNAL.get(mode_raw, "horizontal_first"),
+        "Telegraph Auto Claim": cfg_bool(src, "交付后自动领奖", "Telegraph Auto Claim", True),
+        "Telegraph Skip Insufficient": cfg_bool(src, "讯息不足时跳过", "Telegraph Skip Insufficient", True),
+        "Telegraph Drag Retries": max(1, min(4, cfg_int(src, "单栏拖拽重试次数", "Telegraph Drag Retries", 2))),
+    }
+
+
+def partner_gift_config_to_runtime(config: dict | None) -> dict:
+    src = dict(config or {})
+    policy_raw = cfg_str(src, "礼物筛选策略", "Gift Policy", "favorite_only")
+    rarity_raw = cfg_str(src, "品质偏好", "Gift Rarity Mode", "purple_keep_gold")
+    return {
+        "Run Partner Gift": cfg_bool(src, "启用同谋赠礼", "Run Partner Gift", False),
+        "Gift Target Partners": cfg_str(src, "目标角色", "Gift Target Partners", ""),
+        "Gift Policy": GIFT_POLICY_TO_INTERNAL.get(policy_raw, "favorite_only"),
+        "Gift Rarity Mode": GIFT_RARITY_TO_INTERNAL.get(rarity_raw, "purple_keep_gold"),
+        "Gift Max Per Partner": max(1, min(5, cfg_int(src, "每人每日赠送次数", "Gift Max Per Partner", 3))),
+        "Gift Skip Max Affinity": cfg_bool(src, "跳过满好感角色", "Gift Skip Max Affinity", True),
+        "Gift Max Partners": max(1, min(10, cfg_int(src, "单次最多处理角色数", "Gift Max Partners", 3))),
+    }
+
+
+def bounty_config_to_runtime(config: dict | None) -> dict:
+    src = dict(config or {})
+    mode_raw = cfg_str(src, "允许悬赏类型", "Bounty Category Mode", "patrol_only")
+    return {
+        "Run Auto Bounty": cfg_bool(src, "启用自动悬赏", "Run Auto Bounty", False),
+        "Bounty Category Mode": BOUNTY_CATEGORY_MODE_TO_INTERNAL.get(mode_raw, "patrol_only"),
+        "Bounty Max Stars": max(1, min(5, cfg_int(src, "最高接取星级", "Bounty Max Stars", 3))),
+        "Bounty Max Rounds": max(1, min(10, cfg_int(src, "最多完成轮数", "Bounty Max Rounds", 3))),
+        "Bounty Auto Claim": cfg_bool(src, "自动领取已完成奖励", "Bounty Auto Claim", True),
+        "Bounty Auto Combat": cfg_bool(src, "自动战斗", "Bounty Auto Combat", True),
+        "Bounty Skip Threshold Warning": cfg_bool(src, "跳过门槛不足悬赏", "Bounty Skip Threshold Warning", True),
     }
 
 
@@ -382,6 +501,9 @@ _ONEDRAGON_EXP_DAILY = (
     ("Run Sign In", "活动签到"),
     ("Run Estate Dispatch", "一键派遣"),
     ("Run Stage Plan", "阶段计划"),
+    ("Run Daily Telegraph", "每日发报"),
+    ("Run Partner Gift", "同谋赠礼"),
+    ("Run Auto Bounty", "自动悬赏"),
     ("Run Active Boost", "补活跃"),
 )
 _ONEDRAGON_EXP_ACTIVITY = (
@@ -460,18 +582,26 @@ def _migrate_stamina_json(folder: Path, od_old: dict) -> bool:
     # 合并旧 OneDragonTask.json 里用户改过的历练参数（仅当 StaminaTask.json 缺失或仍是默认值时）
     merged_legacy = dict(source)
     for key in (
-        "Training Category", "Training Dungeon", "Training Multiplier",
-        "Claim Reward Multiplier", "Training Drain All", "Training Max Runs", "Max Dungeon Runs",
-        "Training Stamina Budget", "Training Reserve Stamina",
-        "Training Queue", "Training Repeat In Place", "Fight In Dungeon",
+        "Training Category", "Training Dungeon", "Training Follow Goal", "Training Goal Scope",
+        "Training Multiplier", "Claim Reward Multiplier", "Training Drain All",
+        "Training Max Runs", "Max Dungeon Runs", "Training Stamina Budget",
+        "Training Reserve Stamina", "Training Queue", "Training Repeat In Place",
+        "Fight In Dungeon",
     ):
         if key in od_old and (key not in merged_legacy or merged_legacy[key] in (None, "", 0, 1, False, "single", "日常筹备", "实战锻炼")):
             merged_legacy[key] = od_old[key]
 
-    if not any(k in merged_legacy for k in ("Training Category", "Max Dungeon Runs", "Claim Reward Multiplier", "Main World Features")):
+    if not any(k in merged_legacy for k in ("Training Category", "Training Follow Goal", "Max Dungeon Runs", "Claim Reward Multiplier", "Main World Features")):
         return False
 
     cat, dungeon = resolve_stamina_dungeon(merged_legacy)
+    follow_goal = (
+        cfg_str(merged_legacy, "Training Category", None, "") == training_goal.GOAL_TAB_TEXT
+        or cfg_bool(merged_legacy, "Training Follow Goal", None, False)
+    )
+    goal_scope_label = training_goal.goal_scope_label(
+        cfg_str(merged_legacy, "Training Goal Scope", None, training_goal.GOAL_SCOPE_ALL)
+    )
     mult_internal = normalize_training_multiplier(
         merged_legacy.get("Training Multiplier")
         if merged_legacy.get("Training Multiplier") not in (None, "", "single")
@@ -486,7 +616,8 @@ def _migrate_stamina_json(folder: Path, od_old: dict) -> bool:
     fight = cfg_bool(merged_legacy, "Fight In Dungeon", None, True)
 
     new_data = {
-        "历练分类": cat,
+        "历练分类": training_goal.GOAL_TAB_TEXT if follow_goal else cat,
+        "培养目标材料范围": goal_scope_label,
     }
     for cat_name, d_key in TRAINING_CATEGORY_DUNGEON_KEYS.items():
         new_data[d_key] = dungeon if cat_name == cat else training_dungeons.dungeon_names(cat_name)[0]
@@ -516,6 +647,7 @@ def _migrate_combat_json(folder: Path, od_old: dict) -> bool:
     new_data = {
         "_enabled": bool(old.get("_enabled", False)),
         "释放终结技（大招）": cfg_bool(old, "Use Ultimate", None, cfg_bool(od_old, "Use Ultimate", None, True)),
+        "合轴模式": cfg_bool(old, "Quickswap Mode", None, cfg_bool(od_old, "Quickswap Mode", None, True)),
         "红黄闪光化解/闪避": cfg_bool(old, "React to Flash", None, cfg_bool(od_old, "React to Flash", None, True)),
         "闪光提示音辅助": cfg_bool(old, "React to Flash Audio", None, cfg_bool(od_old, "React to Flash Audio", None, True)),
         "战前战后切治疗": cfg_bool(
@@ -611,6 +743,7 @@ def migrate_ui_configs(folder) -> list[str]:
                 "跳过不领奖",
             ),
             "领奖行程预算": max(0, cfg_int(old, "Coffee Claim Budget", None, 0)),
+            "空闲行程防溢出上限": max(0, min(300, cfg_int(old, "Coffee Overflow Threshold", None, 0))),
             "牛奶打发模式": COFFEE_MILK_MODE_FROM_INTERNAL.get(cfg_str(old, "Coffee Milk Mode", None, "precise"), "精准节拍"),
         },
     ):

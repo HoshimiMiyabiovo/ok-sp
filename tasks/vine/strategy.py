@@ -2,17 +2,19 @@
 
 `plan(cards, st, need)` 返回 (action, 位置列表, best)：
   - 已有能达标的出牌 → 直接出；
+  - `moon_feather` + `kurati_flush` 开启时优先走精确超几何组合期望 `flush_plan`
+    （库拉蒂主动弃牌追同族 / 保留 5 张同族升级）；
   - 否则在还有弃牌次数且当前最高分明显不够时计算弃牌换牌（draw）；
   - `enhanced` / `offline_eval` 状态会启用两手收尾检测与整数计分。
-与原实现的差异：相对导入；`draw()` 的剩余牌堆读取 `st["allowed_suits"]`（默认 MRSF），
-供角色 06 的月/羽牌组使用；`plays == 2 and disc > 0` 且开启 `st["e_s"]` 时走 `two_play_finish`；
-其余判定逻辑保持原样。
+与原实现的差异：相对导入；`unseen()` 兼容 `moon_feather`（MMFF 52 张牌组）与
+`allowed_suits`；`plays == 2 and disc > 0` 且开启 `st["e_s"]` 时走 `two_play_finish`。
 """
 
 import random
 from collections import Counter
 from functools import lru_cache
 from itertools import combinations
+from math import comb
 
 from . import advise
 
@@ -21,6 +23,24 @@ PAIR = {"成对", "双发", "三方", "三二互证", "四家族"}
 
 def names(st):
     return {k["name"] for k in st["knowers"]}
+
+
+def unseen(cards, st):
+    """返回尚未出现过的剩余牌堆（库拉蒂 moon_feather 为 MMFF 52 张双份牌组）。"""
+    if st.get("moon_feather"):
+        suits = "MMFF"
+    else:
+        suits = st.get("allowed_suits") or "MRSF"
+    remaining = [
+        r + s
+        for r in advise.RANKS
+        for s in suits
+        if not (st.get("no_face") and r in "JQK")
+    ]
+    for c in list(cards) + list(st.get("seen", [])):
+        if c in remaining:
+            remaining.remove(c)
+    return remaining
 
 
 def two_play_finish(choices, st, need, preferred):
@@ -55,6 +75,78 @@ def two_play_finish(choices, st, need, preferred):
     return None
 
 
+def flush_plan(cards, st, need, best):
+    """库拉蒂（月牙/羽毛牌组）精确超几何组合期望主动弃牌追同族/升级同族。
+
+    来自 MIT ``Gloaming02/silverpalace-auto`` 的 ``strategy.flush_plan``：
+    - 已有稳过解（``best["分数"] >= need``）直接出，不浪费弃牌；
+    - 持有「苦修」且剩余弃牌恰好 3、剩余出牌 >1 时保护成长不弃牌；
+    - 4 张同色时评估弃异色牌追同族的期望分数与节省手数；
+    - 已成 5 张同族时仅弃非同族余牌换高点数同族（绝不拆掉已成型的 5 张同族）。
+    """
+    if best["分数"] >= need:
+        return "play", best["位置"], best
+    if not st["disc"] or any(c[1] not in "MF" for c in cards):
+        return None
+    if "苦修" in names(st) and st["disc"] == 3 and st["plays"] > 1:
+        return None
+
+    pool = unseen(cards, st)
+    options = []
+
+    def hands(points):
+        return min(st["plays"] + 1, (need + points - 1) // points) if points else st["plays"] + 1
+
+    baseline = hands(best["分数"])
+    made = best["牌型"] in ("同族", "族中秘闻")
+    for suit in "MF":
+        if made:
+            if best["出牌"][0][1] != suit:
+                continue
+            keep = list(best["出牌"])
+            drop = [i for i in range(1, len(cards) + 1) if i not in best["位置"]]
+        else:
+            keep = [c for c in cards if c[1] == suit]
+            drop = [i for i, c in enumerate(cards, 1) if c[1] != suit]
+            if len(keep) != 4:
+                continue
+        n = len(drop)
+        if not 1 <= n <= min(5, len(pool)):
+            continue
+
+        def value(group):
+            hand = sorted(group, key=lambda c: advise.RANKS.index(c[0]), reverse=True)
+            return advise.evaluate(hand, st, discards=st["disc"] - 1)["分数"]
+
+        floor = value(keep) if made else 0
+        scores = []
+        for card in pool:
+            if card[1] == suit:
+                scores.append(max(value(group) for group in combinations(keep + [card], 5)))
+        total = comb(len(pool), n)
+        if total <= 0:
+            continue
+        miss = comb(len(pool) - len(scores), n) if len(pool) - len(scores) >= n else 0
+        points = floor * miss
+        turns = hands(floor) * miss
+        for i, score in enumerate(sorted(scores, reverse=True)):
+            rem = len(pool) - i - 1
+            if rem < n - 1:
+                continue
+            count = comb(rem, n - 1)
+            points += count * score
+            turns += count * hands(score)
+        saved = baseline - turns / total
+        expected = points / total
+        if (saved > 0 and expected >= best["分数"]) or (
+            not made and st["plays"] > 1 and expected > best["分数"] and saved >= 0
+        ):
+            options.append((saved, expected, drop))
+    if options:
+        return "discard", max(options)[2], best
+    return None
+
+
 def plan(cards, st, need):
     """决定本手出牌或弃牌。返回 (action, 位置列表, best)。"""
     disc = st["disc"]
@@ -63,6 +155,10 @@ def plan(cards, st, need):
     choices = advise.solve(cards, st, discards=disc)
     best = choices[0]
     goal = need / max(plays, 1)
+    if st.get("moon_feather") and st.get("kurati_flush"):
+        move = flush_plan(cards, st, need, best)
+        if move is not None:
+            return move
     if "双射之冠" in owned:
         pair = next((b for b in choices if b["牌型"] in PAIR), None)
         if pair and (pair["分数"] >= need or
@@ -102,14 +198,10 @@ def plan(cards, st, need):
 
 def draw(cards, st, goal, score):
     """蒙特卡洛弃牌换牌：返回要弃掉的位置（1-based），不划算返回 []。"""
-    suits = st.get("allowed_suits") or "MRSF"
-    remaining = [r + s for r in advise.RANKS for s in suits
-                 if not (st.get("no_face") and r in "JQK")]  # 03: deck has no J/Q/K
-    for c in cards + st.get("seen", []):
-        if c in remaining:
-            remaining.remove(c)
+    remaining = unseen(cards, st)
     if len(remaining) < 5:
         return []
+    suits = st.get("allowed_suits") or "MRSF"
     owned = names(st)
     counts = Counter(c[0] for c in cards)
     candidates = set()

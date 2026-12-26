@@ -24,6 +24,10 @@ configs/tasks_page.json
 configs/daily-pending.json
 # 商城月度采购一条龙启动检测：上次成功采购月份（运行时生成；删除可强制本月重跑）
 configs/mall-monthly-state.json
+# 实时视觉导航副屏配置、收集进度与滚动备份（含局域网访问令牌，勿提交）
+configs/nav-config.json
+configs/nav-progress.json
+configs/nav-backups/
 # 自定义队伍战斗代码包（个人轴，按需另备份/分享）
 configs/custom_teams/
 
@@ -52,6 +56,9 @@ tests/tmp*/
 # ---------- 本机环境产物 ----------
 # PowerShell 当前目录下生成的模块分析缓存（构建机环境产物）
 Microsoft/
+
+# 本机工具产物（附件/任务注册缓存），勿提交
+.box-agent/
 
 # ---------- 编辑器 / 系统 ----------
 .vscode/

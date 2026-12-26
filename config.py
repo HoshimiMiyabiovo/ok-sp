@@ -175,6 +175,10 @@ config = {
         ["tasks.coffee_flow", "CoffeeWorkshopFlowTask"],
         ["tasks.vine_flow", "ScarletGambitFlowTask"],
         ["tasks.hotel", "HilbertHotelFlowTask"],
+        # 2026-12-26 新增日常扩展任务壳（默认隐藏；一条龙实验性日常项目默认不勾选）
+        ["tasks.telegraph", "DailyTelegraphTask"],
+        ["tasks.partner_gift", "PartnerGiftTask"],
+        ["tasks.bounty", "AutoBountyTask"],
         # 骑术没有入口导航：保留为任务页手动任务（需手动到赛前页，默认开关关闭）
         ["tasks.race", "RoyalRaceFlowTask"],
     ],
@@ -184,6 +188,9 @@ config = {
         # 2026-12-21：常驻触发辅助（默认 _enabled=False；未实机验证，任务页触发区显示）
         ["tasks.quest_flow", "QuestFlowTask"],
         ["tasks.clues_flow", "CluesFlowTask"],
+        # 2026-12-26：地图快速传送与只读实时视觉导航（默认 _enabled=False，离线验证）
+        ["tasks.map_fast_travel", "MapFastTravelTask"],
+        ["tasks.nav_task", "VisualNavTask"],
     ],
     "mcp": {
         "enabled": False,

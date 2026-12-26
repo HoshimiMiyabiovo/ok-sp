@@ -104,7 +104,7 @@ class TaskUiMetadataTest(unittest.TestCase):
         )
         self.assertEqual(
             visible_trigger,
-            sorted(["自动战斗", "自动推进剧情", "自动收集线索"]),
+            sorted(["自动战斗", "自动推进剧情", "自动收集线索", "地图快速传送", "实时视觉导航"]),
         )
         hidden = sorted(
             task.name for class_name, task in tasks
@@ -118,6 +118,7 @@ class TaskUiMetadataTest(unittest.TestCase):
             "城市地产收益（骨架）", "活动签到（骨架）", "漫游足迹礼盒（骨架）",
             "侦探行令（骨架）", "咖啡工坊（骨架）", "红藤秘弈（骨架）", "希尔伯特旅馆（骨架）",
             "阶段计划奖励", "一键派遣", "补活跃", "活动签到", "漫游足迹礼盒",
+            "每日发报", "同谋赠礼", "自动悬赏",
             "一键登录与小月卡", "咖啡工坊（流程）", "红藤秘弈", "希尔伯特旅馆",
         ]))
         trigger = dict(tasks)["AutoCombatTask"]

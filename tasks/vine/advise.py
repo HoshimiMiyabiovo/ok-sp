@@ -1,11 +1,12 @@
 """红藤秘弈最佳出牌评估（移植自 Gloaming02/silverpalace-auto 的 advise.py，MIT 许可）。
 
-在 score.py 基础上加入知情者/牌型等级加成：
+在 score.py 基础上加入知情者/牌型等级加成，并支持 68 位情报商声明式词条扩展：
   - levels: {牌型: [传闻, 可信度]} 覆盖基础值；
-  - knowers: 知情者列表（字典含 id/name，可带 blue/red/mult/joy 附加项），
-    如 偶合之冠(偶数 +4 可信度)、金月之冠(月牙 +3 可信度然后 +10)、默契之冠(双发 +60 传闻, x1.5)、
-    苦修(传闻 +blue, 可信度 xmult)；
-  - 印章/愉悦（joy）在特定牌上把可信度 x1.5。
+  - hand_levels: {牌型: 等级}（供 公信之冠 / 高等教育 使用）；
+  - knowers: 知情者列表（字典含 id/name，可带 blue/red/mult/joy 附加项）；
+  - 宽容：允许 4 张牌组成 同族 / 连环 / 族中秘闻；
+  - 群像：全部计分牌视为人物传闻（J/Q/K），联动 上流阶层 / 首秀 / 安可；
+  - 补齐 众者之冠 / 三位之冠 / 奇巧之冠 / 公信之冠 / 高等教育。
 与原实现的差异：去掉 load_state() 对 state.json 的文件读写，只保留纯函数 default_state()。
 """
 
@@ -32,19 +33,43 @@ def val(c):
 suit_bonus = {"金月之冠": "M", "霜雪之冠": "S", "血蔷之冠": "R", "长风之冠": "F"}
 
 
+def _mapped_cards(cards, alliance):
+    if alliance:
+        return [c[0] + {"R": "M", "F": "S"}.get(c[1], c[1]) for c in cards]
+    return list(cards)
+
+
+def _classify_with_rules(cards, names, alliance):
+    mapped = _mapped_cards(cards, alliance)
+    name = classify(mapped)
+    tolerant = "宽容" in names
+    jump = "跳跃" in names
+    if tolerant and len(mapped) == 4:
+        values = sorted(RANKS.index(c[0]) for c in mapped)
+        flush4 = len({c[1] for c in mapped}) == 1
+        straight4 = len(set(values)) == 4 and (
+            values[-1] - values[0] == 3
+            or (jump and all(1 <= b - a <= 2 for a, b in zip(values, values[1:])))
+        )
+        if flush4 and straight4:
+            return "族中秘闻"
+        if flush4:
+            return "同族"
+        if straight4:
+            return "连环"
+    if jump and name in ("三方", "双发", "成对", "散证", "同族") and len(cards) == 5:
+        v = sorted(RANKS.index(c[0]) for c in cards)
+        if len(set(v)) == 5 and all(1 <= b - a <= 2 for a, b in zip(v, v[1:])):
+            return "族中秘闻" if name == "同族" else "连环"
+    return name
+
+
 def evaluate(cards, st, joy=(), discards=4):
     """评估一组出牌在给定状态下的 牌型/计分牌/传闻/可信度/分数。"""
     offline = st.get("enhanced") or st.get("offline_eval", False)
     ks = [k["id"] for k in st["knowers"]]
-    if "alliance" in ks:  # 同盟: 月牙=蔷薇, 雪花=羽毛 for suit checks
-        name = classify([c[0] + {"R": "M", "F": "S"}.get(c[1], c[1]) for c in cards])
-    else:
-        name = classify(cards)
     names = [k.get("name") for k in st["knowers"]]
-    if "跳跃" in names and name in ("三方", "双发", "成对", "散证", "同族") and len(cards) == 5:
-        v = sorted(RANKS.index(c[0]) for c in cards)  # 跳跃: straight may skip one rank between cards
-        if len(set(v)) == 5 and all(1 <= b - a <= 2 for a, b in zip(v, v[1:])):
-            name = "族中秘闻" if name == "同族" else "连环"
+    name = _classify_with_rules(cards, names, "alliance" in ks)
     blue, red = st["levels"].get(name, BASE[name])
     cnt = Counter(c[0] for c in cards)
     if "radiate" in ks:  # 辐射: every played card scores
@@ -56,12 +81,16 @@ def evaluate(cards, st, joy=(), discards=4):
     else:
         used = list(cards)
     pair = name in ("成对", "双发", "三方", "三二互证", "四家族")
+    trips = name in ("三方", "三二互证", "四家族")
     flush = name in ("同族", "族中秘闻")
     straight = name in ("连环", "族中秘闻")
+    all_face = "群像" in names
+    hand_levels = st.get("hand_levels") if isinstance(st.get("hand_levels"), dict) else {}
     for c in used:
-        face = c[0] in "JQK"
+        face = all_face or (c[0] in "JQK")
         even = c[0] in "T8642"
-        triggers = (1 + int("奇数至上" in names and c[0] in "A9753")
+        odd = c[0] in "A9753"
+        triggers = (1 + int("奇数至上" in names and odd)
                     + int("偶数至上" in names and even)
                     + int("安可" in names and face))
         for _ in range(triggers):
@@ -73,6 +102,8 @@ def evaluate(cards, st, joy=(), discards=4):
                     red += 2
                 elif effect == "偶合之冠" and even:
                     red += 4
+                elif effect == "奇巧之冠" and odd:
+                    blue += 31
                 elif effect == "首秀" and face:
                     red += 6
                 elif effect == "上流阶层" and face:
@@ -83,6 +114,8 @@ def evaluate(cards, st, joy=(), discards=4):
                     red += 3
             if c in joy:
                 red *= 1.5
+    total_levels = sum(max(0, int(v)) for v in hand_levels.values() if isinstance(v, (int, float)))
+    cur_level = max(0, int(hand_levels.get(name, 0) or 0))
     for k in st["knowers"]:
         n = k.get("name", "")
         if n == "穷途之冠" and discards >= 2:
@@ -96,12 +129,18 @@ def evaluate(cards, st, joy=(), discards=4):
         if n == "双射之冠" and pair:
             red += 8
         # 同盟同族也可能含对子，孪生之冠只加一次。
-        if n == "孪生之冠" and (pair or (offline and flush and len(cnt) < len(used))):
+        if n == "孪生之冠" and (
+            pair or ((offline or st.get("moon_feather")) and flush and len(cnt) < len(used))
+        ):
             blue += 50
         if n == "默契之冠" and name in ("双发", "三二互证"):
             blue += 60
         if n == "二进之冠" and len(used) == 2:
             red += 15
+        if n == "三位之冠" and trips:
+            blue += 80
+        if n == "众者之冠" and trips:
+            red += 12
         if offline and n == "同乐之冠" and flush:
             red += 10
         if offline and n == "镜中之冠" and name in ("双发", "三二互证"):
@@ -124,6 +163,10 @@ def evaluate(cards, st, joy=(), discards=4):
             blue += 20 * (len(cards) - len(used))
         if n == "互斥集" and len(used) >= 2 and len(cnt) == len(cards):
             blue += 60
+        if n == "公信之冠" and total_levels > 0:
+            red += 2 * total_levels
+        if n == "高等教育" and cur_level > 0:
+            blue += 15 * cur_level
         blue += k.get("blue", 0)
         red += k.get("red", 0)
         red *= k.get("mult", 1)

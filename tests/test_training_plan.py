@@ -22,7 +22,7 @@ class TrainingDungeonsTest(unittest.TestCase):
         self.assertEqual(set(training_dungeons.TRAINING_CATEGORIES),
                          set(training_dungeons.category_names()))
         names = training_dungeons.dungeon_names("行装整顿")
-        self.assertEqual(names, ("狼王的狩猎", "督察的管制", "乱党的骚动", "滚石的炮火"))
+        self.assertEqual(names, ("狼王的狩猎", "督察的管制", "乱党的骚动", "滚石的炮火", "异国的挑战", "骑士的决斗"))
         for name in names:
             item = training_dungeons.find_dungeon("行装整顿", name)
             self.assertIsNotNone(item)
@@ -40,8 +40,9 @@ class TrainingDungeonsTest(unittest.TestCase):
         self.assertEqual(training_dungeons.dungeon_names("手法积累"),
                          ("英雄的道路", "护卫的刚韧", "凶手的执意",
                           "亡者的谕示", "救星的援手", "证人的裁决"))
-        self.assertEqual(training_dungeons.dungeon_names("重案回顾"), ("永恒与瞬息",))
+        self.assertEqual(training_dungeons.dungeon_names("重案回顾"), ("永恒与瞬息", "告别与焚毁"))
         self.assertEqual(training_dungeons.training_cost("重案回顾", "永恒与瞬息"), 60)
+        self.assertEqual(training_dungeons.training_cost("重案回顾", "告别与焚毁"), 60)
         # 腐化实验旧截图被裁切（stamina=None），按分类默认 30。
         self.assertEqual(training_dungeons.training_cost("潜质探索", "腐化实验"), 30)
 

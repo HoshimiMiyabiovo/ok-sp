@@ -32,6 +32,7 @@ from tasks.task_ui import apply_task_ui
 
 AUTO_COMBAT_UI_DEFAULT_CONFIG = {
     "释放终结技（大招）": True,
+    "合轴模式": True,
     "红黄闪光化解/闪避": True,
     "闪光提示音辅助": True,
     "战前战后切治疗": False,
@@ -40,6 +41,7 @@ AUTO_COMBAT_UI_DEFAULT_CONFIG = {
 
 AUTO_COMBAT_UI_CONFIG_DESCRIPTION = {
     "释放终结技（大招）": "自动战斗期间是否释放终结技（Q）",
+    "合轴模式": "启用高上限合轴连招（长按蓄力切人、技能后摇取消、考狄莱/灰姑娘微切合轴）",
     "红黄闪光化解/闪避": "实时检测敌人红黄闪光：黄光右键化解、红光 Shift 闪避",
     "闪光提示音辅助": "叠加游戏声音识别红黄提示音，提高化解与闪避反应速度",
     "战前战后切治疗": "战斗开始前与结束后自动切到治疗角色",

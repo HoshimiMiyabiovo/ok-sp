@@ -1,0 +1,8 @@
+{
+  "name": "白银之城 · 实时视觉导航副屏",
+  "short_name": "白银导航",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#101217",
+  "theme_color": "#d4af37"
+}

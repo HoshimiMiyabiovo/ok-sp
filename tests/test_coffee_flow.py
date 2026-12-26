@@ -1183,6 +1183,99 @@ class CoffeeFlowTest(unittest.TestCase):
         self.assertEqual(result["cups_failed"], 1)
         self.assertIn("失败杯数 1", result["summary"])
 
+    def test_overflow_skips_early_at_city_trends_page(self):
+        city_within = make_page("city", [
+            B(rules.NAV_CITY_AFFAIRS, 900, 400, 160, 36),
+            B("240/300", 2200, 50, 140, 36),
+        ])
+        task = FakeCoffeeTask({"Coffee Overflow Threshold": 240}, analyzer=queued_analyzer())
+        task.queue(main_world_page(), esc_menu_page(), city_within)
+        result = task._run_coffee_workshop()
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["skip_reason"], "overflow_threshold")
+        self.assertEqual(result["overflow_threshold"], 240)
+        self.assertEqual(result["balance"], 240)
+        self.assertEqual(result["rounds"], 0)
+        self.assertTrue(result["returned_home"])
+        self.assertNotIn("万能事务", task.clicked_names())
+        self.assertNotIn("开始制作", task.clicked_names())
+        self.assertIn("空闲行程未超上限，已跳过", result["summary"])
+
+    def test_overflow_continues_at_city_trends_when_above_threshold(self):
+        city_above = make_page("city", [
+            B(rules.NAV_CITY_AFFAIRS, 900, 400, 160, 36),
+            B("260/300", 2200, 50, 140, 36),
+        ])
+        menu_above = menu_page()
+        menu_above.boxes.append(B("260/300", 2200, 50, 140, 36))
+        menu_above.texts.append("260/300")
+        analyzer = queued_analyzer(obs_step("step1", [0]), obs_end())
+        task = FakeCoffeeTask(
+            {"Coffee Overflow Threshold": 240, "Max Coffee Rounds": 1},
+            analyzer=analyzer)
+        task.queue(
+            main_world_page(), esc_menu_page(), city_above, affairs_page(), map_page(),
+            prompt_page(), menu_above, menu_above, make_page("session"),
+            claim_page(), skip_dialog_page(), menu_above,
+        )
+        result = task._run_coffee_workshop()
+        self.assertFalse(result["skipped"])
+        self.assertEqual(result["rounds"], 1)
+        self.assertEqual(result["balance"], 260)
+        self.assertIn("开始制作", task.clicked_names())
+
+    def test_overflow_skips_at_menu_and_stops_after_round_drops_to_limit(self):
+        menu_low = menu_page()
+        menu_low.boxes.append(B("200/300", 2200, 50, 140, 36))
+        menu_low.texts.append("200/300")
+        task_skip = FakeCoffeeTask(
+            {"Coffee Overflow Threshold": 240, "Max Coffee Rounds": 2},
+            analyzer=queued_analyzer())
+        task_skip.queue(menu_low)
+        res_skip = task_skip._run_coffee_workshop()
+        self.assertTrue(res_skip["skipped"])
+        self.assertEqual(res_skip["skip_reason"], "overflow_threshold")
+        self.assertEqual(res_skip["balance"], 200)
+        self.assertEqual(res_skip["rounds"], 0)
+        self.assertNotIn("开始制作", task_skip.clicked_names())
+
+        # 开局 260/300 > 240，打 1 局领奖后回到营业菜单 240/300 <= 240 → 自动停止
+        menu_260 = menu_page()
+        menu_260.boxes.append(B("260/300", 2200, 50, 140, 36))
+        menu_260.texts.append("260/300")
+        menu_240 = menu_page()
+        menu_240.boxes.append(B("240/300", 2200, 50, 140, 36))
+        menu_240.texts.append("240/300")
+        analyzer = queued_analyzer(obs_step("step1", [0]), obs_end())
+        task_stop = FakeCoffeeTask({
+            "Coffee Overflow Threshold": 240,
+            "Max Coffee Rounds": 3,
+            "Claim Coffee Reward": True,
+            "Coffee Claim Budget": 60,
+        }, analyzer=analyzer)
+        task_stop.queue(
+            menu_260, menu_260, make_page("session"),
+            claim_page(["260/300"]), claim_page(["260/300"]), receipt_page(),
+            menu_240,
+        )
+        res_stop = task_stop._run_coffee_workshop()
+        self.assertFalse(res_stop["skipped"])
+        self.assertEqual(res_stop["skip_reason"], "overflow_threshold")
+        self.assertEqual(res_stop["rounds"], 1)
+        self.assertEqual(res_stop["claimed"], 1)
+        self.assertEqual(res_stop["balance"], 240)
+        self.assertIn("已降至防溢出上限内", res_stop["summary"])
+
+    def test_overflow_menu_balance_unreadable_fails_without_start(self):
+        task = FakeCoffeeTask(
+            {"Coffee Overflow Threshold": 240, "Max Coffee Rounds": 1},
+            analyzer=queued_analyzer())
+        task.queue(menu_page())  # 菜单不含 N/300 读数
+        with self.assertRaises(TaskDisabledException):
+            task._run_coffee_workshop()
+        self.assertEqual(task.failures[0][1], "coffee_overflow_balance_unreadable")
+        self.assertNotIn("开始制作", task.clicked_names())
+
     def test_cup_failure_stats_from_hold_timeout_and_failed_page(self):
         step3 = CFG.step_by_name("step3")
         control = step3.fire_control
@@ -1234,12 +1327,14 @@ class TaskShellTest(unittest.TestCase):
         self.assertEqual(icon_path.suffix, ".svg")
         self.assertEqual(task.group_name, "活动")
         self.assertIs(task.visible, False)
-        for key in ("启用咖啡工坊", "营业模式", "最多营业局数", "结算处理", "领奖行程预算", "牛奶打发模式"):
+        for key in ("启用咖啡工坊", "营业模式", "最多营业局数", "结算处理", "领奖行程预算",
+                    "空闲行程防溢出上限", "牛奶打发模式"):
             self.assertIn(key, task.default_config)
             self.assertIn(key, task.config_description)
         self.assertIs(task.default_config["启用咖啡工坊"], False)
         self.assertEqual(task.default_config["结算处理"], "跳过不领奖")
         self.assertEqual(task.default_config["领奖行程预算"], 0)
+        self.assertEqual(task.default_config["空闲行程防溢出上限"], 0)
 
     def test_run_admin_gate_and_disabled_switch(self):
         logs = []
