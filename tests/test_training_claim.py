@@ -969,6 +969,55 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertEqual(task.steps, [])
         self.assertEqual(task.clicks, [])
 
+    def test_acquire_centerline_tolerance_strict_at_center(self):
+        # 屏心徽记（0.50w）保持旧 ±6% 屏宽基线：偏 5.2%w 过、偏 7.8%w 拒（假阳性防线不放宽）
+        marker = B(CLAIM_MARKER_FEATURE, 941, 400, 39, 27)  # mcx=960.5≈0.50w
+        task = FakeClaimTask(frames=[(black_frame(), [])])
+        task._foreground_frame()
+        frame = task.frame
+        inside = {"box": B("glow", 1030, 470, 157, 74), "cx": 1060.5}   # 偏 +100px=5.2%w
+        outside = {"box": B("glow", 1130, 470, 157, 74), "cx": 1110.5}  # 偏 +150px=7.8%w
+        ok, reason, _ = task._claim_candidate_consistent(frame, marker, inside)
+        self.assertTrue(ok, reason)
+        ok, reason, _ = task._claim_candidate_consistent(frame, marker, outside)
+        self.assertFalse(ok)
+        self.assertIn("白光中心偏离徽记中线", reason)
+        self.assertIn("±6.0", reason)
+        self.assertIn("@0.50w", reason)
+
+    def test_acquire_centerline_tolerance_relaxed_near_edge_1936(self):
+        # 2026-12-27 19:36 第 4 轮实机几何：徽记 (1490,286) 贴右缘 0.786w、白光中心偏 +141px（7.3%w）。
+        # 旧固定 ±6%（115px）误杀；新容差 t=0.572 → ±8.9%（170px）采信。白光 top=470 只为过顶距门（隔离测中线规则）。
+        marker = B(CLAIM_MARKER_FEATURE, 1490, 286, 39, 27)  # mcx=1509.5=0.786w
+        task = FakeClaimTask(frames=[(black_frame(), [])])
+        task._foreground_frame()
+        frame = task.frame
+        glow = {"box": B("glow", 1572, 470, 157, 74), "cx": 1650.5}   # 偏 +141px
+        ok, reason, _ = task._claim_candidate_consistent(frame, marker, glow)
+        self.assertTrue(ok, reason)
+        glow_beyond = {"box": B("glow", 1631, 470, 157, 74), "cx": 1709.5}  # 偏 +200px=10.4%w
+        ok, reason, _ = task._claim_candidate_consistent(frame, marker, glow_beyond)
+        self.assertFalse(ok)
+        self.assertIn("白光中心偏离徽记中线", reason)
+        self.assertIn("±8.9", reason)
+
+    def test_acquire_centerline_tolerance_caps_at_screen_edge(self):
+        # 容差线性插值封顶屏缘 ±11%：0.88w 处 ±9.8%——偏 9.4%w 过、偏 11.5%w 拒；纯函数端点核对
+        marker = B(CLAIM_MARKER_FEATURE, 1673, 400, 39, 27)  # mcx=1692.5=0.8815w
+        task = FakeClaimTask(frames=[(black_frame(), [])])
+        task._foreground_frame()
+        frame = task.frame
+        inside = {"box": B("glow", 1794, 470, 157, 74), "cx": 1872.5}   # 偏 +180px=9.4%w
+        outside = {"box": B("glow", 1834, 470, 157, 74), "cx": 1912.5}  # 偏 +220px=11.5%w
+        ok, reason, _ = task._claim_candidate_consistent(frame, marker, inside)
+        self.assertTrue(ok, reason)
+        ok, _, _ = task._claim_candidate_consistent(frame, marker, outside)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(
+            TrainingClaimFlowMixin._claim_acquire_x_tolerance(960, 1920), 0.06, places=3)
+        self.assertAlmostEqual(
+            TrainingClaimFlowMixin._claim_acquire_x_tolerance(1920, 1920), 0.11, places=3)
+
     def test_far19m_fixture_glow_cut_by_distance_label_bottom(self):
         # 2026-12-27 17:48:40 实机失败帧 ok_templates/training_claim_far19m.png：19m 处书页徽记是真的沙漏。
         # 原图白色连通域 = 103x68 / 2529px / 宽高比 1.51（「19m」OCR 框 (616,455)-(665,480) 压在光斑上 +

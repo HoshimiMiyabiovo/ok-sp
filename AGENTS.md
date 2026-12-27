@@ -487,6 +487,14 @@
   `test_stamina` 通过。**另见 19:36 实机第 4 轮**：远距模板未命中（只命中墙上同类图标）但白光可见 → 已加
   `_find_claim_far_glow`（area 1500–5000 / width 90–230 / aspect 1.6–3.0 / y 0.20–0.45 + 两帧一致）作为
   `source=glow_far`；本次 17:48 粘连修复未改该分支。**实机复测待做**（`tests/test_launcher_page.py` 超时未跑完）。
+  **2026-12-27 晚补（中线容差位置自适应）**：19:36 帧放大复核——(1490,286) 徽记浮在墙面前、右上带白色小字
+  （疑似距离数字），光旋上方无第二枚徽记，真伪存疑（far-glow 注释判「假书页图标」，未定论）；两种解读下放宽都
+  安全：假图标没有正下方白光走不到中线规则，17:48 白桌类假斑仍被顶距/距离文字门拦住。`_claim_candidate_consistent`
+  的中线一致性容差改位置自适应 `_claim_acquire_x_tolerance`：屏心 ±CLAIM_ACQUIRE_X_RATIO 线性放宽到屏缘
+  ±CLAIM_ACQUIRE_X_RATIO_EDGE=0.11（t=|2·mcx/w−1|；19:36 帧徽记 0.786w、白光偏 +141px 被固定 ±6% 误杀
+  template+glow 全齐的真候选，而 glow_far 形状窗 area≤5000 兜不住 6m+ 白光 5280px+ 的配对候选），拒绝日志带
+  命中位置（如 >±8.9% 屏宽@0.79w）。`tests/test_training_claim.py` 新增 3 项（屏心基线不变 / 19:36 几何采信 /
+  屏缘封顶）共 54 项通过，`test_one_dragon`/`test_stamina` 58 项通过；实机复测仍待做。
 - `OneDragonTask`（一条龙，`tasks/one_dragon.py`，2026-12-18；2026-12-19 追加城市地产与侦探行令；
   2026-12-20 追加通关后回沙漏领奖与启动时商城月度检测）：复用 `MallFlowMixin` / `EstateFlowMixin` /
   `TodoDailyFlowMixin` / `StaminaFlowMixin` / `TrainingClaimFlowMixin` / `MailClaimMixin` /
@@ -649,6 +657,17 @@
   `setUpClass` 把 `config['screenshots_folder']` 指向 `.temp/oksp_test_screenshots_*` 临时目录、
   `tearDownClass` 清理，并保留守卫测试 `test_screenshots_folder_isolated_from_real_evidence`；
   新单测若要用 `TaskTestCase`/`init_ok` 必须照做。
+- **离线单测不得改写真实 `configs/`**：ok-script `Config.verify_config` / `__setitem__` 会把任务配置
+  落盘，真实 executor 构造 `AutoCombatTask` 再改内部键（`Combat Features` 等 3 键）就会污染本机
+  `configs/AutoCombatTask.json`（2026-12-27 审计复现）。`LauncherHomePageTest.setUpClass` 已把
+  `config['config_folder']` 指向 `.temp/oksp_test_configs_*`、`tearDownClass` 清理，守卫测试
+  `test_config_folder_isolated_from_real_configs` 锁定；新 `TaskTestCase`/`init_ok` 单测同样照做。
+  `.gitignore` 已忽略 `*.bak*`，勿把整文件备份副本留在 `tasks/`、`tests/`。
+- 截图目录容量兜底：上游 `_cleanup_folders` 在目录超 300MB 时整目录清空（实机失败取证图也会连带删）。
+  已由 `tasks/screenshot_retention.py` 换成同构实现放宽到 **800MB**（`SCREENSHOT_LIMIT_MB`，
+  `config.py` 导入即调 `install_screenshot_retention()` 挂到 `Screenshot._cleanup_folders`；
+  其余逐行保持上游语义，含 debug 清空分支），`tests/test_screenshot_retention.py` 锁定
+  500/799MB 只做 7 天清理、801MB 才整目录清空。
 - 模板源图放 `ok_templates/` 并写进 `ok_templates/coco_annotations.json`，
   用 `FeatureSet.generate_templates` 导出到 `assets/templates/`；**不要手裁运行时 PNG 代替模板管线**。
 - 游戏截图入库前必须涂掉 UID/昵称/延迟等个人信息（见 `ok_templates/main_world.png` 左下角涂黑区），

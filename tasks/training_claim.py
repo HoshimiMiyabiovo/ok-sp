@@ -117,7 +117,10 @@ CLAIM_GLOW_GROWTH_RATIO = 0.03       # 前进一步白光面积至少涨 3% 才�
 # 切掉上方像素再找白光（切后 103x42 / 2201px / 2.45），修复见 `_find_claim_glow`。同时把「初始获取」与「获取后
 # 对准/逼近」分开：获取前只采信 template+glow 且通过一致性校验的候选（独立白光/自由距离文字不打断整圈扫描），
 # 未知来源的独立白光（如 17:48 帧里 7497px 的石台受光面）在获取前不再被当成候选。
-CLAIM_ACQUIRE_X_RATIO = 0.06          # 获取前：白光中心须在徽记正下方 ±6% 屏宽（6m 实测 0.5px、3m 23.5px）
+CLAIM_ACQUIRE_X_RATIO = 0.06          # 获取前：白光中心须在徽记正下方 ±6% 屏宽（屏心基线，6m 实测 0.5px、3m 23.5px）
+CLAIM_ACQUIRE_X_RATIO_EDGE = 0.11     # 命中点贴屏缘时线性放宽上限 ±11% 屏宽（透视错位随离屏心距离增大；
+                                      # 2026-12-27 19:36 第 4 轮：徽记 0.786w、白光偏 +141px 被固定 ±6% 误杀，
+                                      # 见 _claim_acquire_x_tolerance）
 CLAIM_ACQUIRE_TOP_GAP_RATIO = 0.03    # 未读到距离文字时：白光上沿须低于徽记底边 ≥3% 屏高（6m 83px、3m 110px）
 CLAIM_ACQUIRE_LABEL_TOUCH_TOL_RATIO = 0.004  # 读到距离文字时以文字底边为界（容差 ±0.4% 屏高=4px；19m 实机 OCR 底边 480、切齐后白光上沿 481）
 CLAIM_DEGRADE_SCAN_TURNS = 12         # 整圈（Claim Scan Max Turns）无候选后才允许的有界降级扫描步数
@@ -549,11 +552,29 @@ class TrainingClaimFlowMixin:
             return None
         return second
 
+    @staticmethod
+    def _claim_acquire_x_tolerance(mcx, width):
+        """获取前「白光中心-徽记中线」容差：屏心 ±6% 线性放宽到屏缘 ±11% 屏宽。
+
+        2026-12-27 19:36 第 4 轮复盘：斜视角下沙漏贴屏幕右缘（徽记 0.786w）时，头顶徽记与地面白光
+        在透视投影下水平错开 +141px，固定 ±6% 把 template+glow 全齐的真候选当背景图标拒掉；而
+        glow_far 形状窗（area≤5000）兜不住 6m+ 白光 5280px+ 的配对候选。错位是命中点位置的函数：
+        t=|2·mcx/w−1|（0=屏心、1=屏缘），容差线性插值 6%→11%。屏心基线与 6m/3m 实测（0.5px/23.5px）
+        不变；假图标没有正下方白光走不到本规则，17:48 白桌类假斑仍被「顶距/距离文字」门拦住。
+        """
+        if width <= 0:
+            return CLAIM_ACQUIRE_X_RATIO
+        t = abs(2.0 * float(mcx) / float(width) - 1.0)
+        t = min(1.0, max(0.0, t))
+        return CLAIM_ACQUIRE_X_RATIO + (CLAIM_ACQUIRE_X_RATIO_EDGE - CLAIM_ACQUIRE_X_RATIO) * t
+
     def _claim_candidate_consistent(self, frame, marker, glow):
         """获取前校验 template+glow 候选，返回 (ok, reason, dist_m)。
 
         2026-12-27 17:48 复盘：非头顶近距时要求：
-        - 白光中心在徽记中线 ±CLAIM_ACQUIRE_X_RATIO 屏宽内；
+        - 白光中心在徽记中线容差内（屏心 ±CLAIM_ACQUIRE_X_RATIO 屏宽，贴屏缘按
+          `_claim_acquire_x_tolerance` 线性放宽到 ±CLAIM_ACQUIRE_X_RATIO_EDGE；19:36 帧徽记 0.786w、
+          白光偏 +141px，旧固定 6% 会误杀）；
         - 读到距离文字时：以文字底边为界（白光上沿允许贴着文字底边，容差
           CLAIM_ACQUIRE_LABEL_TOUCH_TOL_RATIO；远距时白光与徽记的屏幕间距本来就会缩到 <3% 屏高，
           19m 实机：徽记底 451、距离文字 OCR 底边 480、切齐后白光上沿 481，旧版固定 3% 屏高 / +0.5% 屏高
@@ -575,10 +596,12 @@ class TrainingClaimFlowMixin:
         glow_top = float(glow_box.y) if glow_box is not None else None
         if mcy <= height * CLAIM_OVERHEAD_Y_RATIO:
             return True, "overhead（近距头顶、距离文字消失，沿用正下方白光校验）", None
-        if abs(glow_cx - mcx) > width * CLAIM_ACQUIRE_X_RATIO:
+        x_tol_ratio = self._claim_acquire_x_tolerance(mcx, width)
+        if abs(glow_cx - mcx) > width * x_tol_ratio:
             return False, (
-                "白光中心偏离徽记中线 %+.0fpx（>±%.0f%% 屏宽）"
-                % (glow_cx - mcx, CLAIM_ACQUIRE_X_RATIO * 100)), None
+                "白光中心偏离徽记中线 %+.0fpx（>±%.1f%% 屏宽@%.2fw）"
+                % (glow_cx - mcx, x_tol_ratio * 100,
+                   min(1.0, max(0.0, mcx / float(width))))), None
         dist_box, dist_m = self._read_distance_under_marker_detail(frame, marker)
         if glow_top is not None:
             if dist_box is not None:

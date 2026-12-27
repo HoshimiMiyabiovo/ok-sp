@@ -310,6 +310,7 @@ class LauncherHomePageTest(TaskTestCase):
     task_class = LauncherTask
     config = copy.deepcopy(config)
     screenshot_dir = None
+    config_dir = None
 
     @classmethod
     def setUpClass(cls):
@@ -321,7 +322,14 @@ class LauncherHomePageTest(TaskTestCase):
         cls.screenshot_dir = os.path.join(
             ROOT, ".temp", f"oksp_test_screenshots_{os.getpid()}_{time.time_ns()}")
         os.makedirs(cls.screenshot_dir, exist_ok=True)  # 自建目录，避开沙箱 mkdtemp 的 0700 坑
+        # ok-script 的 Config 在 verify_config / __setitem__ 时会 save_file 落盘：本类用真实
+        # executor 构造 AutoCombatTask 并改内部键，若不隔离就会把内部键写进本机
+        # configs/AutoCombatTask.json（2026-12-27 审计复现）。配置目录同样重定向到 .temp。
+        cls.config_dir = os.path.join(
+            ROOT, ".temp", f"oksp_test_configs_{os.getpid()}_{time.time_ns()}")
+        os.makedirs(cls.config_dir, exist_ok=True)
         cls.config = copy.deepcopy(config)
+        cls.config["config_folder"] = cls.config_dir
         cls.config["screenshots_folder"] = cls.screenshot_dir
         super().setUpClass()
 
@@ -331,6 +339,7 @@ class LauncherHomePageTest(TaskTestCase):
             super().tearDownClass()
         finally:
             shutil.rmtree(cls.screenshot_dir, ignore_errors=True)
+            shutil.rmtree(cls.config_dir, ignore_errors=True)
 
     def test_screenshots_folder_isolated_from_real_evidence(self):
         """单测的 debug 模式会清空配置的截图目录：必须指向 .temp 临时目录，不能碰仓库 screenshots/。"""
@@ -344,6 +353,21 @@ class LauncherHomePageTest(TaskTestCase):
             self.assertNotEqual(path, real, "测试截图目录不能指向真实取证目录 screenshots/")
             self.assertFalse(path.startswith(real + os.sep), "测试截图目录不能落在真实取证目录下")
             self.assertTrue(path.startswith(temp_root), f"测试截图目录必须落在 .temp 下: {value}")
+
+    def test_config_folder_isolated_from_real_configs(self):
+        """真任务配置会落盘：测试的 config_folder 必须指向 .temp 临时目录，不能改写本机 configs/。"""
+        from ok import og
+        from ok.util.config import Config
+        real = os.path.normcase(os.path.abspath(os.path.join(ROOT, "configs")))
+        temp_root = os.path.normcase(os.path.abspath(os.path.join(ROOT, ".temp"))) + os.sep
+        configured = [self.config.get("config_folder"), og.config.get("config_folder"),
+                      Config.config_folder]
+        for value in configured:
+            self.assertTrue(value, "测试必须显式配置临时配置目录")
+            path = os.path.normcase(os.path.abspath(value))
+            self.assertNotEqual(path, real, "测试配置目录不能指向真实本机配置 configs/")
+            self.assertFalse(path.startswith(real + os.sep), "测试配置目录不能落在真实配置目录下")
+            self.assertTrue(path.startswith(temp_root), f"测试配置目录必须落在 .temp 下: {value}")
 
     def test_start_button_found_inside_button_rect(self):
         self.set_image(str(FIXTURE))
@@ -1213,7 +1237,7 @@ class LauncherHomePageTest(TaskTestCase):
         task = AutoCombatTask(self.task.executor, None)
         task.feature_set = ok.feature_set
         task.after_init(executor=ok.task_executor, scene=ok.task_executor.scene)
-        # 固定用默认取证特征，避免受本机运行时 configs/AutoCombatTask.json 影响
+        # 固定用默认取证特征（配置目录已隔离到 .temp，这里的赋值只落盘到测试临时配置）
         task.config["Combat Features"] = ",".join(DEFAULT_COMBAT_FEATURE_NAMES)
         task.config["Combat Feature Threshold"] = 0.7
         task.config["Execute Prompt Feature"] = EXECUTE_PROMPT_FEATURE
@@ -1610,7 +1634,7 @@ class LauncherHomePageTest(TaskTestCase):
     def test_execute_prompt_feature_config_and_robust_fallback_disabled(self):
         self.set_image(str(EXECUTE_PROMPT_FIXTURE))
         task = self._auto_combat_task()
-        # 任务配置会持久化到 configs/AutoCombatTask.json：测试改值前登记恢复，避免污染本机设置
+        # 任务配置会持久化（测试配置目录已隔离到 .temp）：改值前仍登记恢复，保持用例间清洁
         original_feature = task.config.get("Execute Prompt Feature", EXECUTE_PROMPT_FEATURE)
         self.addCleanup(lambda: task.config.__setitem__("Execute Prompt Feature", original_feature))
         task.config["Execute Prompt Feature"] = ""

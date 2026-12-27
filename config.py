@@ -20,6 +20,7 @@ from tasks.combat.hotkeys import make_combat_hotkey_option
 from tasks.game_env import GAME_EXE as GAME_PROCESS_NAME, make_game_install_option
 from tasks.game_env import migrate_legacy_task_config
 from tasks.preview_privacy import install as install_preview_privacy
+from tasks.screenshot_retention import install as install_screenshot_retention
 from tasks.ui_config import migrate_ui_configs
 from tasks.wgc_compat import install as install_wgc_compat
 
@@ -62,6 +63,10 @@ migrate_ui_configs(ROOT / "configs")
 # ok-script 3.0.13 把 WGC 可用性误绑到无边框功能版本（20348）：在 Windows 10
 # 19041–20347 上补一个激活探针，避免 WGC 被静默禁用；区间外/非 Windows 是 no-op。
 install_wgc_compat()
+
+# ok-script 3.0.13 截图目录自动清空阈值写死 300MB（超了整目录清空，连同失败取证图一起删）；
+# 放宽到 800MB（见 tasks/screenshot_retention.py，幂等；debug 分支仍按上游行为，单测靠重定向截图目录隔离）。
+install_screenshot_retention()
 
 config = {
     "version": version,
