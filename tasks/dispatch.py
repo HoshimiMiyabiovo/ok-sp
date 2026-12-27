@@ -34,6 +34,11 @@ from tasks.task_ui import apply_task_ui
 DISPATCH_EVIDENCE = EvidenceLevel.PLANNED
 DISPATCH_GATE_KEY = "Run Estate Dispatch"
 DISPATCH_ASSIST_ENTRY_TEXT = "协助"
+# 2026-12-27 提权实机：城市地产页右上角的协助入口只有圆形图标 + 下方计数「0/0」（OCR 无「协助」文字），
+# 点计数文本（1820,195,38,23 → 中心 1839,207@1920x1080）才能进入「协助总览」；计数会随协助次数变化。
+DISPATCH_ASSIST_ENTRY_PATTERN = r"^\d+\s*[/／]\s*\d+$"
+# 2026-12-27 提权实机：本账号协助总览页「协助」页签正文是「暂无地标建筑」（没有一键协助/空闲角色/开始按钮）。
+DISPATCH_EMPTY_TEXTS = "暂无地标建筑"
 # 右侧「协助」入口位置参考 daily.py estate()：点击 (1225,110)@1280x720 ≈ (0.957,0.153)
 DISPATCH_ASSIST_ENTRY_REGION = "0.5,0.0,1.0,0.5"
 DISPATCH_INCOME_TEXTS = "当前可领取,已达上限"
@@ -72,9 +77,11 @@ DISPATCH_DEFAULT_CONFIG = {
     "Main World Threshold": 0.70,
     "UI Timeout": UI_TIMEOUT,
     "Dispatch Assist Entry Text": DISPATCH_ASSIST_ENTRY_TEXT,
+    "Dispatch Assist Entry Pattern": DISPATCH_ASSIST_ENTRY_PATTERN,
     "Dispatch Assist Entry Region": DISPATCH_ASSIST_ENTRY_REGION,
     "Dispatch Income Texts": DISPATCH_INCOME_TEXTS,
     "Dispatch Income Region": DISPATCH_INCOME_REGION,
+    "Dispatch Empty Texts": DISPATCH_EMPTY_TEXTS,
     "Dispatch Report Text": DISPATCH_REPORT_TEXT,
     "Dispatch Team Text": DISPATCH_TEAM_TEXT,
     "Dispatch Overview Text": DISPATCH_OVERVIEW_TEXT,
@@ -105,9 +112,12 @@ DISPATCH_CONFIG_DESCRIPTION = {
         "是否执行一键派遣（默认 False；协助报告/编队页面与按钮均未实机验证 offline/planned，"
         "先覆盖配置并单独手跑核对后再开启）"),
     "Dispatch Assist Entry Text": "城市地产页右侧协助入口文案（默认「协助」）",
+    "Dispatch Assist Entry Pattern": ("城市地产页右上角协助入口的 OCR 计数正则（默认匹配「0/0」这类计数；"
+                                      "2026-12-27 实机该入口只有图标+计数、没有「协助」文字）"),
     "Dispatch Assist Entry Region": "协助入口搜索区域比例 x1,y1,x2,y2（参考 (1225,110)@1280x720）",
     "Dispatch Income Texts": "左上地产收益可领标签文案列表（逗号分隔，默认「当前可领取,已达上限」）",
     "Dispatch Income Region": "左上收益标签搜索区域比例 x1,y1,x2,y2（参考 (237,76)@1280x720）",
+    "Dispatch Empty Texts": "协助页明确无内容时的文案（默认「暂无地标建筑」，命中则跳过不点任何按钮）",
     "Dispatch Report Text": "协助报告页标题文案（默认「协助报告」）",
     "Dispatch Team Text": "协助编队页标题文案（默认「协助编队」，未实机取证）",
     "Dispatch Overview Text": "协助总览页文案（默认「协助总览」）",
@@ -223,6 +233,8 @@ class DispatchFlowMixin(EstateFlowMixin):
                                                     DISPATCH_INCOME_TEXTS.split(","))),
             cost_keywords=tuple(self._dispatch_list("Dispatch Cost Keywords",
                                                      dispatch_rules.COST_KEYWORDS)),
+            empty_texts=tuple(self._dispatch_list("Dispatch Empty Texts",
+                                                   DISPATCH_EMPTY_TEXTS.split(","))),
         )
 
     # ---------------- 取帧 ----------------
@@ -369,11 +381,20 @@ class DispatchFlowMixin(EstateFlowMixin):
         if entry is None:
             entry = dispatch_rules.find_matching_box(items, (labels.assist_entry,), contains=False)
         if entry is None:
+            # 2026-12-27 实机兜底：右上角入口是计数文本（如「0/0」），只在入口区域里找，避免误点页内其它分数。
+            pattern_text = self._dispatch_text("Dispatch Assist Entry Pattern",
+                                               DISPATCH_ASSIST_ENTRY_PATTERN)
+            try:
+                pattern = re.compile(pattern_text)
+            except re.error:
+                pattern = re.compile(DISPATCH_ASSIST_ENTRY_PATTERN)
+            entry = dispatch_rules.find_box_by_pattern(in_region, pattern)
+        if entry is None:
             self._fail_with_evidence(
                 "一键派遣：城市地产页未识别到右侧「%s」入口" % labels.assist_entry,
                 "dispatch_assist_entry_missing")
         self._ensure_foreground()
-        self.log_info("一键派遣：点击右侧「%s」入口: %s" % (labels.assist_entry, entry))
+        self.log_info("一键派遣：点击右侧「%s」入口（或计数入口）: %s" % (labels.assist_entry, entry))
         self.click(entry, after_sleep=ESC_SETTLE_SEC)
 
     def _dispatch_wait_assist_view(self, labels, timeout=None):
@@ -421,6 +442,11 @@ class DispatchFlowMixin(EstateFlowMixin):
                     self._fail_with_evidence(
                         "一键派遣：协助页面出现费用/解锁等风险文案，未点击",
                         "dispatch_risk_text")
+                if dispatch_rules.has_empty_state(items, labels):
+                    self.log_info(
+                        "一键派遣：协助页面显示「%s」，当前没有可协助的地标建筑/角色，跳过（不点任何按钮）"
+                        % "/".join(labels.empty_texts))
+                    return "暂无地标建筑，跳过"
                 quick = dispatch_rules.find_button(items, labels.quick_texts)
                 if quick is not None:
                     return self._dispatch_click_quick(labels, quick)

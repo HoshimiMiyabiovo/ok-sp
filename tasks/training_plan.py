@@ -812,7 +812,11 @@ def plan_from_config(config, *, stamina, max_unlocked=None, weekly_reward_remain
 
 
 def verify_scene_stamina(expected, scene, *, tolerance=0):
-    """用场景读数核对精力：返回 (ok, reason)。默认严格相等（tolerance=0，不放宽）。"""
+    """用场景读数核对精力：返回 (ok, reason)。
+
+    2026-12-27 提权实机校准：只允许**向上的自然恢复容差**（默认 0）；
+    向下不放宽——场景精力低于预期说明多扣了/算错了，必须 fail-closed。
+    """
     if expected is None or isinstance(expected, bool) or not isinstance(expected, int):
         return False, "缺少预期精力值，无法核对"
     if scene is None or isinstance(scene, bool) or not isinstance(scene, int):
@@ -821,15 +825,15 @@ def verify_scene_stamina(expected, scene, *, tolerance=0):
         tol = max(0, int(tolerance or 0))
     except (TypeError, ValueError):
         tol = 0
-    if scene < expected - tol:
+    if scene < expected:
         return False, "场景精力 %d 低于预期 %d（可能已额外消耗）" % (scene, expected)
     if scene > expected + tol:
-        return False, "场景精力 %d 高于预期 %d（超出容差 %d）" % (scene, expected, tol)
+        return False, "场景精力 %d 高于预期 %d（自然恢复容差 %d 已用尽）" % (scene, expected, tol)
     return True, ""
 
 
 def verify_stamina_after_claim(before, cost, scene_after, *, tolerance=0):
-    """领奖后核对：场景余额必须等于 领奖前余额 - 本次消耗（容差默认 0）。"""
+    """领奖后核对：场景余额必须等于 领奖前余额 - 本次消耗（向上自然恢复容差默认 0，向下严格）。"""
     if before is None or cost is None or isinstance(before, bool) or isinstance(cost, bool):
         return False, "缺少领奖前精力或消耗值，无法核对"
     expected = int(before) - int(cost)

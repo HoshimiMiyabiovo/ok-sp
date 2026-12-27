@@ -62,6 +62,12 @@ DIALOG_MARKER_TEXTS = ("敌方情报", "进入历练")
 COMBAT_MARKER_TEXT = "击败所有敌人"
 UI_TIMEOUT = 15
 ESC_SETTLE_SEC = 1.5
+# 2026-12-27 实机：走到沙漏边缘识别到「开启历练」后按 F 被吞（18s 后仍停在提示前、无详情页）；
+# 提示仍在时允许有界重按（不盲按：提示消失就不再按），每次等待 6s，总预算与旧 UI Timeout 接近。
+# 与 ESC 同口径：20ms 默认短按偶尔被吞，交互 F 按住 70ms 再松开。
+OPEN_PROMPT_MAX_ATTEMPTS = 3
+OPEN_PROMPT_ATTEMPT_WAIT = 6.0
+OPEN_PROMPT_HOLD_SEC = 0.07
 APPROACH_STEP_SEC = 0.18
 APPROACH_STEPS = 12
 APPROACH_SETTLE_SEC = 0.35
@@ -812,16 +818,36 @@ class StaminaFlowMixin:
         if getattr(self, "_training_detail_open", False):
             self.log_info("已在副本详情页，跳过按 F 开启历练")
             return
-        self._ensure_foreground()
-        self.log_info(f"按 F 交互「{OPEN_PROMPT_TEXT}」")
-        self.send_key("f", after_sleep=ESC_SETTLE_SEC)
-        if not self._wait_dungeon_dialog():
-            markers = self._training_dialog_markers()
-            self._fail_with_evidence(
-                f"按 F 后未进入「{self._training_dungeon_name()}」详情页"
-                f"（未同时识别到「{'」「'.join(markers)}」）",
-                "stamina_dialog_failed")
-        self.log_info("已打开历练副本详情页")
+        for attempt in range(1, OPEN_PROMPT_MAX_ATTEMPTS + 1):
+            self._ensure_foreground()
+            if attempt == 1:
+                self.log_info(f"按 F 交互「{OPEN_PROMPT_TEXT}」")
+            else:
+                self.log_info(
+                    f"按 F 后未进入详情页但「{OPEN_PROMPT_TEXT}」提示仍在：重按 F"
+                    f"（第 {attempt}/{OPEN_PROMPT_MAX_ATTEMPTS} 次）")
+            self.send_key(
+                "f", down_time=OPEN_PROMPT_HOLD_SEC, after_sleep=ESC_SETTLE_SEC)
+            if self._wait_dungeon_dialog(timeout=OPEN_PROMPT_ATTEMPT_WAIT):
+                self.log_info("已打开历练副本详情页")
+                return
+            if attempt >= OPEN_PROMPT_MAX_ATTEMPTS:
+                break
+            if not self._open_prompt_still_visible():
+                break
+        markers = self._training_dialog_markers()
+        self._fail_with_evidence(
+            f"按 F 后未进入「{self._training_dungeon_name()}」详情页"
+            f"（未同时识别到「{'」「'.join(markers)}」）",
+            "stamina_dialog_failed")
+
+    def _open_prompt_still_visible(self):
+        """重按 F 前复核「开启历练」提示仍在（提示消失/取帧失败都不盲按）。"""
+        try:
+            return bool(self._prompt_visible())
+        except Exception as exc:
+            self.log_info(f"复核「{OPEN_PROMPT_TEXT}」提示失败（不再重按）: {exc}")
+            return False
 
     def _wait_dungeon_dialog(self, timeout=None):
         deadline = time.time() + (self._ui_timeout() if timeout is None else timeout)

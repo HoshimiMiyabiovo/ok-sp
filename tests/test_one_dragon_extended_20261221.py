@@ -188,6 +188,41 @@ class OneDragonExtendedFlowTest(unittest.TestCase):
         self.assertIn("红藤秘弈已执行", joined)
         self.assertIn("希尔伯特旅馆 旅馆完成", joined)
 
+    def test_dispatch_and_active_boost_subtask_gates_forced_on(self):
+        # 2026-12-27 实机/走读：子任务默认 Run Estate Dispatch / Run Active Boost=False，
+        # 一条龙勾选后旧实现没打开子任务开关 → 步骤直接返回「未启用」假死。
+        task = FakeOneDragon({
+            "商城月度采购": False, "待办事项": False, "邮箱领取": False,
+            "城市地产收益": False, "历练清体力": False, "侦探行令": False,
+            "实验性日常项目": ["一键派遣", "补活跃"],
+        })
+        seen = {}
+
+        def dispatch():
+            seen["dispatch"] = task.config.get("Run Estate Dispatch")
+            return "暂无地标建筑，跳过"
+
+        def boost():
+            seen["boost"] = task.config.get("Run Active Boost")
+            return "已补活跃"
+
+        with mock.patch("tasks.one_dragon.is_admin", return_value=True), \
+                mock.patch.object(task, "_assert_claim_journal_clear"), \
+                mock.patch.object(task, "_attach_game"), \
+                mock.patch.object(task, "_ensure_main_world"), \
+                mock.patch.object(task, "_seed_team_memory"), \
+                mock.patch.object(task, "_claim_estate_dispatch", side_effect=dispatch), \
+                mock.patch.object(task, "_run_active_boost", side_effect=boost):
+            task.run()
+        self.assertIs(seen["dispatch"], True)
+        self.assertIs(seen["boost"], True)
+        joined = "；".join(task.logs)
+        self.assertIn("一键派遣 暂无地标建筑，跳过", joined)
+        self.assertIn("补活跃 已补活跃", joined)
+        # 临时合并视图结束后恢复，不污染宿主配置
+        self.assertNotIn("Run Estate Dispatch", task.config)
+        self.assertNotIn("Run Active Boost", task.config)
+
     def test_enhanced_training_uses_session_instead_of_legacy_loop(self):
         task = FakeOneDragon({
             "Run Mall Monthly": False, "Run Todo Daily": False, "Claim Mail": False,

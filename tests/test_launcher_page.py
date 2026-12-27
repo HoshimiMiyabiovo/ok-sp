@@ -54,8 +54,10 @@
 import copy
 import os
 import re
+import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -307,6 +309,41 @@ EXECUTE_PROMPT_NEGATIVE_FIXTURES = (
 class LauncherHomePageTest(TaskTestCase):
     task_class = LauncherTask
     config = copy.deepcopy(config)
+    screenshot_dir = None
+
+    @classmethod
+    def setUpClass(cls):
+        # ok-script 测试脚手架 init_ok() 会强制 config['debug']=True，而 Screenshot 初始化时的
+        # 目录清理（ok/core/screenshot.py::_cleanup_folders）在「debug 且配置了 screenshots_folder」
+        # 时会直接清空该文件夹 → 跑一次离线回归就把实机取证图 screenshots/ 全删了
+        # （2026-12-27 12-20/12-25/12-26 的取证图均被单测清空）。
+        # 测试必须把截图目录重定向到仓库内临时目录（.temp/ 已 gitignore），绝不能指向 screenshots/。
+        cls.screenshot_dir = os.path.join(
+            ROOT, ".temp", f"oksp_test_screenshots_{os.getpid()}_{time.time_ns()}")
+        os.makedirs(cls.screenshot_dir, exist_ok=True)  # 自建目录，避开沙箱 mkdtemp 的 0700 坑
+        cls.config = copy.deepcopy(config)
+        cls.config["screenshots_folder"] = cls.screenshot_dir
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            shutil.rmtree(cls.screenshot_dir, ignore_errors=True)
+
+    def test_screenshots_folder_isolated_from_real_evidence(self):
+        """单测的 debug 模式会清空配置的截图目录：必须指向 .temp 临时目录，不能碰仓库 screenshots/。"""
+        from ok import og
+        real = os.path.normcase(os.path.abspath(os.path.join(ROOT, "screenshots")))
+        temp_root = os.path.normcase(os.path.abspath(os.path.join(ROOT, ".temp"))) + os.sep
+        configured = [self.config.get("screenshots_folder"), og.config.get("screenshots_folder")]
+        for value in configured:
+            self.assertTrue(value, "测试必须显式配置临时截图目录")
+            path = os.path.normcase(os.path.abspath(value))
+            self.assertNotEqual(path, real, "测试截图目录不能指向真实取证目录 screenshots/")
+            self.assertFalse(path.startswith(real + os.sep), "测试截图目录不能落在真实取证目录下")
+            self.assertTrue(path.startswith(temp_root), f"测试截图目录必须落在 .temp 下: {value}")
 
     def test_start_button_found_inside_button_rect(self):
         self.set_image(str(FIXTURE))

@@ -33,6 +33,7 @@ from tasks.stamina import (
     WEEKLY_EXIT_TEXT,
 )
 from tasks.training_claim import (
+    DEFAULT_STAMINA_REGEN_TOLERANCE,
     TRAINING_CLAIM_CONFIG_DESCRIPTION,
     TRAINING_CLAIM_DEFAULT_CONFIG,
 )
@@ -224,7 +225,8 @@ class TrainingFlowMixin:
             "mode": plan.multiplier_mode,
             "reserve": plan.reserve,
             "budget_cap": plan.effective_budget,
-            "tolerance": max(0, self._cfg_int("Training Stamina Tolerance", 0)),
+            "tolerance": max(0, self._cfg_int(
+                "Training Stamina Tolerance", DEFAULT_STAMINA_REGEN_TOLERANCE)),
             "max_rounds": len(plan.rounds),
             "spent": 0,
             "rounds_claimed": 0,
@@ -330,7 +332,8 @@ class TrainingFlowMixin:
             "mode": mode,
             "reserve": reserve,
             "budget_cap": effective_budget,
-            "tolerance": max(0, self._cfg_int("Training Stamina Tolerance", 0)),
+            "tolerance": max(0, self._cfg_int(
+                "Training Stamina Tolerance", DEFAULT_STAMINA_REGEN_TOLERANCE)),
             "max_rounds": max_iterations,
             "spent": 0,
             "rounds_claimed": 0,

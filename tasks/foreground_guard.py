@@ -50,8 +50,6 @@ def _api():
     u.GetWindowTextW.restype = ctypes.c_int
     u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)]
     u.GetWindowThreadProcessId.restype = wt.DWORD
-    u.GetCurrentThreadId.argtypes = ()
-    u.GetCurrentThreadId.restype = wt.DWORD
     u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     u.SetForegroundWindow.restype = ctypes.c_int
     u.BringWindowToTop.argtypes = [ctypes.c_void_p]
@@ -64,6 +62,14 @@ def _api():
     u.AttachThreadInput.restype = ctypes.c_int
     u.keybd_event.argtypes = [wt.BYTE, wt.BYTE, wt.DWORD, ctypes.c_size_t]
     u.keybd_event.restype = None
+    # GetCurrentThreadId 在 kernel32 而不是 user32！以前写成 u.GetCurrentThreadId 会让 _api()
+    # 每次都在这一行抛 AttributeError，被各函数 except 吞成 False/0：前台守卫整条失灵
+    # （2026-12-27 实机：LauncherTask 冷启动把可见窗口报成 IsWindowVisible=False 卡满 120s）。
+    # 挂到 u 上保留 `_api().GetCurrentThreadId()` 旧调用点与离线 FakeApi 测试兼容。
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentThreadId.argtypes = ()
+    k.GetCurrentThreadId.restype = wt.DWORD
+    u.GetCurrentThreadId = k.GetCurrentThreadId
     _user32_cache = u
     return u
 

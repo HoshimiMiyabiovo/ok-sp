@@ -465,6 +465,10 @@ class VerifyAndSummaryTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("高于预期", reason)
         self.assertEqual(training_plan.verify_scene_stamina(90, 93, tolerance=3), (True, ""))
+        # 2026-12-27 实机：允许多轮间的自然恢复（向上 ≤ tolerance），向下即使带容差也不放宽
+        self.assertEqual(training_plan.verify_scene_stamina(162, 163, tolerance=3), (True, ""))
+        self.assertFalse(training_plan.verify_scene_stamina(90, 89, tolerance=3)[0])
+        self.assertFalse(training_plan.verify_scene_stamina(90, 94, tolerance=3)[0])
         ok, reason = training_plan.verify_scene_stamina(90, None)
         self.assertFalse(ok)
         self.assertIn("未读到场景精力", reason)

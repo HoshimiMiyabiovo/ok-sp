@@ -521,34 +521,40 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertIsNone(task._claim_journal_override.pending)
 
     def test_turns_camera_then_approaches_when_prompt_not_in_view(self):
+        marker = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
         task = FakeClaimTask(frames=[
             (None, []),
             (None, []),
-            (None, [B("6m", 936, 327, 41, 14)]),
+            (glow_frame(), [B("6m", 936, 327, 41, 14)]),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
             (None, success_boxes(30)),
         ])
+        task.marker_frames = [[], [], [marker], [], [], [], []]
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
         self.assertEqual(task.turns, [(1800, 0), (1800, 0)])
         self.assertEqual(task.steps, [("w", 0.18)])
         self.assertTrue(task.has_log("转向 2 步，行走 1 步"))
+        self.assertTrue(task.has_log("沙漏候选获取（source=template, 初始扫描 2 步"))
 
     def test_aligns_off_center_marker_before_walking(self):
+        marker_off = B(CLAIM_MARKER_FEATURE, 1361, 290, 39, 27)  # 中心 x=1380.5 → err +420.5
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
         task = FakeClaimTask(frames=[
-            (None, [B("6m", 1380, 300, 40, 16)]),
-            (None, [B("6m", 940, 300, 40, 16)]),
+            (glow_frame(cx=1380, cy=445), []),
+            (glow_frame(), []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
             (None, success_boxes(30)),
         ])
+        task.marker_frames = [[marker_off], [marker_ok], [], [], [], []]
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
-        # error = (1380+20) - 960 = +440px (<25% 屏宽 480px) -> 440 * 2.0 = 880
-        self.assertEqual(task.turns, [(880, 0)])
+        # 徽记中心 1380.5 - 960 = +420.5px（<25% 屏宽 480px 按比例）-> int(420.5 * 2.0) = 841
+        self.assertEqual(task.turns, [(841, 0)])
         self.assertEqual(task.steps, [("w", 0.18)])
         self.assertTrue(task.has_log("转向 1 步，行走 1 步"))
 
@@ -586,7 +592,9 @@ class TrainingClaimFlowTest(unittest.TestCase):
             run_claim(task, 1)
         self.assertIn("仍未识别到「领取奖励」交互提示", str(ctx.exception))
         self.assertEqual(task.shots, ["training_claim_prompt_not_found"])
-        self.assertEqual(len(task.turns), 36)
+        # 整圈 36 步 + 有界降级 12 步（无白光、无自由距离可采信）
+        self.assertEqual(len(task.turns), 48)
+        self.assertTrue(task.has_log("进入有界降级"))
         self.assertEqual(task.keys, [])
         self.assertEqual(task.clicks, [])
         self.assertEqual(task._claim_journal_override.plans, [])
@@ -630,7 +638,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         marker_off = B(CLAIM_MARKER_FEATURE, 1114, 301, 39, 27)
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         task = FakeClaimTask(frames=[
-            (glow_frame(), []),
+            (glow_frame(cx=1134, cy=445), []),
             (None, []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
@@ -694,7 +702,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         # 标记始终偏右且无法对准：耗尽对准与恢复额度后直接失败取证，绝不盲走 W
         marker_edge = B(CLAIM_MARKER_FEATURE, 1642, 468, 39, 27)
         task = FakeClaimTask({"Claim Locate Timeout": 200},
-                             frames=[(glow_frame(cx=1640, cy=560, bw=280, bh=120), [])])
+                             frames=[(glow_frame(cx=1640, cy=620, bw=280, bh=120), [])])
         task.marker_frames = [[marker_edge]]
         with self.assertRaises(TaskDisabledException) as ctx:
             run_claim(task, 1)
@@ -705,7 +713,9 @@ class TrainingClaimFlowTest(unittest.TestCase):
 
     def test_decreasing_distance_walks_past_12_steps_without_retreat(self):
         # 从 16m 连续缩短到 3m（14 步 W）：不应在 12 步处强制倒退 S
-        frames = [(None, [B(f"{d}m", 940, 320, 40, 16)]) for d in range(16, 2, -1)]
+        marker = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
+        frames = [(glow_frame(), [B("16m", 940, 320, 40, 16)])]
+        frames += [(None, [B(f"{d}m", 940, 320, 40, 16)]) for d in range(15, 2, -1)]
         frames += [
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
@@ -713,14 +723,16 @@ class TrainingClaimFlowTest(unittest.TestCase):
             (None, success_boxes(30)),
         ]
         task = FakeClaimTask({"Max Approach Steps": 12}, frames=frames)
+        task.marker_frames = [[marker]] * len(frames)
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
         self.assertEqual(len(task.steps), 14)
         self.assertTrue(all(key == "w" for key, _ in task.steps))
 
     def test_stalled_distance_triggers_short_recovery_and_strafe(self):
+        marker = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
         frames = [
-            (None, [B("10m", 940, 320, 40, 16)]),
+            (glow_frame(), [B("10m", 940, 320, 40, 16)]),
             (None, [B("10m", 940, 320, 40, 16)]),
             (None, [B("10m", 940, 320, 40, 16)]),
             (None, [B("10m", 940, 320, 40, 16)]),
@@ -732,6 +744,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
             (None, success_boxes(30)),
         ]
         task = FakeClaimTask(frames=frames)
+        task.marker_frames = [[marker]] * len(frames)
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
         keys = [k for k, _ in task.steps]
@@ -890,7 +903,8 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertFalse(any("沙漏逼近恢复" in line for line in task.logs))
 
     def test_glow_only_aligns_and_walks_when_template_missing(self):
-        # 徽记移出视锥/缺失时，白光仍在画面里 → 用白光框对准并前推
+        # 获取后徽记移出视锥/缺失时，白光仍在画面里 → 用白光框对准并前推
+        marker_off = B(CLAIM_MARKER_FEATURE, 1281, 290, 39, 27)  # 中心 1300.5，与白光 1300 对齐
         task = FakeClaimTask(frames=[
             (glow_frame(cx=1300, cy=445), []),
             (glow_frame(cx=960, cy=445), []),
@@ -899,13 +913,121 @@ class TrainingClaimFlowTest(unittest.TestCase):
             (None, success_boxes(30)),
             (None, success_boxes(30)),
         ])
-        task.marker_frames = [[]] * 6
+        task.marker_frames = [[marker_off], [], [], [], [], []]
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
-        # 光晕框中心 1300.5 - 960 = +340.5px -> int(340.5 * 2.0) = 681
+        # 徽记中心 1300.5 - 960 = +340.5px -> int(340.5 * 2.0) = 681
         self.assertEqual(task.turns, [(681, 0)])
         self.assertEqual(task.steps, [("w", 0.18)])
         self.assertTrue(any("src=glow" in line for line in task.logs))
+
+    def test_loose_glow_does_not_hijack_initial_scan(self):
+        # 17:48 第 3 轮失败签名：没有合法 template 候选时，独立白光/自由距离不得打断整圈扫描
+        marker = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
+        task = FakeClaimTask({"Claim Scan Max Turns": 10}, frames=[
+            (glow_frame(cx=1200, cy=445), []),
+            (glow_frame(cx=1200, cy=445), []),
+            (glow_frame(cx=1200, cy=445), []),
+            (glow_frame(), [B("6m", 936, 327, 41, 14)]),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[], [], [], [marker], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        # 前 3 帧只有独立白光 → 继续扫 3 步；第 4 帧 template+正下方白光才获取
+        self.assertEqual(task.turns, [(1800, 0)] * 3)
+        self.assertEqual(task.steps, [("w", 0.18)])
+        self.assertTrue(any("沙漏候选获取（source=template, 初始扫描 3 步" in line for line in task.logs))
+        self.assertFalse(any("有界降级命中" in line for line in task.logs))
+
+    def test_free_distance_ignored_before_acquire(self):
+        task = FakeClaimTask({"Claim Scan Max Turns": 3, "Claim Locate Timeout": 200}, frames=[
+            (None, [B("19m", 950, 500, 50, 20)]),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("初始获取只认", str(ctx.exception))
+        self.assertEqual(len(task.turns), 3 + 12)
+        self.assertEqual(task.steps, [])
+        self.assertEqual(task.clicks, [])
+        self.assertFalse(any("src=distance" in line for line in task.logs))
+
+    def test_acquire_consistency_rejects_glow_touching_marker(self):
+        # 合成：白光压在徽记底边之上（top=406 < 徽记底 427）且读不到距离文字 → 获取前一致性校验仍拒绝
+        marker_fake = B(CLAIM_MARKER_FEATURE, 600, 400, 39, 27)
+        task = FakeClaimTask({"Claim Scan Max Turns": 2, "Claim Locate Timeout": 200}, frames=[
+            (glow_frame(cx=620, cy=465, bw=280, bh=118), []),
+        ])
+        task.marker_frames = [[marker_fake]]
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("初始获取只认", str(ctx.exception))
+        self.assertTrue(any("候选未通过获取一致性校验" in line for line in task.logs))
+        self.assertEqual(task.steps, [])
+        self.assertEqual(task.clicks, [])
+
+    def test_far19m_fixture_glow_cut_by_distance_label_bottom(self):
+        # 2026-12-27 17:48:40 实机失败帧 ok_templates/training_claim_far19m.png：19m 处书页徽记是真的沙漏。
+        # 原图白色连通域 = 103x68 / 2529px / 宽高比 1.51（「19m」OCR 框 (616,455)-(665,480) 压在光斑上 +
+        # 向上星芒细条），过不了 1.6 门槛；按 OCR 底边 480 切掉上方像素后 = 103x43 / 2227px / 2.40。
+        frame = cv2.imread(str(ROOT / "ok_templates" / "training_claim_far19m.png"))
+        self.assertIsNotNone(frame)
+        marker = B(CLAIM_MARKER_FEATURE, 624, 424, 39, 27)
+        label = B("19m", 616, 455, 49, 25)  # 该帧实机 onnxocr 框
+        task = FakeClaimTask(frames=[(frame, [label])])
+        task.marker_frames = [[marker]]
+        task._foreground_frame()
+        # 未切前第一遍找不到合格白光（复现原 bug 触发条件）
+        self.assertEqual(task._claim_glow_blobs(frame, marker), [])
+        glow = task._find_claim_glow(frame, marker_box=marker)
+        self.assertIsNotNone(glow)
+        self.assertGreaterEqual(glow["area"], 2000)
+        self.assertLessEqual(glow["area"], 2400)
+        self.assertGreaterEqual(glow["width"], 96)
+        self.assertGreater(glow["width"] / float(glow["height"]), 2.0)
+        ok, reason, dist_m = task._claim_candidate_consistent(frame, marker, glow)
+        self.assertTrue(ok, reason)
+        self.assertEqual(dist_m, 19)
+
+    def test_far19m_fixture_acquire_end_to_end(self):
+        # 同一帧走 acquire：不再报「没有沙漏白光」，直接采信 template 候选（source=template, dist=19m）
+        frame = cv2.imread(str(ROOT / "ok_templates" / "training_claim_far19m.png"))
+        marker = B(CLAIM_MARKER_FEATURE, 624, 424, 39, 27)
+        label = B("19m", 616, 455, 49, 25)
+        task = FakeClaimTask(frames=[(frame, [label])])
+        task.marker_frames = [[marker]]
+        info = task._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info["state"], "marker")
+        self.assertEqual(info["source"], "template")
+        self.assertEqual(info["dist_m"], 19)
+        self.assertFalse(any("没有沙漏白光" in line for line in task.logs))
+        self.assertFalse(any("候选未通过获取一致性校验" in line for line in task.logs))
+
+    def test_far_glow_acquired_when_marker_missing(self):
+        # 2026-12-27 19:36 实机：远距书页徽记模板未命中但沙漏白光可见（1650,327 约 157x74 / area≈3197）
+        # → 远距白光候选（连续两帧一致）采信为 glow_far，不再整圈空转失败
+        frame = glow_frame(cx=1650, cy=327, bw=100, bh=48)
+        task = FakeClaimTask(frames=[(frame, []), (frame, [])])
+        task.marker_frames = [[], []]
+        task._foreground_frame()
+        info = task._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info["state"], "marker")
+        self.assertEqual(info["source"], "glow_far")
+        self.assertIsNotNone(info["glow"])
+
+    def test_far_glow_rejects_large_false_blobs(self):
+        # 17:48 失败帧里的假白斑（area 7169–20547 / aspect 1.50 或 3.54）不满足远距约束
+        for kwargs in ({"cx": 1142, "cy": 253, "bw": 227, "bh": 91},
+                       {"cx": 1622, "cy": 306, "bw": 138, "bh": 92}):
+            frame = glow_frame(**kwargs)
+            task = FakeClaimTask(frames=[(frame, []), (frame, [])])
+            task.marker_frames = [[], []]
+            task._foreground_frame()
+            info = task._read_claim_world_info(need_distance=False, acquire=True)
+            self.assertEqual(info["state"], "none", kwargs)
 
     def test_glow_blobs_on_real_reference_fixtures_grow_with_closeness(self):
         world = cv2.imread(str(ROOT / "ok_templates" / "training_claim_world.png"))

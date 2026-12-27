@@ -6,6 +6,7 @@ OCR/点击/账本。所有页面与文案为参考默认值且未实机取证；
 """
 
 import os
+import re
 import sys
 import unittest
 from types import SimpleNamespace
@@ -20,8 +21,8 @@ if ROOT not in sys.path:
 from ok import TaskDisabledException
 from tasks import dispatch_rules
 from tasks.dispatch import (
-    DISPATCH_CONFIG_DESCRIPTION, DISPATCH_DEFAULT_CONFIG, DISPATCH_GATE_KEY, DispatchDailyTask,
-    DispatchFlowMixin,
+    DISPATCH_ASSIST_ENTRY_PATTERN, DISPATCH_CONFIG_DESCRIPTION, DISPATCH_DEFAULT_CONFIG,
+    DISPATCH_GATE_KEY, DispatchDailyTask, DispatchFlowMixin,
 )
 from tasks.dispatch_rules import DispatchLabels, RosterPlan
 from tasks.framework.evidence import EvidenceLevel
@@ -179,6 +180,22 @@ class DispatchRulesTest(unittest.TestCase):
                                ("1/1", False), ("10/12", False), ("0/10", True),
                                ("0:1", False)):
             self.assertEqual(dispatch_rules.has_idle_count([box(text)]), expected, text)
+
+    def test_assist_counter_entry_and_empty_overview(self):
+        cfg = labels()
+        items = [box("城市地产", 40, 40, 200, 40), box("0/0", 1820, 195, 38, 23),
+                 box("+9/分钟", 100, 150)]
+        self.assertEqual(dispatch_rules.classify_page(items, cfg), "estate_city")
+        entry = dispatch_rules.find_box_by_pattern(
+            items, re.compile(DISPATCH_ASSIST_ENTRY_PATTERN))
+        self.assertEqual((entry.name, entry.x, entry.y), ("0/0", 1820, 195))
+        self.assertIsNone(dispatch_rules.find_box_by_pattern(
+            items, re.compile(r"^协助报告$")))
+        overview = [box("城市地产", 40, 40), box("协助总览", 60, 90),
+                    box("暂无地标建筑", 900, 630)]
+        self.assertEqual(dispatch_rules.classify_page(overview, cfg), "assist_list")
+        self.assertTrue(dispatch_rules.has_empty_state(overview, cfg))
+        self.assertFalse(dispatch_rules.has_empty_state(items, cfg))
 
     def test_confirm_begin_box_guards(self):
         cfg = labels()
@@ -352,6 +369,44 @@ class DispatchFlowTest(unittest.TestCase):
                 task2._dispatch_click_assist_entry()
         click2.assert_not_called()
         shot2.assert_called_once_with("dispatch_assist_entry_missing")
+
+    def test_assist_entry_falls_back_to_top_right_counter(self):
+        # 2026-12-27 实机：城市地产页右上角只有圆形图标+计数「0/0」（无「协助」文字），点计数进入协助总览
+        task = FakeDispatch({DISPATCH_GATE_KEY: True})
+        items = [box("城市地产", 40, 40, 200, 40), box("0/0", 1820, 195, 38, 23),
+                 box("当前可领取", 200, 90, 150, 36)]
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_dispatch_snapshot", return_value=(task.frame, items)), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "click") as click:
+            task._dispatch_click_assist_entry()
+        click.assert_called_once()
+        clicked = click.call_args[0][0]
+        self.assertEqual((clicked.name, clicked.x, clicked.y), ("0/0", 1820, 195))
+        # 计数不在入口区域 → 不误点页内其它分数，按入口缺失失败取证
+        task2 = FakeDispatch({DISPATCH_GATE_KEY: True})
+        items2 = [box("城市地产", 40, 40, 200, 40), box("0/0", 100, 800, 38, 23)]
+        with mock.patch.object(task2, "_foreground_frame"), \
+                mock.patch.object(task2, "_dispatch_snapshot", return_value=(task2.frame, items2)), \
+                mock.patch.object(task2, "click") as click2, \
+                mock.patch.object(task2, "screenshot") as shot2, \
+                mock.patch.object(task2, "ocr", return_value=[]):
+            with self.assertRaises(TaskDisabledException):
+                task2._dispatch_click_assist_entry()
+        click2.assert_not_called()
+        shot2.assert_called_once_with("dispatch_assist_entry_missing")
+
+    def test_handle_empty_overview_skips_without_click(self):
+        task = FakeDispatch({DISPATCH_GATE_KEY: True})
+        items = [box("城市地产", 40, 40), box("协助总览", 60, 90), box("协助", 80, 140),
+                 box("流动沙龙", 350, 140), box("暂无地标建筑", 900, 630)]
+        with mock.patch.object(task, "_dispatch_wait_assist_view",
+                               return_value=("assist_list", task.frame, items)), \
+                mock.patch.object(task, "click") as click:
+            result = task._dispatch_handle_assist_pages()
+        self.assertEqual(result, "暂无地标建筑，跳过")
+        click.assert_not_called()
+        self.assertTrue(task.has_log("暂无地标建筑"))
 
     def test_handle_report_click_quick_verifies_assisting(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})

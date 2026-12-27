@@ -472,6 +472,21 @@
   步，`_turn_around_look_back`，最多 `CLAIM_MAX_TURN_AROUNDS=2` 次）找回，不再盲推/盲跳；
   最终仍只认「F 领取奖励」OCR 才按 F。离线夹具用实机参考图 `training_claim_world/prompt.png` +
   擦掉白光的负例帧，`tests/test_training_claim.py` 覆盖（44 项）。**实机复测待做**。
+- **2026-12-27 17:48 第 3 轮 `training_claim_prompt_not_found` 复盘 + 修复（19m 距离字与白光粘连）**：
+  失败帧 `ok_templates/training_claim_far19m.png` 里 19m 书页徽记（模板 0.925 @ (624,424,39,27)）是**真沙漏**：
+  下方「19m」（onnxocr 框 (616,455)-(665,480)）+ 沙漏白光 + 向上星芒细条连成 103×68 / 2529px / 宽高比 1.51 的
+  单连通域，过不了 `CLAIM_GLOW_MIN_ASPECT=1.6`，被日志误报成「正下方没有沙漏白光（疑似背景/任务同类图标）」；
+  随后兜底改追画面中下方 7497px 石台受光面（283×80 / 3.54），对准 err +160~+275px 收不进 ±75px，原地转向 53 步、
+  行走 0 步，2 轮恢复额度耗尽。旁证：同日第 1 轮 17:43:24/25 同一沙漏也报「没有沙漏白光」，17:43:27 13m 时
+  `glow=2454px` 又被采信并走过去领奖成功。修复（`tasks/training_claim.py`）：`_find_claim_glow` 第一遍照旧，
+  找不到且徽记下方读得到距离文字时按文字底边切掉上方像素重找（该帧切后 103×43 / 2227px / 2.40）；
+  `_claim_candidate_consistent` 读到距离文字时改为「白光上沿 ≥ 文字底边 − 0.4% 屏高」（旧固定 3% 屏高 + 0.5%
+  两条在 19m 必红：实测徽记底 451 / 文字底 480 / 切后白光上沿 480），只有读不到距离文字时才保留 3% 屏高挡压在
+  徽记底边上的白墙。回归：`tests/test_training_claim.py` 新增 2 项用真实失败帧（`_find_claim_glow` 切齐结果 +
+  `_read_claim_world_info(acquire=True)` 采信 source=template/dist=19m），全套 51 项通过；`test_one_dragon*`、
+  `test_stamina` 通过。**另见 19:36 实机第 4 轮**：远距模板未命中（只命中墙上同类图标）但白光可见 → 已加
+  `_find_claim_far_glow`（area 1500–5000 / width 90–230 / aspect 1.6–3.0 / y 0.20–0.45 + 两帧一致）作为
+  `source=glow_far`；本次 17:48 粘连修复未改该分支。**实机复测待做**（`tests/test_launcher_page.py` 超时未跑完）。
 - `OneDragonTask`（一条龙，`tasks/one_dragon.py`，2026-12-18；2026-12-19 追加城市地产与侦探行令；
   2026-12-20 追加通关后回沙漏领奖与启动时商城月度检测）：复用 `MallFlowMixin` / `EstateFlowMixin` /
   `TodoDailyFlowMixin` / `StaminaFlowMixin` / `TrainingClaimFlowMixin` / `MailClaimMixin` /
@@ -627,6 +642,13 @@
 
 - 截图、OCR 文本、日志可能含 UID/昵称/充值等个人信息：`logs/`、`screenshots/`、`cache/`
   全部不提交（见 `.gitignore`）。
+- **离线单测不得把截图落到真实 `screenshots/`**：ok-script 测试脚手架 `ok.test.init_ok()` 强制
+  `config['debug']=True`，而 `ok/core/screenshot.py::_cleanup_folders` 在「debug 且配置了
+  `screenshots_folder`」时会整目录清空该文件夹（2026-12-27 实机取证图就是这么被单测删光的）。
+  `TaskTestCase` 子类（现仅 `tests/test_launcher_page.py::LauncherHomePageTest`）必须在
+  `setUpClass` 把 `config['screenshots_folder']` 指向 `.temp/oksp_test_screenshots_*` 临时目录、
+  `tearDownClass` 清理，并保留守卫测试 `test_screenshots_folder_isolated_from_real_evidence`；
+  新单测若要用 `TaskTestCase`/`init_ok` 必须照做。
 - 模板源图放 `ok_templates/` 并写进 `ok_templates/coco_annotations.json`，
   用 `FeatureSet.generate_templates` 导出到 `assets/templates/`；**不要手裁运行时 PNG 代替模板管线**。
 - 游戏截图入库前必须涂掉 UID/昵称/延迟等个人信息（见 `ok_templates/main_world.png` 左下角涂黑区），

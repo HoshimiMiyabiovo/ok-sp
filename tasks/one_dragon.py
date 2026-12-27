@@ -47,14 +47,14 @@ import time
 from ok import TaskDisabledException
 from ok.util.process import is_admin
 
-from tasks.active_boost import ActiveBoostFlowMixin
+from tasks.active_boost import ActiveBoostDailyTask, ActiveBoostFlowMixin
 from tasks.bounty import AutoBountyTask, BountyFlowMixin
 from tasks.coffee_flow import CoffeeFlowMixin, CoffeeWorkshopFlowTask
 from tasks.combat.auto_combat import AutoCombatTask
 from tasks.combat.base_task import BaseCombatTask
 from tasks.daily import TodoDailyFlowMixin
 from tasks.detective_pass import DetectivePassFlowMixin
-from tasks.dispatch import DispatchFlowMixin
+from tasks.dispatch import DispatchDailyTask, DispatchFlowMixin
 from tasks.estate import EstateFlowMixin
 from tasks.hotel import HilbertHotelFlowTask, HotelFlowMixin
 from tasks.mail import MailClaimMixin
@@ -334,7 +334,11 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             summary.append(f"城市地产{estate_result}")
         if self._experimental_enabled("实验性日常项目", "一键派遣", "Run Estate Dispatch"):
             self.log_info("一条龙：开始一键派遣（城市地产 → 协助 → 一键协助/两名空闲角色）")
-            dispatch_result = self._step_resilient("一键派遣", self._claim_estate_dispatch)
+            # 2026-12-27 实机/代码走读：子任务配置默认 Run Estate Dispatch=False，一条龙勾选后
+            # 必须显式打开（旧实现没带 overlay → _claim_estate_dispatch 直接返回「未启用」）。
+            with merged_task_config(self, self._subtask_raw_overlay(DispatchDailyTask),
+                                    {"Run Estate Dispatch": True}):
+                dispatch_result = self._step_resilient("一键派遣", self._claim_estate_dispatch)
             summary.append(f"一键派遣 {dispatch_result}")
         if self._experimental_enabled("实验性日常项目", "阶段计划", "Run Stage Plan"):
             self.log_info("一条龙：开始阶段计划奖励（只领最左可领）")
@@ -388,7 +392,9 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             summary.append(f"自动悬赏 {bounty_result}")
         if self._experimental_enabled("实验性日常项目", "补活跃", "Run Active Boost"):
             self.log_info("一条龙：开始补活跃（活跃<100 且精力消耗<150 时，峰值咖啡/绿色消耗品）")
-            with merged_task_config(self, self._coffee_overlay()):
+            # 同理：补活跃子任务默认 Run Active Boost=False，旧实现只合咖啡配置，勾选后必假死。
+            with merged_task_config(self, self._subtask_raw_overlay(ActiveBoostDailyTask),
+                                    {"Run Active Boost": True}, self._coffee_overlay()):
                 boost_result = self._step_resilient("补活跃", self._run_active_boost)
             summary.append(f"补活跃 {boost_result}")
         if self._step_enabled("侦探行令", "Run Detective Pass", True):

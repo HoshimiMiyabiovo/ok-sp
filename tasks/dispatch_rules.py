@@ -51,6 +51,7 @@ class DispatchLabels:
     dismiss_text: str = "点击空白区域关闭"
     income_texts: tuple = ("当前可领取", "已达上限")
     cost_keywords: tuple = COST_KEYWORDS
+    empty_texts: tuple = ("暂无地标建筑",)
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,23 @@ def has_risk_cost(items, labels):
 
 def has_idle_count(items, pattern=IDLE_COUNT_PATTERN):
     return any(pattern.search(item_text(item)) for item in items or ())
+
+
+def has_empty_state(items, labels):
+    """协助页是否明确显示「暂无地标建筑」等空状态（2026-12-27 实机：协助总览正文）。"""
+    words = [normalize_ocr(word) for word in getattr(labels, "empty_texts", ()) if normalize_ocr(word)]
+    return any(word in item_text(item) for item in items or () for word in words)
+
+
+def find_box_by_pattern(items, pattern):
+    """按正则找 OCR 框（取最靠上再靠左）；2026-12-27 实机：协助入口是右上角计数「0/0」而非「协助」文字。"""
+    if pattern is None:
+        return None
+    matches = [item for item in items or () if pattern.search(item_text(item))]
+    if not matches:
+        return None
+    return min(matches, key=lambda item: (float(getattr(item, "y", 0.0)),
+                                          float(getattr(item, "x", 0.0))))
 
 
 def classify_page(items, labels):

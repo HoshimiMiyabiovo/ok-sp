@@ -33,6 +33,8 @@ import time
 
 import psutil
 import win32gui
+import win32con
+import win32process
 from ok import BaseTask, TaskDisabledException
 from ok.util.process import execute, is_admin
 from tasks import game_env, process_guard, taptap
@@ -298,13 +300,49 @@ class LauncherTask(EntryFlowMixin, GameTaskBase):
                 "请看截图确认：是否卡在更新、登录、公告弹窗或服务端排队")
 
     def _start_launcher(self):
-        if self._find_process(LAUNCHER_UI_EXE, self._launcher_root()):
+        processes = self._find_processes(LAUNCHER_UI_EXE, self._launcher_root())
+        if processes:
             self.log_info("启动器界面进程已在运行，直接复用窗口")
+            self._restore_minimized_launcher_windows({process.pid for process in processes})
             return
         launcher_path = self._resolve_launcher_path()
         self.log_info(f"启动官方启动器: {launcher_path}")
         if not execute(launcher_path):
             raise TaskDisabledException(f"启动器启动失败: {launcher_path}")
+
+    def _restore_minimized_launcher_windows(self, pids):
+        """复用已运行的启动器前，把它被最小化的顶层窗口还原。
+
+        2026-12-27 实机：上一轮留下的启动器窗口被最小化（IsIconic=True、矩形 -32000,-32000），
+        进程是活的但 ok 的窗口查找一直报 Cannot find window，_wait_process 重试到 180s 超时。
+        用户随时可能把启动器最小化，复用前还原一次即可恢复原有接管链路。
+        """
+        pids = set(pids or ())
+        if not pids:
+            return 0
+        restored = []
+
+        def _enum(hwnd, _):
+            try:
+                _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+            except Exception:
+                return True
+            if pid not in pids or not win32gui.IsWindow(hwnd) or not win32gui.IsIconic(hwnd):
+                return True
+            try:
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                restored.append(hwnd)
+            except Exception:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(_enum, None)
+        except Exception as exc:
+            self.log_info(f"还原最小化启动器窗口失败（忽略）: {exc}")
+        if restored:
+            self.log_info(f"已还原被最小化的启动器窗口: {restored}")
+        return len(restored)
 
     def _start_via_tap_tap(self, reason):
         if not game_env.allow_taptap_shortcut(self):

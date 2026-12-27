@@ -20,6 +20,7 @@ from tasks.stamina import (
     APPROACH_STEP_SEC,
     COMBAT_MARKER_TEXT,
     ENTER_DUNGEON_TEXT,
+    OPEN_PROMPT_HOLD_SEC,
     OPEN_PROMPT_TEXT,
     QUICK_MOVE_TEXT,
     StaminaTask,
@@ -222,6 +223,7 @@ class DialogTest(unittest.TestCase):
                 mock.patch.object(task, "_wait_dungeon_dialog", return_value=True):
             task._press_open_prompt()
         self.assertEqual(send_key.call_args[0][0], "f")
+        self.assertEqual(send_key.call_args.kwargs["down_time"], OPEN_PROMPT_HOLD_SEC)
 
     def test_press_open_prompt_fails_with_evidence_when_dialog_missing(self):
         task = FakeStamina()
@@ -233,6 +235,30 @@ class DialogTest(unittest.TestCase):
             with self.assertRaises(TaskDisabledException) as ctx:
                 task._press_open_prompt()
         self.assertIn(ENTER_DUNGEON_TEXT, str(ctx.exception))
+        shot.assert_called_once_with("stamina_dialog_failed")
+
+    def test_press_open_prompt_retries_f_once_when_prompt_still_visible(self):
+        # 2026-12-27 实机：识别到「开启历练」后按 F 被吞，提示仍在但 18s 没进详情页 → 提示仍在时重按一次
+        task = FakeStamina()
+        with mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "send_key") as send_key, \
+                mock.patch.object(task, "_wait_dungeon_dialog", side_effect=[False, True]), \
+                mock.patch.object(task, "_prompt_visible", return_value=True):
+            task._press_open_prompt()
+        self.assertEqual([call[0][0] for call in send_key.call_args_list], ["f", "f"])
+        self.assertTrue(any("重按 F" in line for line in task.logs))
+
+    def test_press_open_prompt_does_not_retry_after_prompt_gone(self):
+        task = FakeStamina()
+        with mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "send_key") as send_key, \
+                mock.patch.object(task, "_wait_dungeon_dialog", return_value=False), \
+                mock.patch.object(task, "_prompt_visible", return_value=False), \
+                mock.patch.object(task, "screenshot") as shot, \
+                mock.patch.object(task, "ocr"):
+            with self.assertRaises(TaskDisabledException):
+                task._press_open_prompt()
+        self.assertEqual([call[0][0] for call in send_key.call_args_list], ["f"])
         shot.assert_called_once_with("stamina_dialog_failed")
 
 

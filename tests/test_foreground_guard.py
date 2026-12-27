@@ -412,6 +412,22 @@ class EnsureForegroundTest(unittest.TestCase):
         forced_mock.assert_not_called()
 
 
+class RealApiLoadTest(unittest.TestCase):
+    """2026-12-27 实机回归：_api() 必须能加载（GetCurrentThreadId 在 kernel32）。"""
+
+    def test_api_loads_on_windows(self):
+        if os.name != "nt":
+            self.skipTest("Windows only")
+        api = foreground_guard._api()
+        self.assertTrue(callable(getattr(api, "GetCurrentThreadId", None)))
+        self.assertIsInstance(int(api.GetCurrentThreadId()), int)
+        self.assertIsInstance(foreground_guard.get_foreground_hwnd(), int)
+        self.assertFalse(foreground_guard.window_visible(0))
+        self.assertFalse(foreground_guard.window_visible(0x7FFFFFF0))
+        # 不抛异常且能给出可读诊断（旧实现在这里因 AttributeError 退化成「没有前台窗口」）
+        self.assertIsInstance(foreground_guard.describe_foreground(0x7FFFFFF0), str)
+
+
 class NextFrameGuardTest(unittest.TestCase):
     """2026-12-25：next_frame() 在所有取帧入口前自动确保前台（实现在 GameTaskBase）。"""
 
