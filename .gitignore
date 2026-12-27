@@ -17,6 +17,9 @@ configs/*Task.json
 # 全局「游戏安装」（旧名 Game Install）：安装目录/启动器路径是本机绝对路径，运行时生成，勿提交
 configs/Game Install.json
 configs/游戏安装.json
+# 全局「战斗按键」（旧名 Combat Hotkey）：本机键位设置，运行时生成，勿提交
+configs/战斗按键.json
+configs/Combat Hotkey.json
 # ok-script Qt 窗口/日志页面状态（运行时生成，非任务配置）
 configs/*_window.json
 configs/tasks_page.json
@@ -52,6 +55,9 @@ ok_templates/*.bak
 # 测试运行残留的临时目录
 tests/_combat_tmp_*/
 tests/tmp*/
+# 旧版测试把 %TEMP% 不可写时的回退产物落在仓库根
+oksp_*/
+_tmp_ui_cfg_*/
 
 # ---------- 本机环境产物 ----------
 # PowerShell 当前目录下生成的模块分析缓存（构建机环境产物）

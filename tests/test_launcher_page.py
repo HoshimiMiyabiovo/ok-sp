@@ -53,6 +53,7 @@
 
 import copy
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -324,7 +325,9 @@ class LauncherHomePageTest(TaskTestCase):
         self.assertFalse(self.task._launcher_updating())
 
     def test_blank_frame_has_no_start_button(self):
-        fd, path = tempfile.mkstemp(suffix=".png")
+        tmp_dir = os.path.join(ROOT, ".temp")
+        os.makedirs(tmp_dir, exist_ok=True)
+        fd, path = tempfile.mkstemp(dir=tmp_dir, suffix=".png")
         os.close(fd)
         self.addCleanup(os.remove, path)
         self.assertTrue(cv2.imwrite(path, np.zeros((715, 1278, 3), np.uint8)))
@@ -1652,6 +1655,52 @@ class LauncherHomePageTest(TaskTestCase):
                 self.assertIsNone(self.task.find_one("roam_gift_checked", threshold=0.80,
                                                      horizontal_variance=0.05, vertical_variance=0.45))
 
+        # 2026-12-27 提权实机：待办领「登录游戏 +20」后足迹 20、20 档礼盒已领取（1920x1080）。
+        # 整窗 OCR 漏读最上方「100」档与不在时才读得到积分；页面读数靠档位格/积分区放大 OCR 补齐。
+        self.set_image(str(templates_dir / "roam_checked_1227.png"))
+        c1227 = self.task.find_one("roam_gift_checked", threshold=0.80,
+                                   horizontal_variance=0.05, vertical_variance=0.45)
+        self.assertIsNotNone(c1227, "roam_checked_1227.png 应命中 roam_gift_checked")
+        self.assertGreaterEqual(c1227.confidence, 0.80)
+        self.assertIsNone(self.task.find_one("roam_gift_ready", threshold=0.80,
+                                             horizontal_variance=0.05, vertical_variance=0.45))
+        names_1227 = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
+        self.assertNotIn("100", names_1227, "该夹具整窗 OCR 读不到「100」，正是放大 OCR 补读的场景")
+        self.assertFalse(any("UID" in name.upper() for name in names_1227), names_1227)
+
+        from tasks.roam import ROAM_EXTRA_DEFAULTS, RoamGiftFlowMixin
+
+        class RoamProbe(RoamGiftFlowMixin):
+            def __init__(probe, task):
+                probe._task = task
+                probe.config = dict(ROAM_EXTRA_DEFAULTS)
+                probe.executor = task.executor
+                probe.logs = []
+
+            def log_info(probe, message, *args, **kwargs):
+                probe.logs.append(str(message))
+
+            def ocr(probe, *args, **kwargs):
+                return probe._task.ocr(*args, **kwargs)
+
+            def find_feature(probe, feature_name=None, **kwargs):
+                return probe._task.find_feature(feature_name=feature_name, **kwargs)
+
+            def _cfg_float(probe, key, default):
+                value = probe.config.get(key)
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    return float(default)
+
+        self.set_image(str(templates_dir / "roam_checked_1227.png"))
+        view = RoamProbe(self.task)._roam_read_view()
+        self.assertIsNotNone(view, "五档与积分应通过放大 OCR 补齐")
+        self.assertEqual(view.page, "城中漫游")
+        self.assertEqual(view.points, 20)
+        self.assertEqual(view.ready_gifts, frozenset())
+        self.assertEqual(view.checked_gifts, frozenset({20}))
+
     def test_signin_14day_fixtures_ocr_all_seven_status_bars(self):
         templates_dir = Path(ROOT) / "ok_templates"
         self.set_image(str(templates_dir / "signin_before.png"))
@@ -1693,6 +1742,106 @@ class LauncherHomePageTest(TaskTestCase):
                 self.assertLess(cx, 0.20)
                 self.assertGreater(cy, 0.08)
                 self.assertLess(cy, 0.50)
+
+    def test_20261227_signin_post_claim_pages_and_panel_other_tab(self):
+        """2026-12-27 提权实机取证：新道具展示页 /「已获得」浮层 / 7 格全领 / 面板停在别的页签。"""
+        from tasks.signin import SIGNIN_EXTRA_DEFAULTS
+
+        templates_dir = Path(ROOT) / "ok_templates"
+        fixtures = ("signin_reveal_new_item.png", "signin_reward_overlay.png", "signin_all_claimed.png",
+                    "activity_panel_other_tab.png", "esc_menu_full.png")
+        for fname in fixtures:
+            self.set_image(str(templates_dir / fname))
+            names = [str(b.name or "").upper() for b in (self.task.ocr() or [])]
+            # ok-script 失败取证截图左下带「UID 已隐藏」标注（遮挡后画上去的），不算泄露
+            leaked = [name for name in names
+                      if ("UID" in name and "已隐藏" not in name) or re.search(r"\d{8,}", name)]
+            with self.subTest(uid_redacted=fname):
+                self.assertEqual(leaked, [], names)
+
+        class SignInProbe(SignInFlowMixin):
+            def __init__(probe, task, config):
+                probe._task = task
+                probe.config = dict(config)
+                probe.executor = task.executor
+                probe.logs = []
+                probe.clicked = []
+
+            def log_info(probe, message, *args, **kwargs):
+                probe.logs.append(str(message))
+
+            def ocr(probe, *args, **kwargs):
+                return probe._task.ocr(*args, **kwargs)
+
+            def _cfg_float(probe, key, default):
+                value = probe.config.get(key)
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    return float(default)
+
+            def _cfg_int(probe, key, default):
+                return int(probe._cfg_float(key, default))
+
+            def _cfg_bool(probe, key, default):
+                value = probe.config.get(key)
+                return bool(default) if value is None else bool(value)
+
+            def _ensure_foreground(probe, *args, **kwargs):
+                return None
+
+            def click(probe, box, **kwargs):
+                probe.clicked.append(str(getattr(box, "name", "")))
+                return True
+
+        probe = SignInProbe(self.task, SIGNIN_EXTRA_DEFAULTS)
+
+        # 7 格全「已领取」（第 14 天领取后，左栏页签列表已滚动）：是签到页，无可点格
+        self.set_image(str(templates_dir / "signin_all_claimed.png"))
+        self.assertTrue(probe._signin_is_page(), probe.logs)
+        view = probe._signin_read_view()
+        self.assertEqual(view.states, ("已领取",) * 7)
+        self.assertIsNone(view.claim_point)
+
+        # 面板停在「成长叙事」页签：不是签到页，左栏视野里也没有「十四日推演」（要滚动才看得到）
+        self.set_image(str(templates_dir / "activity_panel_other_tab.png"))
+        self.assertFalse(probe._signin_is_page())
+        self.assertIsNone(probe._signin_find_panel_tab_box(), "页签被标题栏遮住/在列表底部，不应命中")
+
+        # 新道具展示页：领取后的中间页，识别「点击空白(自)处继续」并只点一次
+        self.set_image(str(templates_dir / "signin_reveal_new_item.png"))
+        self.assertFalse(probe._signin_is_page())
+        probe._signin_read_view()
+        dismissed = set()
+        self.assertTrue(probe._signin_dismiss_post_claim_pages(dismissed))
+        self.assertEqual(dismissed, {"reveal"})
+        self.assertEqual(len(probe.clicked), 1)
+        self.assertIn("处继续", probe.clicked[0])
+        probe._signin_read_view()
+        self.assertFalse(probe._signin_dismiss_post_claim_pages(dismissed), "同一种中间页只点一次")
+
+        # 「已获得」浮层：标题 + 底部「点击空白区域关闭」同时命中才点
+        self.set_image(str(templates_dir / "signin_reward_overlay.png"))
+        self.assertFalse(probe._signin_is_page())
+        probe._signin_read_view()
+        probe.clicked.clear()
+        self.assertTrue(probe._signin_dismiss_post_claim_pages(set()))
+        self.assertEqual(probe.clicked, ["点击空白区域关闭"])
+
+        # 签到页 / 别的活动页 / ESC 菜单上不得误触发中间页点击
+        for fname in ("signin_all_claimed.png", "activity_panel_other_tab.png", "esc_menu_full.png"):
+            self.set_image(str(templates_dir / fname))
+            probe._signin_read_view()
+            probe.clicked.clear()
+            with self.subTest(no_dismiss=fname):
+                self.assertFalse(probe._signin_dismiss_post_claim_pages(set()), probe.clicked)
+
+        # ESC 菜单（2026-12-27 实机）：一条龙各流程用到的入口文案都在
+        self.set_image(str(templates_dir / "esc_menu_full.png"))
+        names = [str(b.name or "").strip() for b in (self.task.ocr() or [])]
+        for entry in ("城中大事", "待办事项", "商城", "侦探行令", "地产", "阶段计划", "城中动向",
+                      "同谋", "委托", "地图"):
+            self.assertIn(entry, names)
 
     def test_coffee_menu_entry_detection_and_vine_role_next_template(self):
         from third_party.spcoffee.coffee_core import CoffeeAnalyzer, default_config, normalize_frame

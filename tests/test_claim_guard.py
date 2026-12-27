@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import time
 import unittest
 from contextlib import ExitStack
@@ -59,8 +58,8 @@ def make_box(name, x=0, y=0, width=100, height=30):
 
 
 def make_tmpdir():
-    path = os.path.join(tempfile.gettempdir(), f"oksp_claim_guard_{os.getpid()}_{time.time_ns()}")
-    os.makedirs(path)
+    path = os.path.join(ROOT, ".temp", f"oksp_claim_guard_{os.getpid()}_{time.time_ns()}")
+    os.makedirs(path, exist_ok=True)
     return path
 
 

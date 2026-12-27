@@ -310,7 +310,7 @@ class MasterSlaveConfigBridgeTest(unittest.TestCase):
 
 class ConfigMigrationTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = ROOT / f"_tmp_ui_cfg_{uuid.uuid4().hex[:8]}"
+        self.tmp = ROOT / ".temp" / f"_tmp_ui_cfg_{uuid.uuid4().hex[:8]}"
         self.tmp.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
@@ -387,6 +387,32 @@ class ConfigMigrationTest(unittest.TestCase):
         self.assertNotIn("Start Button Texts", lc)
 
         # 幂等：再次迁移不应改写
+        self.assertEqual(migrate_ui_configs(self.tmp), [])
+
+    def test_stale_uncalibrated_defaults_are_reset_once(self):
+        """校准常量并入默认配置后：旧 json 里仍等于旧默认值的键被删（下次加载按新默认值补齐），
+        使用者改过的值不动；补齐后再迁移不再改写（幂等）。"""
+        path = self.tmp / "SignInTask.json"
+        path.write_text(json.dumps({
+            "启用活动签到": False,
+            "Sign Entry Open Key": "",                        # 旧默认值 → 删
+            "Sign Entry Open Esc": False,                     # 旧默认值 → 删
+            "Sign Page Title Texts": "活动签到,开幕签到,签到",   # 旧默认值 → 删
+            "Sign Panel Tab Texts": "我的自定义页签",            # 使用者改过 → 保留
+            "Sign Done Text": "已领取",
+        }, ensure_ascii=False), encoding="utf-8")
+        migrated = migrate_ui_configs(self.tmp)
+        self.assertTrue(any(item.startswith("SignInTask.json") for item in migrated))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for key in ("Sign Entry Open Key", "Sign Entry Open Esc", "Sign Page Title Texts"):
+            self.assertNotIn(key, data)
+        self.assertEqual(data["Sign Panel Tab Texts"], "我的自定义页签")
+        self.assertEqual(data["Sign Done Text"], "已领取")
+        # 模拟 ok-script 下次加载：缺的键按新默认值补齐后再迁移，不应再改写
+        from tasks.signin import SIGNIN_EXTRA_DEFAULTS
+        for key in ("Sign Entry Open Key", "Sign Entry Open Esc", "Sign Page Title Texts"):
+            data[key] = SIGNIN_EXTRA_DEFAULTS[key]
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         self.assertEqual(migrate_ui_configs(self.tmp), [])
 
     def test_global_configs_are_pure_chinese_and_migrate_legacy_files(self):

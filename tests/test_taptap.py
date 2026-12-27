@@ -3,7 +3,6 @@
 import os
 import shutil
 import sys
-import tempfile
 import time
 import unittest
 
@@ -16,8 +15,8 @@ from tasks import taptap
 
 class TapTapShortcutTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = os.path.join(tempfile.gettempdir(), f"oksp_taptap_{os.getpid()}_{time.time_ns()}")
-        os.makedirs(self.tmp)
+        self.tmp = os.path.join(ROOT, ".temp", f"oksp_taptap_{os.getpid()}_{time.time_ns()}")
+        os.makedirs(self.tmp, exist_ok=True)
         self.path = os.path.join(self.tmp, "白银之城.url")
 
     def tearDown(self):

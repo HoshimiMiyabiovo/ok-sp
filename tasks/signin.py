@@ -13,25 +13,35 @@
 - 规则层复用 tasks/sign_rules.py 纯函数（sign_decision / sign_verified），支持多格同领
   （Sign Multi Ready 默认 True，适配 2026-12-24 实机「十四日推演」点 08 格一次领完 08–11）；
 - 2026-12-24 已提权实机取证（夹具 ok_templates/signin_before.png / signin_after.png，
-  入口 ESC → 城中大事 → 十四日推演），校准常量记在 SIGNIN_CALIBRATED_DEFAULTS（尚未合入
-  SIGNIN_EXTRA_DEFAULTS 默认配置）；当前仍以离线验证（evidence=OFFLINE_VERIFIED）与
-  默认关闭（启用活动签到=False）状态保留，待合入默认配置并手跑复核后再上调 evidence；
+  入口 ESC → 城中大事 → 十四日推演）；**2026-12-27 提权实机验收**（evidence=LIVE_VERIFIED）：
+  主世界 F1 直达签到页 → 读 6「已领取」+1「待领取」→ 点第 14 格 → 新道具展示页（「点击空白处
+  继续」，OCR 偶读成「点击空自处继续」）→「已获得」浮层（「点击空白区域关闭」，道具
+  「午间梦之谜」x1 到账）→ 回签到页连续两帧 7 格全「已领取」；复跑走「无可领格 skip」并 ESC
+  回主世界。校准常量已并入 SIGNIN_EXTRA_DEFAULTS（单一真相仍是 SIGNIN_CALIBRATED_DEFAULTS）。
+- 实机踩到的三个坑（都已修）：①本机旧 configs/SignInTask.json 按未校准的旧默认值生成，
+  标题文案不含「十四日推演」且盖在校准值前面 → 页面判不出来（现由 ui_config 的
+  _CALIBRATION_RESETS 启动时删旧默认值键 + 一条龙里校准常量后置）；②F1 打开的是「上次选中」
+  的页签，签到领完后选中页变成「成长叙事」，「十四日推演」被顶部标题栏遮住或在列表底部，
+  要滚动左栏才看得到（`_signin_find_panel_tab_with_scroll`，经守卫的滚轮）；③面板开着时按
+  ESC 是关面板不是开菜单，入口回退前先确认回到主世界（`_signin_back_to_main_world_for_fallback`）。
 - 不猜坐标：入口必须显式配置 Sign Entry Texts（OCR 文案，唯一命中才点）或
   Sign Entry Point（比例坐标）；点击点取当帧「待领取」格 OCR 框中心（显式配置 Sign Claim Point 覆盖）；
   左栏页签兜底只认 Sign Panel Tab Rect 区域（默认 0,0.08,0.20,0.95）内唯一命中的
-  Sign Panel Tab Texts 文案（校准值「十四日推演」「一四日推演」），避免误点右上同名标题，
+  Sign Panel Tab Texts 文案（校准值「十四日推演」「一四日推演」「四日推演」），避免误点右上同名标题，
   且一次打开流程最多点一次；左栏区域内的同名文字也不作为签到页标题（避免别的活动页误判签到页）；
 - 点前写 ActionJournal（module_id=signin, action_id=claim），点后要求连续两帧
   （FrameGate 拒绝重复旧帧）满足 sign_verified 状态跃迁才 confirm；失败 mark_uncertain 并保留 pending。
+  回执等待期间只认两种中间页（新道具展示页 /「已获得」浮层），各最多点一次提示文案框。
 
 流程：
   主世界 →（可选 Sign Entry Open Key 按键打开活动页，如 F1；直达签到页则不再点击）→
   （未直达时兜底：活动面板已打开但停在别的页签，在左栏 Sign Panel Tab Rect 区域内找唯一命中的
-   Sign Panel Tab Texts 页签点一次再等页面；仍未到达再回退：可选 Sign Entry Open Esc 先按 ESC →
-   点击活动入口）→ 等待签到页标题 +
+   Sign Panel Tab Texts 页签点一次再等页面，视野里没有就先向下、最后向上滚动左栏重找；仍未到达再
+   回退：先确认回到主世界（面板开着先 ESC 关掉），可选 Sign Entry Open Esc 先按 ESC →
+   点击活动入口，再试一次页签）→ 等待签到页标题 +
   状态文案 → OCR 读出 7 格「已领取/待领取/待签到」→ sign_rules 有序状态机判定 →
   可领才点；全已领/未来活动期（skip）或状态冲突（unknown）不点；
-  → 领取后连续两帧核对状态跃迁 → ESC 逐级退回并确认主世界。
+  → 领取后点掉中间页并连续两帧核对状态跃迁 → ESC 逐级退回并确认主世界。
 """
 
 import re
@@ -46,6 +56,7 @@ from tasks.flow_modules import SignInFlowTask
 from tasks.framework.evidence import EvidenceLevel, ModuleResult, ModuleStatus
 from tasks.framework.frame_gate import FrameGate, StaleFrameError
 from tasks.framework.journal import PendingOperationError
+from tasks.reward_pages import REWARD_PAGE_EXTRA_SEC, RewardPageMixin
 from tasks.task_ui import apply_task_ui
 
 SIGNIN_MODULE_ID = "signin"
@@ -61,6 +72,20 @@ DEFAULT_SIGN_ESC_SETTLE_SECONDS = 1.2
 DEFAULT_SIGN_MAX_EXIT_ESCAPES = 4
 DEFAULT_SIGN_CLAIM_SETTLE_SECONDS = 0.8
 DEFAULT_SIGN_UI_TIMEOUT = 15
+# 领取后的中间页（新道具展示页 →「已获得」浮层）口径见 tasks/reward_pages.py（2026-12-27 实机取证，
+# 签到与漫游足迹礼盒共用）。
+# 活动面板左栏页签列表滚动（2026-12-27 实机）：约 12 个页签只显示 8 行，打开时自动滚到当前
+# 选中的页签；Pynput 滚轮约 19px/格、一行约 108px，6 格≈1 行。滚动点取左栏列表中部
+# (0.096, 0.555)；先向下滚到列表底部，最后几次再向上兜底，都有界。
+SIGNIN_PANEL_SCROLL_POINT = (0.096, 0.555)
+SIGNIN_PANEL_SCROLL_CLICKS = 6
+SIGNIN_PANEL_SCROLL_SETTLE = 0.8
+SIGNIN_PANEL_UP_SCROLLS = 3
+SIGNIN_PANEL_MAX_SCROLLS = 10
+# 活动面板的左上标题（F1 与 ESC→城中大事 打开的是同一个面板）；面板已开却持续
+# SIGNIN_PANEL_OPEN_GRACE 秒还不是签到页，就提前转入页签/入口回退，不干等 UI Timeout
+SIGNIN_PANEL_TITLE_TEXTS = ("城中大事",)
+SIGNIN_PANEL_OPEN_GRACE = 3.0
 
 SIGNIN_OPEN_KEY_RE = re.compile(r"^(?:f[1-9]|f1[0-2]|[a-z0-9])$")
 SIGNIN_PANEL_TAB_RECT = (0.0, 0.08, 0.20, 0.95)
@@ -76,10 +101,11 @@ SIGNIN_CALIBRATED_DEFAULTS = {
     # 内找唯一命中的「十四日推演」点一次再等页面，避免点右上同名标题。
     # 实机夹具 signin_before.png 左栏页签 OCR 曾把首字「十」误读成「一」（"一四日推演" 0.95），
     # signin_after.png 为「十四日推演」，故校准文案同时列出两个变体。
+    # 2026-12-27 实机：列表滚动后左栏底部页签又漏读首字成「四日推演」，一并列入。
     "Sign Entry Open Key": "f1",
     "Sign Entry Open Esc": True,
     "Sign Entry Texts": "城中大事",
-    "Sign Panel Tab Texts": "十四日推演,一四日推演",
+    "Sign Panel Tab Texts": "十四日推演,一四日推演,四日推演",
     "Sign Panel Tab Rect": SIGNIN_PANEL_TAB_RECT_TEXT,
     "Sign Page Title Texts": "十四日推演,活动签到,开幕签到,签到",
     "Sign Multi Ready": True,
@@ -104,15 +130,22 @@ SIGNIN_EXTRA_DEFAULTS = {
     "Sign Esc Settle Seconds": DEFAULT_SIGN_ESC_SETTLE_SECONDS,
     "Sign Max Exit Escapes": DEFAULT_SIGN_MAX_EXIT_ESCAPES,
 }
+# 2026-12-27：校准常量并入默认配置（单一真相仍是上面的 SIGNIN_CALIBRATED_DEFAULTS）。
+# 起因是提权实机暴露的合并坑：一条龙用「校准常量 → 子任务本地 json」的顺序叠加，而
+# configs/SignInTask.json 是早先按旧默认值生成的（Sign Page Title Texts 不含页面真实标题
+# 「十四日推演」、Sign Entry Open Esc=False），子任务文件的旧值把校准值盖掉，页面明明是
+# 签到页却连等三次 15s 判「未进入」。并入默认值后新装机默认即可用；本机旧 json 里仍等于
+# 旧默认值的键由 tasks/ui_config.py 的 _CALIBRATION_RESETS 启动时一次性删键重置。
+SIGNIN_EXTRA_DEFAULTS.update(SIGNIN_CALIBRATED_DEFAULTS)
 
 SIGNIN_EXTRA_DESCRIPTIONS = {
-    "Sign Entry Open Key": "可选的按键入口：主世界按该键打开活动页（如 f1，仅支持 F1–F12 或单个字母/数字键）；按完先等签到页直接出现，没到再回退点击 Sign Entry Texts / Sign Entry Point；默认空（不按键）",
-    "Sign Entry Texts": "主世界（或先按 ESC 后的菜单）里活动签到入口的 OCR 文案，多个用逗号分隔；必须唯一命中一个 OCR 框才点击；与 Sign Entry Open Key / Sign Entry Point 至少配一个（默认空，不猜入口）",
+    "Sign Entry Open Key": "可选的按键入口：主世界按该键打开活动页（如 f1，仅支持 F1–F12 或单个字母/数字键）；按完先等签到页直接出现，没到再回退点击 Sign Entry Texts / Sign Entry Point；默认 f1（留空则不按键）",
+    "Sign Entry Texts": "主世界（或先按 ESC 后的菜单）里活动签到入口的 OCR 文案，多个用逗号分隔；必须唯一命中一个 OCR 框才点击；与 Sign Entry Open Key / Sign Entry Point 至少配一个（默认 城中大事）",
     "Sign Entry Point": "活动签到入口的兜底点击坐标（屏幕比例 x,y，如 0.85,0.30）；仅在没有命中 Sign Entry Texts 时使用；默认空拒绝点击",
-    "Sign Entry Open Esc": "定位活动入口前是否先按一次 ESC 打开菜单（默认 False；入口在主世界直接可见时不要打开）",
-    "Sign Panel Tab Texts": "活动面板已打开但不在签到页时，左栏页签的 OCR 文案（逗号分隔；默认空关闭此兜底，实机校准值 十四日推演）；只在 Sign Panel Tab Rect 区域内唯一命中才点击一次并等待签到页",
+    "Sign Entry Open Esc": "定位活动入口前是否先按一次 ESC 打开菜单（默认 True：入口「城中大事」在 ESC 菜单里；入口在主世界直接可见时关掉）",
+    "Sign Panel Tab Texts": "活动面板已打开但不在签到页时，左栏页签的 OCR 文案（逗号分隔；默认 十四日推演,一四日推演,四日推演，后两个是实机 OCR 漏读/误读首字的变体；留空关闭此兜底）；只在 Sign Panel Tab Rect 区域内唯一命中才点击一次并等待签到页，视野里没有时先滚动左栏再找",
     "Sign Panel Tab Rect": "左栏页签筛选区域（屏幕比例 x1,y1,x2,y2，默认 0,0.08,0.20,0.95）；只认该区域内的页签命中，避免误点右上同名标题",
-    "Sign Page Title Texts": "签到页标题 OCR 文案（逗号分隔，默认 活动签到/开幕签到/签到，需实机校准）",
+    "Sign Page Title Texts": "签到页标题 OCR 文案（逗号分隔，默认 十四日推演,活动签到,开幕签到,签到；左栏区域内的同名文字只算页签不算标题）",
     "Sign Done Text": "已领取格的 OCR 文案（默认 已领取，按实机页面文案校准）",
     "Sign Ready Text": "待领取格的 OCR 文案（默认 待领取，按实机页面文案校准）",
     "Sign Wait Text": "待签到格的 OCR 文案（默认 待签到，按实机页面文案校准）",
@@ -128,16 +161,18 @@ SIGNIN_EXTRA_DESCRIPTIONS = {
 }
 
 
-class SignInFlowMixin:
+class SignInFlowMixin(RewardPageMixin):
     """活动签到流程混入：只依赖 GameTaskBase 的取帧/OCR/click/输入守卫/账本/失败取证。"""
 
     module_id = SIGNIN_MODULE_ID
     title = SIGNIN_PAGE_NAME
     config_key = SIGNIN_CONFIG_KEY
     order = 20
-    evidence = EvidenceLevel.OFFLINE_VERIFIED
+    reward_page_label = "活动签到"
+    # 2026-12-27 提权实机验收：F1 直达 / 页签滚动回退 / 读格 / 领取 / 中间页 / 回主世界全链通过
+    evidence = EvidenceLevel.LIVE_VERIFIED
     page_name = SIGNIN_PAGE_NAME
-    page_unavailable_reason = "活动签到入口、7 格页面布局与 OCR 文案尚未实机取证（仅离线假帧/假 OCR 验证，默认关闭）"
+    page_unavailable_reason = ""  # 2026-12-27 实机验收通过，入口/7 格读数/回执已取证
 
     # ---------------- 配置读取 / 解析 ----------------
 
@@ -361,8 +396,8 @@ class SignInFlowMixin:
             return True
         return False
 
-    def _signin_is_page(self):
-        boxes = self._signin_ocr_boxes()
+    def _signin_is_page(self, boxes=None):
+        boxes = self._signin_ocr_boxes() if boxes is None else boxes
         if not boxes:
             return False
         title_texts = set(self._signin_cfg_texts("Sign Page Title Texts", DEFAULT_SIGN_TITLE_TEXTS))
@@ -406,6 +441,8 @@ class SignInFlowMixin:
         """读取签到页：标题 + 7 格状态；结构不完整/无尺寸返回空视图或 None，绝不猜。"""
 
         boxes = self._signin_ocr_boxes()
+        # 紧随其后（同一帧、未取新帧）的中间页处理复用这批框，省掉一次整窗 OCR（约 0.4s）
+        self._signin_last_ocr_boxes = list(boxes)
         if not boxes:
             return None
         size = self._signin_frame_size()
@@ -534,11 +571,11 @@ class SignInFlowMixin:
         return None
 
     def _signin_try_panel_tab(self, state):
-        """面板已打开但不在签到页：左栏区域唯一命中页签点一次，再等签到页。"""
+        """面板已打开但不在签到页：左栏区域唯一命中页签点一次（视野里没有就先滚动左栏），再等签到页。"""
 
         if state.get("panel_tab_clicked"):
             return False
-        box = self._signin_find_panel_tab_box()
+        box = self._signin_find_panel_tab_with_scroll()
         if box is None:
             return False
         rect = self._signin_panel_tab_region()
@@ -554,16 +591,87 @@ class SignInFlowMixin:
         self.log_info("[活动签到] 点击左栏页签后未进入活动签到页")
         return False
 
-    def _signin_wait_page(self, timeout=None):
+    def _signin_scroll_panel(self, clicks):
+        """在活动面板左栏页签列表上滚动鼠标滚轮（经输入守卫的 GameTaskBase.scroll）。"""
+        size = POINT_BOX_SIZE
+        box = self.box_of_screen(
+            SIGNIN_PANEL_SCROLL_POINT[0] - size / 2.0, SIGNIN_PANEL_SCROLL_POINT[1] - size / 2.0,
+            width=size, height=size, name="signin_panel_scroll")
+        self._ensure_foreground()
+        self.scroll(box.x + box.width // 2, box.y + box.height // 2, clicks)
+        self._safe_sleep(SIGNIN_PANEL_SCROLL_SETTLE)
+
+    def _signin_find_panel_tab_with_scroll(self):
+        """左栏找唯一命中的页签；当前视野没有就滚动左栏再找（有界）。
+
+        2026-12-27 实机：活动面板左栏约 12 个页签只显示 8 行，打开时自动滚到当前选中的
+        页签（签到领完后选中页变成「成长叙事」），「十四日推演」一条被顶部标题栏遮住、
+        另一条在列表底部，都要滚动才看得到。先向下滚到列表底部（最后 SIGNIN_PANEL_UP_SCROLLS
+        次向上兜底别的滚动位置）；滚到底/顶是空操作。
+        """
+        for index in range(SIGNIN_PANEL_MAX_SCROLLS + 1):
+            self._foreground_frame()
+            box = self._signin_find_panel_tab_box()
+            if box is not None:
+                return box
+            if index >= SIGNIN_PANEL_MAX_SCROLLS:
+                break
+            # 先向下（实机：列表顶部的同名页签被标题栏遮住认不出，底部那条滚下去就露出来），
+            # 最后几次再向上兜底别的滚动位置
+            down_first = SIGNIN_PANEL_MAX_SCROLLS - SIGNIN_PANEL_UP_SCROLLS
+            clicks = SIGNIN_PANEL_SCROLL_CLICKS if index >= down_first else -SIGNIN_PANEL_SCROLL_CLICKS
+            self.log_info("[活动签到] 左栏当前视野没有签到页签，滚动左栏 %s %d 格后重找（第 %d/%d 次）"
+                          % ("向上" if clicks > 0 else "向下", abs(clicks), index + 1, SIGNIN_PANEL_MAX_SCROLLS))
+            self._signin_scroll_panel(clicks)
+        return None
+
+    def _signin_wait_page(self, timeout=None, panel_grace=0.0):
+        """等签到页出现。
+
+        panel_grace>0：活动面板已经打开（左上「城中大事」标题在）却持续这么久还不是签到页，
+        就不再干等到 UI Timeout，提前返回 False 交给页签/入口回退（面板停在别的页签时
+        省下十几秒；页面内容比标题晚出的 1~2s 动画仍在宽限内）。
+        """
         wait = self._ui_timeout() if timeout is None else timeout
         deadline = time.time() + max(0.0, float(wait))
+        panel_seen_at = None
         while True:
             self._foreground_frame()
-            if self._signin_is_page():
+            boxes = self._signin_ocr_boxes()
+            if self._signin_is_page(boxes):
                 return True
-            if time.time() >= deadline:
+            now = time.time()
+            if panel_grace and now < deadline:
+                panel_open = any(
+                    self._signin_norm(getattr(box, "name", "")) == text
+                    for box in boxes for text in SIGNIN_PANEL_TITLE_TEXTS)
+                if panel_open:
+                    if panel_seen_at is None:
+                        panel_seen_at = now
+                    elif now - panel_seen_at >= float(panel_grace):
+                        self.log_info(
+                            "[活动签到] 活动面板已打开 %.0fs 仍不是签到页，提前转入页签/入口回退"
+                            % (now - panel_seen_at))
+                        return False
+                else:
+                    panel_seen_at = None
+            if now >= deadline:
                 return False
             self._safe_sleep(1)
+
+    def _signin_back_to_main_world_for_fallback(self, settle):
+        """入口回退前确认在主世界；面板还开着就先按一次 ESC 关掉（有界，失败取证）。"""
+        if self._wait_main_world(1):
+            return True
+        self.log_info("[活动签到] 活动面板仍开着，先按 ESC 退回主世界再走入口回退")
+        self._ensure_foreground()
+        self.send_key("esc", after_sleep=settle)
+        if self._wait_main_world(self._ui_timeout()):
+            self.log_info("[活动签到] 已退回主世界")
+            return True
+        self._fail_with_evidence(
+            "活动签到入口回退：按 ESC 关闭活动面板后未能确认回到主世界",
+            "signin_fallback_not_main_world")
 
     def _signin_open_page(self):
         texts = self._signin_cfg_texts("Sign Entry Texts")
@@ -575,14 +683,19 @@ class SignInFlowMixin:
             self._ensure_foreground()
             self.log_info("[活动签到] 按 %s 打开活动入口" % open_key.upper())
             self.send_key(open_key, after_sleep=settle)
-            if self._signin_wait_page():
+            if self._signin_wait_page(panel_grace=SIGNIN_PANEL_OPEN_GRACE):
                 self.log_info("[活动签到] 按 %s 后直接进入活动签到页" % open_key.upper())
                 return
             self.log_info(
-                "[活动签到] 按 %s 后未直接进入活动签到页，先尝试左栏页签兜底，未成功再回退入口点击"
-                % open_key.upper())
+                "[活动签到] 按 %s 后未直接进入活动签到页，先在左栏找页签（视野里没有就滚动），"
+                "未成功再回退入口点击" % open_key.upper())
             if self._signin_try_panel_tab(tab_state):
                 return
+        # 回退入口点击：按过打开键时面板可能还开着（此时按 ESC 是关面板而不是打开菜单），
+        # 所以先确认回到主世界，再按 ESC 打开菜单（2026-12-27 实机：面板开着直接 ESC
+        # 关掉了面板，随后在主世界找不到「城中大事」入口）。没按过键则是从主世界直接进来，不必查。
+        if open_key is not None:
+            self._signin_back_to_main_world_for_fallback(settle)
         if self._cfg_bool("Sign Entry Open Esc", False):
             self._ensure_foreground()
             self.log_info("[活动签到] 按 ESC 打开入口菜单")
@@ -610,7 +723,7 @@ class SignInFlowMixin:
         self.log_info("[活动签到] 点击活动签到入口: %s" % getattr(target, "name", target))
         self._ensure_foreground()
         self.click(target, after_sleep=self._signin_claim_settle())
-        if not self._signin_wait_page():
+        if not self._signin_wait_page(panel_grace=SIGNIN_PANEL_OPEN_GRACE):
             if self._signin_try_panel_tab(tab_state):
                 self.log_info("[活动签到] 已进入活动签到页")
                 return
@@ -632,7 +745,8 @@ class SignInFlowMixin:
             self._ensure_foreground()
             self.log_info("[活动签到] 按 ESC 退出活动签到页/菜单（第 %d/%d 次）" % (attempt, max_escapes))
             self.send_key("esc", after_sleep=settle)
-            if self._wait_main_world(self._ui_timeout()):
+            # 停在 ESC 菜单时立刻按下一下，不干等 UI Timeout（2026-12-27 实机）
+            if self._wait_main_world(self._ui_timeout(), stop_on_esc_menu=True):
                 self.log_info("[活动签到] 已确认回到主世界")
                 return True
         self._fail_with_evidence(
@@ -664,6 +778,7 @@ class SignInFlowMixin:
         hits = 0
         fresh_seen = False
         saw_view = False
+        dismissed = set()
         while True:
             self._foreground_frame()
             try:
@@ -681,6 +796,10 @@ class SignInFlowMixin:
                         return view, ""
                 else:
                     hits = 0
+                    # 回执未通过：先看是不是领取后的中间页（新道具展示页 /「已获得」浮层），
+                    # 是就点掉再继续等；点过一次仍不出现合规回执就按超时如实失败
+                    if self._signin_dismiss_post_claim_pages(dismissed):
+                        deadline += REWARD_PAGE_EXTRA_SEC
             if time.time() >= deadline:
                 if not fresh_seen:
                     return None, "stale_frame"
@@ -689,6 +808,18 @@ class SignInFlowMixin:
                 return None, "verify_failed"
             if poll > 0:
                 self._safe_sleep(poll)
+
+    def _signin_dismiss_post_claim_pages(self, dismissed):
+        """点掉领取后的中间页（新道具展示页 →「已获得」浮层）；返回本次是否发了点击。
+
+        复用同帧刚读过的 OCR 框（`_signin_last_ocr_boxes`），口径在 tasks/reward_pages.py：
+        `dismissed` 记录已点过的页面种类，同一次领取里每种最多点一次；只认提示文案框且须
+        唯一命中，读不到就不点。
+        """
+        boxes = getattr(self, "_signin_last_ocr_boxes", None)
+        if not boxes:
+            return False
+        return self._reward_dismiss_post_claim_pages(boxes, dismissed)
 
     def run_signin_flow(self, context=None, *, keep_menu=False, respect_enable_flag=True):
         """活动签到主流程：返回 ModuleResult；未启用/未配置不发送任何输入。"""
@@ -786,11 +917,12 @@ class SignInFlowMixin:
 
 
 class SignInTask(SignInFlowMixin, SignInFlowTask):
-    """活动签到任务（默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
+    """活动签到任务（默认关闭、任务页隐藏、evidence=LIVE_VERIFIED）。
 
     继承 SignInFlowTask 的骨架默认配置与规则映射接口；配置键「启用活动签到」与骨架共用，
-    但类名不同（configs/SignInTask.json 独立）；2026-12-24 已实机取证（见 SIGNIN_CALIBRATED_DEFAULTS），
-    待合入默认配置并手跑复核后再上调 evidence。
+    但类名不同（configs/SignInTask.json 独立）；2026-12-24 实机取证、2026-12-27 提权实机验收
+    （见 SIGNIN_CALIBRATED_DEFAULTS 与模块 docstring），校准常量已并入默认配置。
+    日常入口是一条龙「实验性日常项目 → 活动签到」；本壳只用于单跑/调试。
 
     骨架钩子（read_view/decide/verify/point_key_for/action_effect）与 run_module 只暴露在
     叶子类，不下沉到 SignInFlowMixin，避免与 RoamGiftFlowMixin 在一条龙 MRO 中同名遮蔽。

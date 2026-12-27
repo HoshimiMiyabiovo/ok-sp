@@ -12,7 +12,6 @@ import queue
 import shutil
 import struct
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -30,8 +29,8 @@ from tasks.combat import flash_audio as fa
 
 
 def make_tmpdir():
-    path = os.path.join(tempfile.gettempdir(), f"oksp_flash_audio_{os.getpid()}_{time.time_ns()}")
-    os.makedirs(path)
+    path = os.path.join(ROOT, ".temp", f"oksp_flash_audio_{os.getpid()}_{time.time_ns()}")
+    os.makedirs(path, exist_ok=True)
     return path
 
 

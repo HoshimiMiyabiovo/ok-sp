@@ -4,7 +4,6 @@ OCR 读数解析、1920x1080 合成帧手牌几何与续局 JSON。不连真实�
 import os
 import shutil
 import sys
-import tempfile
 import time
 import unittest
 
@@ -23,9 +22,9 @@ SUIT_COLORS = {"M": (0, 255, 255), "R": (0, 0, 255), "S": (255, 0, 0), "F": (0, 
 
 
 def make_tmpdir():
-    path = os.path.join(tempfile.gettempdir(),
+    path = os.path.join(ROOT, ".temp",
                         f"oksp_vine_rules_{os.getpid()}_{time.time_ns()}")
-    os.makedirs(path)  # 不带 mode，避免沙箱 0700 目录不可写
+    os.makedirs(path, exist_ok=True)  # 不带 mode，避免沙箱 0700 目录不可写
     return path
 
 

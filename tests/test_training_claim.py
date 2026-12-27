@@ -43,6 +43,19 @@ def B(name, x, y, w, h):
     return Box(x, y, w, h, 1.0, name)
 
 
+def glow_frame(cx=960, cy=445, bw=280, bh=118):
+    """合成主世界帧：只有一块横向白斑（模拟沙漏白光），黑底。"""
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    x1 = max(0, cx - bw // 2)
+    y1 = max(0, cy - bh // 2)
+    cv2.rectangle(img, (x1, y1), (x1 + bw, y1 + bh), (255, 255, 255), -1)
+    return img
+
+
+def black_frame():
+    return np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+
 def prompt_boxes():
     return [
         B("F", 932, 549, 26, 26),
@@ -544,7 +557,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         task = FakeClaimTask(frames=[
             (None, []),
             (None, []),
-            (None, []),
+            (glow_frame(), []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
@@ -617,7 +630,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         marker_off = B(CLAIM_MARKER_FEATURE, 1114, 301, 39, 27)
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         task = FakeClaimTask(frames=[
-            (None, []),
+            (glow_frame(), []),
             (None, []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
@@ -635,7 +648,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         marker_drifted = B(CLAIM_MARKER_FEATURE, 1100, 301, 39, 27)
         task = FakeClaimTask(frames=[
-            (None, []),
+            (glow_frame(), []),
             (None, []),
             (None, []),
             (None, prompt_boxes()),
@@ -655,8 +668,8 @@ class TrainingClaimFlowTest(unittest.TestCase):
         marker_edge = B(CLAIM_MARKER_FEATURE, 1642, 468, 39, 27)
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         task = FakeClaimTask(frames=[
-            (None, []),
-            (None, []),
+            (glow_frame(cx=1640, cy=560, bw=280, bh=120), []),
+            (glow_frame(), []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
@@ -680,7 +693,8 @@ class TrainingClaimFlowTest(unittest.TestCase):
     def test_align_exhausted_never_blind_walks_w(self):
         # 标记始终偏右且无法对准：耗尽对准与恢复额度后直接失败取证，绝不盲走 W
         marker_edge = B(CLAIM_MARKER_FEATURE, 1642, 468, 39, 27)
-        task = FakeClaimTask({"Claim Locate Timeout": 200}, frames=[(None, [])])
+        task = FakeClaimTask({"Claim Locate Timeout": 200},
+                             frames=[(glow_frame(cx=1640, cy=560, bw=280, bh=120), [])])
         task.marker_frames = [[marker_edge]]
         with self.assertRaises(TaskDisabledException) as ctx:
             run_claim(task, 1)
@@ -730,7 +744,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
 
     def test_stalled_jump_disabled_skips_space(self):
         frames = [
-            (None, [B("10m", 940, 320, 40, 16)]),
+            (glow_frame(), [B("10m", 940, 320, 40, 16)]),
             (None, [B("10m", 940, 320, 40, 16)]),
             (None, [B("10m", 940, 320, 40, 16)]),
             (None, [B("10m", 940, 320, 40, 16)]),
@@ -749,7 +763,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
     def test_pixel_stall_without_distance_triggers_recovery_and_jump(self):
         marker_same = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         task = FakeClaimTask(frames=[
-            (None, []),
+            (glow_frame(), []),
             (None, []),
             (None, []),
             (None, []),
@@ -778,8 +792,8 @@ class TrainingClaimFlowTest(unittest.TestCase):
     def test_marker_lost_one_frame_while_walking_waits_before_turning(self):
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         task = FakeClaimTask(frames=[
-            (None, []),
-            (None, []),
+            (glow_frame(), []),
+            (black_frame(), []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
@@ -796,7 +810,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         # 但头顶近距放宽后不应再转镜头，直接前推等「领取奖励」提示。
         marker_high = B(CLAIM_MARKER_FEATURE, 800, 180, 39, 27)
         task = FakeClaimTask(frames=[
-            (None, []),
+            (glow_frame(), []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
@@ -809,10 +823,37 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertEqual(task.steps, [("w", 0.18)])
         self.assertTrue(any("overhead" in line for line in task.logs))
 
-    def test_overhead_marker_lost_keeps_walking_instead_of_retreat(self):
-        # 徽记升到头顶后移出视锥（state=none）应继续前推等提示，不能当丢失立刻后退
+    def test_walking_glow_lost_turns_around_and_finds_prompt(self):
+        # 2026-12-27 14:55 实机：走近后白光+徽记一起从视野消失（走过/沙漏在背后）
+        # → 不再盲推 3 步 / 恢复跳跃，转身半圈（18 步）找回提示
+        marker_high = B(CLAIM_MARKER_FEATURE, 800, 180, 39, 27)
+        task = FakeClaimTask(frames=[
+            (glow_frame(), []),        # 0 marker+white glow → 走 1 步
+            (black_frame(), []),       # 1 丢失首帧 → 先等 0.25s 确认提示
+            (black_frame(), []),       # 2 白光/徽记都没有 → 触发转身
+            (None, prompt_boxes()),    # 3 转身第 1 步就看见「领取奖励」
+            (None, prompt_boxes()),    # 4 主循环确认提示
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_high], [], [], [], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        # 徽记 x=819.5 < 960 → last_scan_dir=-1 → 转身朝 -1800 转 1 步才发现提示
+        self.assertEqual(task.turns, [(-1800, 0)])
+        self.assertEqual(task.steps, [("w", 0.18)])
+        self.assertFalse(any(k == "s" for k, _ in task.steps))
+        self.assertFalse(any(k == "space" for k, _ in task.keys))
+        self.assertTrue(any("转身 18 步找回" in line for line in task.logs))
+        self.assertTrue(any("转身 1 步后找回沙漏" in line for line in task.logs))
+
+    def test_overhead_stall_recovery_skips_jump(self):
+        # 2026-12-27 14:55 实机：头顶阶段恢复“侧移+跳跃”把角色甩到 8m 外且转镜头失灵；
+        # 现在 overhead 阶段恢复只后退+侧移，不跳跃
         marker_high = B(CLAIM_MARKER_FEATURE, 940, 180, 39, 27)
         task = FakeClaimTask(frames=[
+            (glow_frame(), []),
             (None, []),
             (None, []),
             (None, []),
@@ -821,36 +862,103 @@ class TrainingClaimFlowTest(unittest.TestCase):
             (None, success_boxes(30)),
             (None, success_boxes(30)),
         ])
-        task.marker_frames = [[marker_high], [], [], [], [], [], []]
+        task.marker_frames = [[marker_high]] * 4 + [[], [], [], []]
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
-        self.assertEqual(task.turns, [])
-        self.assertEqual([k for k, _ in task.steps], ["w", "w"])
-        self.assertFalse(any(k == "s" for k, _ in task.steps))
-        self.assertFalse(any("沙漏逼近恢复" in line for line in task.logs))
-        self.assertTrue(any("头顶" in line for line in task.logs))
+        self.assertFalse(any(k == "space" for k, _ in task.keys))
+        self.assertFalse(any("跳跃翻越脱困" in line for line in task.logs))
+        self.assertTrue(any("近距不跳跃" in line for line in task.logs))
+        self.assertEqual([k for k, _ in task.steps][:3], ["w", "w", "w"])
+        self.assertIn("s", [k for k, _ in task.steps])
 
-    def test_overhead_walk_limit_triggers_stalled_recovery(self):
-        # 头顶且无距离读数时连续前推 6 步仍无提示 -> 按受阻恢复（侧移+跳跃），不再盲转镜头
-        marker_high = B(CLAIM_MARKER_FEATURE, 940, 180, 39, 27)
-        empty_frames = [(None, []) for _ in range(7)]
-        tail = [
+    def test_glow_growth_counts_as_progress_without_recovery(self):
+        frames = []
+        for bw in (220, 260, 300, 360):
+            frames.append((glow_frame(bw=bw, bh=110), []))
+        frames += [
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
             (None, success_boxes(30)),
         ]
-        task = FakeClaimTask(frames=empty_frames + tail)
-        task.marker_frames = [[marker_high]] * 12
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        task = FakeClaimTask(frames=frames)
+        task.marker_frames = [[marker_ok]] * 4 + [[], [], [], []]
         claim = run_claim(task, 1)
         self.assertEqual(claim["cost"], 30)
-        self.assertIn(("space", 0.12), task.keys)
-        self.assertTrue(any("跳跃翻越脱困" in line for line in task.logs))
-        self.assertTrue(any("overhead" in line for line in task.logs))
+        self.assertEqual(task.steps, [("w", 0.18)] * 4)
+        self.assertFalse(any("沙漏逼近恢复" in line for line in task.logs))
+
+    def test_glow_only_aligns_and_walks_when_template_missing(self):
+        # 徽记移出视锥/缺失时，白光仍在画面里 → 用白光框对准并前推
+        task = FakeClaimTask(frames=[
+            (glow_frame(cx=1300, cy=445), []),
+            (glow_frame(cx=960, cy=445), []),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[]] * 6
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        # 光晕框中心 1300.5 - 960 = +340.5px -> int(340.5 * 2.0) = 681
+        self.assertEqual(task.turns, [(681, 0)])
+        self.assertEqual(task.steps, [("w", 0.18)])
+        self.assertTrue(any("src=glow" in line for line in task.logs))
+
+    def test_glow_blobs_on_real_reference_fixtures_grow_with_closeness(self):
+        world = cv2.imread(str(ROOT / "ok_templates" / "training_claim_world.png"))
+        prompt = cv2.imread(str(ROOT / "ok_templates" / "training_claim_prompt.png"))
+        self.assertIsNotNone(world)
+        self.assertIsNotNone(prompt)
+        task = FakeClaimTask()
+        g6 = task._find_claim_glow(world)
+        g3 = task._find_claim_glow(prompt)
+        self.assertIsNotNone(g6)
+        self.assertIsNotNone(g3)
+        # 6m: 5280px(217x110) / 3m: 25000px(551x199)（2026-12-27 实测）
+        self.assertGreater(g6["area"], 4000)
+        self.assertLess(g6["area"], 7000)
+        self.assertGreater(g3["area"], 20000)
+        self.assertGreater(g3["area"], g6["area"] * 3)
+        # 模板书页徽记 (934,290,39,27) 正下方有光晕 → 采信
+        marker6 = B(CLAIM_MARKER_FEATURE, 934, 290, 39, 27)
+        self.assertIsNotNone(task._find_claim_glow(world, marker_box=marker6))
+
+    def test_marker_without_glow_is_ignored_as_fake(self):
+        # 复现 12-27 14:38：模板 0.912 命中同类书页图标，但正下方没有白光、没有距离文字
+        world = cv2.imread(str(ROOT / "ok_templates" / "training_claim_world.png"))
+        erased = world.copy()
+        erased[340:640, 700:1220] = 0
+        marker_fake = B(CLAIM_MARKER_FEATURE, 934, 290, 39, 27)
+        task = FakeClaimTask(frames=[(erased, [])])
+        task.marker_frames = [[marker_fake]]
+        info = task._read_claim_world_info(need_distance=False)
+        self.assertEqual(info["state"], "none")
+        self.assertIsNone(info["glow"])
+        self.assertTrue(any("没有沙漏白光" in line for line in task.logs))
+
+    def test_fake_marker_ignored_then_glow_only_tracking(self):
+        world = cv2.imread(str(ROOT / "ok_templates" / "training_claim_world.png"))
+        erased = world.copy()
+        erased[340:640, 700:1220] = 0
+        prompt = cv2.imread(str(ROOT / "ok_templates" / "training_claim_prompt.png"))
+        marker_fake = B(CLAIM_MARKER_FEATURE, 934, 290, 39, 27)
+        task = FakeClaimTask(frames=[(erased, []), (prompt, [])])
+        task.marker_frames = [[marker_fake], []]
+        info0 = task._read_claim_world_info(need_distance=False)
+        self.assertEqual(info0["state"], "none")
+        info1 = task._read_claim_world_info(need_distance=False)
+        self.assertEqual(info1["state"], "marker")
+        self.assertEqual(info1["source"], "glow")
+        self.assertIsNotNone(info1["glow"])
+        self.assertGreater(info1["glow"]["area"], 20000)
 
     def test_region_ocr_skips_distance_when_template_hits_without_need_distance(self):
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         task = FakeClaimTask(frames=[(None, [])])
+        task._executor.frame = glow_frame()
         task.marker_frames = [[marker_ok]]
         calls = []
 

@@ -531,6 +531,46 @@ def _write_json_dict(path: Path, data: dict) -> bool:
         return False
 
 
+# ---------------- 校准常量并入默认配置后：旧默认值一次性重置 ----------------
+
+# (任务配置文件名, 键) → 未校准时的旧默认值。
+# 实机校准通过的常量并入任务的 default_config 之后，早先按旧默认值生成的本机
+# configs/<Task>.json 仍留着旧值：ok-script 的 Config 只在键缺失时才用默认值补齐，
+# 旧值会一直生效（2026-12-27 签到实机坑：Sign Page Title Texts 不含页面真实标题
+# 「十四日推演」，页面明明是签到页却判不出来）。启动时把「仍等于旧默认值」的键删掉，
+# 下次加载由新默认值补回；使用者改过的值一律不动。
+# 幂等：删键后重新补进来的是新默认值，不再等于旧默认值，下次启动自然跳过。
+_CALIBRATION_RESETS: tuple[tuple[str, str, object], ...] = (
+    # 活动签到（2026-12-27 实机验收）：未校准时的入口/页签键默认全是空串（不猜入口）
+    ("SignInTask", "Sign Entry Open Key", ""),
+    ("SignInTask", "Sign Entry Texts", ""),
+    ("SignInTask", "Sign Entry Open Esc", False),
+    ("SignInTask", "Sign Panel Tab Texts", ""),
+    ("SignInTask", "Sign Page Title Texts", "活动签到,开幕签到,签到"),
+    # 漫游足迹礼盒（2026-12-27 实机验收）：未校准时的档位格/积分区/模板键默认全是空串
+    ("RoamGiftTask", "Roam Tier Cells", ""),
+    ("RoamGiftTask", "Roam Points Region", ""),
+    ("RoamGiftTask", "Roam Ready Feature", ""),
+    ("RoamGiftTask", "Roam Checked Feature", ""),
+)
+
+
+def _reset_stale_calibration_defaults(folder: Path) -> list[str]:
+    """删掉本机任务配置里仍等于旧默认值的校准键，返回被改动的文件描述。"""
+    reset_counts: dict[str, int] = {}
+    for task_name, key, legacy_default in _CALIBRATION_RESETS:
+        data = _read_json_dict(folder / f"{task_name}.json")
+        if data is None or key not in data:
+            continue
+        # 按「类型 + 值」严格比较：json 里 False 与 0 相等，不能把数字 0 当成布尔旧默认值误删
+        if type(data[key]) is not type(legacy_default) or data[key] != legacy_default:
+            continue
+        del data[key]
+        if _write_json_dict(folder / f"{task_name}.json", data):
+            reset_counts[task_name] = reset_counts.get(task_name, 0) + 1
+    return [f"{name}.json(重置 {count} 个旧默认值)" for name, count in reset_counts.items()]
+
+
 def _migrate_one_dragon_json(folder: Path) -> tuple[bool, dict]:
     """迁移旧版 OneDragonTask.json，并返回同时要分流给子任务的旧覆盖。"""
     path = folder / "OneDragonTask.json"
@@ -795,4 +835,5 @@ def migrate_ui_configs(folder) -> list[str]:
                 "切人按键": cfg_str(old_hk, "切人按键", "Switch Keys", "1,2,3,4") or "1,2,3,4",
             }):
                 migrated.append("战斗按键.json")
+    migrated.extend(_reset_stale_calibration_defaults(folder))
     return migrated

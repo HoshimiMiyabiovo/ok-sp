@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -291,7 +290,7 @@ class CardsResourceTest(unittest.TestCase):
         self.assertIn("MIT License", license_path.read_text(encoding="utf-8"))
 
     def test_load_cards_custom_path_and_invalid(self):
-        tmp_dir = os.path.join(tempfile.gettempdir(), f"oksp_vine_cards_{os.getpid()}")
+        tmp_dir = os.path.join(ROOT, ".temp", f"oksp_vine_cards_{os.getpid()}")
         os.makedirs(tmp_dir, exist_ok=True)
         path = Path(tmp_dir) / "cards.json"
         path.write_text(json.dumps({"卡": {"price": 3}}), encoding="utf-8")

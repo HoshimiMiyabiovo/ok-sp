@@ -269,25 +269,44 @@ class ReturnMainWorldTest(unittest.TestCase):
 
     def test_presses_esc_until_main_world(self):
         task = FakeDaily({"Main World Features": "main_world_key_h"})
-        with mock.patch.object(task, "_wait_main_world", side_effect=[False, False, True]), \
+        with mock.patch.object(task, "_wait_main_world",
+                               side_effect=[False, False, False, True]), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "send_key") as send_key:
             task._return_to_main_world()
-        self.assertEqual(send_key.call_count, 2)
+        self.assertEqual(send_key.call_count, 3)
         self.assertEqual(send_key.call_args[0][0], "esc")
+        # 2026-12-27：20ms 短按会被游戏吞掉，每次按住 70ms
+        self.assertEqual(send_key.call_args.kwargs.get("down_time"), 0.07)
+        self.assertTrue(any("第 3/4 次" in line for line in task.logs))
 
-    def test_fails_if_cannot_confirm_main_world(self):
+    def test_four_esc_attempts_before_failing(self):
+        # 2026-12-27 15:31 实机：旧实现只按 2 次 ESC、第 2 次没生效就报红；现在最多 4 次
         task = FakeDaily({"Main World Features": "main_world_key_h"})
-        with mock.patch.object(task, "_wait_main_world", return_value=False), \
+        with mock.patch.object(task, "_wait_main_world", side_effect=[False] * 9), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "send_key") as send_key, \
                 mock.patch.object(task, "screenshot") as shot, \
                 mock.patch.object(task, "ocr"):
             with self.assertRaises(TaskDisabledException) as ctx:
                 task._return_to_main_world()
-        self.assertEqual(send_key.call_count, 2)
-        self.assertIn("回到主世界", str(ctx.exception))
+        self.assertEqual(send_key.call_count, 4)
+        self.assertTrue(all(call.kwargs.get("down_time") == 0.07 for call in send_key.call_args_list))
+        self.assertIn("连续 4 次 ESC 后仍停留在 ESC 菜单", str(ctx.exception))
+        self.assertIn("主世界 HUD 未命中", str(ctx.exception))
         shot.assert_called_once_with("daily_return_main_world_failed")
+
+    def test_recovers_on_third_esc_after_two_swallowed(self):
+        # 前两次 ESC 后仍见菜单，第 3 次才回主世界 → 成功，不再按第 4 次
+        task = FakeDaily({"Main World Features": "main_world_key_h"})
+        with mock.patch.object(task, "_wait_main_world",
+                               side_effect=[False, False, False, True]), \
+                mock.patch.object(task, "_ensure_foreground") as fg, \
+                mock.patch.object(task, "send_key") as send_key:
+            task._return_to_main_world()
+        self.assertEqual(send_key.call_count, 3)
+        self.assertEqual(fg.call_count, 3)
+        self.assertTrue(any("已确认回到主世界" in line for line in task.logs))
 
     def test_skips_when_features_empty(self):
         task = FakeDaily({"Main World Features": ""})

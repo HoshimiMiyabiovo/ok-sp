@@ -9,16 +9,18 @@
 
 证据与安全口径（如实标注）：
 - 2026-12-24 已提权实机取证（夹具 ok_templates/roam_locked/ready/checked.png，已导出模板
-  roam_gift_ready / roam_gift_checked），校准常量记在 ROAM_CALIBRATED_DEFAULTS（尚未合入
-  ROAM_EXTRA_DEFAULTS 默认配置）；未配置状态文案/模板时仍返回 NOT_IMPLEMENTED，不猜坐标；
-- evidence=OFFLINE_VERIFIED，默认关闭（启用漫游足迹=False），待接入默认模板并做 40–100 跨档
-  实机复核后再上调 evidence；
+  roam_gift_ready / roam_gift_checked）；**2026-12-27 提权实机验收**（evidence=LIVE_VERIFIED）：
+  一条龙内进页 → 档位格/积分区放大 OCR 补读 → 点 20 档礼盒 →「已获得」浮层点掉 →
+  连续两帧 points=20 / ready=∅ / checked={20}；复跑走「无可领 skip」并 ESC 回主世界。
+  校准常量已并入 ROAM_EXTRA_DEFAULTS（单一真相仍是 ROAM_CALIBRATED_DEFAULTS）；
+- 未配置状态文案/模板时仍返回 NOT_IMPLEMENTED，不猜坐标；默认关闭（启用漫游足迹=False），
+  40–100 跨档与更高积分读数待实机复核；
 - 只领取最高亮档：roam_decision 取 max(ready_gifts)，点击点取该档命中框中心（模板/OCR 命中）
   或配置 Roam Gift Point 覆盖；领取后要求连续两帧满足 roam_verified：该档 ready→checked、
   其余档不变、积分不变，才 confirm ActionJournal；失败 mark_uncertain 并保留 pending；
 - 页面/入口/回主世界失败走 _fail_with_evidence（截图 + 全量 OCR）。
 
-流程（导航取自 2026-12-17 实机取证 tasks/daily.py；20 档礼盒领取已于 2026-12-24 实机验证，
+流程（导航取自 2026-12-17 实机取证 tasks/daily.py；20 档礼盒领取已于 2026-12-24/27 实机验证，
 40–100 跨档待复核）：
   主世界 → ESC → ESC 菜单「待办事项」→ 待办事项页（「待办事项」+「城中漫游」）→
   点位置靠下的「城中漫游」页签 → 确认页签与五档编号 → OCR 读积分 + 标记/模板读五档状态 →
@@ -30,6 +32,8 @@ import math
 import re
 import time
 
+import cv2
+
 from ok import TaskDisabledException
 from ok.util.process import is_admin
 
@@ -39,6 +43,7 @@ from tasks.flow_modules import RoamFootprintTask
 from tasks.framework.evidence import EvidenceLevel, ModuleResult, ModuleStatus
 from tasks.framework.frame_gate import FrameGate, StaleFrameError
 from tasks.framework.journal import PendingOperationError
+from tasks.reward_pages import REWARD_PAGE_EXTRA_SEC, RewardPageMixin
 from tasks.task_ui import apply_task_ui
 
 ROAM_MODULE_ID = "roam"
@@ -100,6 +105,10 @@ ROAM_EXTRA_DEFAULTS = {
     "Roam Esc Settle Seconds": DEFAULT_ROAM_ESC_SETTLE_SECONDS,
     "Roam Max Exit Escapes": DEFAULT_ROAM_MAX_EXIT_ESCAPES,
 }
+# 2026-12-27：校准常量并入默认配置（单一真相仍是上面的 ROAM_CALIBRATED_DEFAULTS）。
+# 与签到同一个坑：一条龙里子任务本地 json 的旧默认值（空串）会盖住校准常量。并入后新装机默认
+# 即可用；本机旧 json 里仍等于旧默认值的键由 tasks/ui_config.py 的 _CALIBRATION_RESETS 删键重置。
+ROAM_EXTRA_DEFAULTS.update(ROAM_CALIBRATED_DEFAULTS)
 
 ROAM_EXTRA_DESCRIPTIONS = {
     "Roam Page Title Texts": "城中漫游页标题 OCR 文案（逗号分隔，默认 城中漫游）",
@@ -107,35 +116,37 @@ ROAM_EXTRA_DESCRIPTIONS = {
     "Roam Todo Entry Text": "ESC 菜单进入待办事项的入口 OCR 文案（默认 待办事项）",
     "Roam Todo Page Texts": "待办事项页需同时命中的 OCR 文案（逗号分隔，默认 待办事项/城中漫游）",
     "Roam City Tab Text": "待办事项页「城中漫游」页签 OCR 文案（出现两次时取位置靠下的，默认 城中漫游）",
-    "Roam Tier Cells": "可选：五档礼盒/编号区域（屏幕比例 x1,y1,x2,y2，按 20/40/60/80/100 顺序用 ; 分隔）；配置后标记只按所在区域归属，且要求对应档位编号落在各自区域内",
-    "Roam Points Region": "可选：读取当前足迹总积分的屏幕比例区域 x1,y1,x2,y2（建议只框住总数读数，避免任务卡上的「足迹 +20」）；空则只认同一 OCR 框内的「足迹+数字」",
+    "Roam Tier Cells": "五档礼盒编号区域（屏幕比例 x1,y1,x2,y2，按 20/40/60/80/100 顺序用 ; 分隔；默认 2026-12-24 实机校准值）：配置后档位数字只在自己的格子里认（积分「20」不会干扰 20 档），整窗 OCR 漏读的档位（实机「100」）改用该格放大 OCR 补读，模板/标记命中也按所在格子归属；留空则按整窗唯一数字 + 距离归属",
+    "Roam Points Region": "读取当前足迹总积分的屏幕比例区域 x1,y1,x2,y2（默认 2026-12-24 实机校准值，只框住底部总数读数）；整窗 OCR 读不到时对该区做放大 OCR（实机衬线大数字「0」整窗必漏）；空则只认同一 OCR 框内的「足迹+数字」",
     "Roam Points Pattern": "配置 Roam Points Region 时解析积分文本的正则（取第一捕获组；默认取首个数字/当前值，需保证区域内唯一）",
     "Roam Points Label": "未配置 Roam Points Region 时，同一 OCR 框内的积分标签文案（默认 足迹）",
-    "Roam Ready Marker Texts": "亮起（可领取）礼盒的 OCR 状态文案（逗号分隔；与 Roam Ready Feature 至少配一个，默认空=不猜）",
-    "Roam Checked Marker Texts": "已领取礼盒的 OCR 状态文案（逗号分隔；与 Roam Checked Feature 至少配一个，默认空=不猜）",
-    "Roam Ready Feature": "可选：亮起礼盒的模板特征名（GameTaskBase.find_feature，原始匹配、不走稳健兜底；默认空）",
-    "Roam Checked Feature": "可选：已领取礼盒的模板特征名（默认空）",
+    "Roam Ready Marker Texts": "亮起（可领取）礼盒的 OCR 状态文案（逗号分隔；与 Roam Ready Feature 至少配一个，默认空）",
+    "Roam Checked Marker Texts": "已领取礼盒的 OCR 状态文案（逗号分隔；与 Roam Checked Feature 至少配一个，默认空）",
+    "Roam Ready Feature": "亮起礼盒的模板特征名（GameTaskBase.find_feature，原始匹配、不走稳健兜底；默认 roam_gift_ready，2026-12-24 实机导出）",
+    "Roam Checked Feature": "已领取礼盒的模板特征名（默认 roam_gift_checked，2026-12-24 实机导出）",
     "Roam Marker Max Distance": "未配置 Roam Tier Cells 时，标记/模板命中框到档位编号框的最大距离（帧高比例，默认 0.12）",
     "Roam Feature Threshold": "模板特征匹配阈值（默认 0.80）",
     "Roam Gift Point": "可选：礼盒点击坐标覆盖（屏幕比例 x,y）；空则使用最高亮档命中框中心",
-    "Roam Verify Timeout": "点击后等待连续两帧回执的超时秒数（默认 8.0）",
+    "Roam Verify Timeout": "点击后等待连续两帧回执的超时秒数（默认 8.0；点掉「已获得」浮层等中间页时自动顺延）",
     "Roam Verify Poll Seconds": "点击后回执轮询间隔秒数（默认 0.6）",
     "Roam Esc Settle Seconds": "按 ESC / 点击页签后的等待秒数（默认 1.2）",
     "Roam Max Exit Escapes": "领取结束后最多按 ESC 退回主世界的次数（默认 4）",
-    "Claim Settle Seconds": "点击礼盒后等待画面回执的秒数（默认 0.8）",
+    "Claim Settle Seconds": "点击礼盒/中间页提示后等待画面回执的秒数（默认 0.8）",
 }
 
 
-class RoamGiftFlowMixin:
+class RoamGiftFlowMixin(RewardPageMixin):
     """漫游足迹礼盒流程混入：只依赖 GameTaskBase 的取帧/OCR/click/输入守卫/账本/失败取证。"""
 
     module_id = ROAM_MODULE_ID
     title = ROAM_TASK_LABEL
     config_key = ROAM_CONFIG_KEY
     order = 30
-    evidence = EvidenceLevel.OFFLINE_VERIFIED
+    # 2026-12-27 提权实机验收：进页 / 读积分与五档 / 20 档礼盒领取回执 / 中间页 / 回主世界通过
+    evidence = EvidenceLevel.LIVE_VERIFIED
+    reward_page_label = ROAM_TASK_LABEL
     page_name = ROAM_PAGE_NAME
-    page_unavailable_reason = "城中漫游足迹礼盒的积分/五档状态读数与入口尚未实机取证（仅离线假帧/假 OCR 验证，默认关闭）"
+    page_unavailable_reason = ""  # 2026-12-27 实机验收通过，入口/积分/五档读数/回执已取证
 
     # ---------------- 配置读取 / 解析 ----------------
 
@@ -354,6 +365,92 @@ class RoamGiftFlowMixin:
 
     # ---------------- 页面识别 / 读数 ----------------
 
+    @staticmethod
+    def _roam_rows(boxes):
+        """整窗 OCR 框 → [(去空白文案, box, cx, cy)]。"""
+        rows = []
+        for box in boxes:
+            text = RoamGiftFlowMixin._roam_norm(getattr(box, "name", ""))
+            if not text:
+                continue
+            try:
+                cx, cy = RoamGiftFlowMixin._roam_box_center(box)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            rows.append((text, box, cx, cy))
+        return rows
+
+    def _roam_tier_cells(self):
+        raw = str(self.config.get("Roam Tier Cells") or "").strip()
+        return self._roam_parse_rects(raw, len(sign_rules.TIERS)) if raw else None
+
+    def _roam_scan_region(self, region, zoom=3.0, grayscale=True, pad=6):
+        """OCR 一块放大后的区域，返回 [(去空白文案, 整帧 cx, 整帧 cy)]；读不到返回 []。
+
+        2026-12-27 提权实机：整窗 OCR 漏掉最上方偏暗的档位数字「100」和底部衬线大数字积分「0」，
+        而页面判定要求五档齐全 → 对档位格 / 积分区单独做灰度 3x 放大 OCR 才稳定（12-24 校准
+        时也是用放大区域 OCR 读出 0=0.985 / 20=1.000）。region 是屏幕比例 x1,y1,x2,y2。
+        """
+        size = self._roam_frame_size()
+        frame = getattr(getattr(self, "executor", None), "frame", None)
+        if size is None or getattr(frame, "ndim", 0) < 2 or getattr(frame, "shape", None) is None:
+            return []
+        x1, y1, x2, y2 = region
+        height, width = frame.shape[:2]
+        left = max(0, int(round(x1 * width)) - pad)
+        top = max(0, int(round(y1 * height)) - pad)
+        right = min(width, int(round(x2 * width)) + pad)
+        bottom = min(height, int(round(y2 * height)) + pad)
+        if right <= left or bottom <= top:
+            return []
+        part = frame[top:bottom, left:right]
+        if grayscale:
+            part = cv2.cvtColor(cv2.cvtColor(part, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        part = cv2.resize(part, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
+        out = []
+        for box in self.ocr(frame=part, log=False) or []:
+            name = self._roam_norm(getattr(box, "name", ""))
+            if name:
+                out.append((name,
+                            left + (float(box.x) + float(box.width) / 2.0) / zoom,
+                            top + (float(box.y) + float(box.height) / 2.0) / zoom))
+        return out
+
+    def _roam_tier_centers(self, rows):
+        """五档数字的整帧中心 {tier: (box 或 None, cx, cy)}；不全返回 None。
+
+        先用整窗 OCR 的精确数字；缺档且配置了 Roam Tier Cells 时，对该档位格做放大 OCR 补读
+        （实机「100」整窗必漏）。配置了档位格时只认落在该格内的数字：2026-12-27 实机积分涨到
+        20 后，底部积分「20」和 20 档数字在整窗 OCR 里同名，不按格子限定就会判成命中两个。
+        """
+        cells = self._roam_tier_cells()
+        tiers = {}
+        for index, tier in enumerate(sign_rules.TIERS):
+            matches = [(box, cx, cy) for text, box, cx, cy in rows if text == str(tier)]
+            if cells is not None:
+                x1, y1, x2, y2 = cells[index]
+                size = self._roam_frame_size()
+                if size is None:
+                    return None
+                fw, fh = size
+                matches = [(box, cx, cy) for box, cx, cy in matches
+                           if x1 <= cx / float(fw) <= x2 and y1 <= cy / float(fh) <= y2]
+            if len(matches) > 1:
+                return None
+            if matches:
+                tiers[tier] = matches[0]
+        if len(tiers) < len(sign_rules.TIERS):
+            if cells is None:
+                return None
+            for tier, rect in zip(sign_rules.TIERS, cells):
+                if tier in tiers:
+                    continue
+                hits = [(cx, cy) for text, cx, cy in self._roam_scan_region(rect) if text == str(tier)]
+                if len(hits) != 1:
+                    return None
+                tiers[tier] = (None, hits[0][0], hits[0][1])
+        return tiers
+
     def _roam_is_page_boxes(self, boxes):
         title_texts = set(self._roam_cfg_texts("Roam Page Title Texts", (ROAM_PAGE_TITLE_TEXT,)))
         if not title_texts:
@@ -361,7 +458,18 @@ class RoamGiftFlowMixin:
         names = {self._roam_norm(getattr(box, "name", "")) for box in boxes}
         if not any(text in names for text in title_texts):
             return False
-        return all(str(tier) in names for tier in sign_rules.TIERS)
+        return self._roam_tier_centers(self._roam_rows(boxes)) is not None
+
+    @staticmethod
+    def _roam_points_values(joined, pattern):
+        values = set()
+        for match in pattern.finditer(joined):
+            raw_value = match.group(1) if pattern.groups >= 1 else match.group(0)
+            try:
+                values.add(int(raw_value))
+            except (TypeError, ValueError):
+                continue
+        return values
 
     def _roam_read_points(self, rows, fw, fh):
         raw_region = str(self.config.get("Roam Points Region") or "").strip()
@@ -382,13 +490,12 @@ class RoamGiftFlowMixin:
             except re.error as exc:
                 self.log_info("[漫游足迹礼盒] Roam Points Pattern 无法编译: %s" % exc)
                 return None
-            values = set()
-            for match in pattern.finditer(joined):
-                raw_value = match.group(1) if pattern.groups >= 1 else match.group(0)
-                try:
-                    values.add(int(raw_value))
-                except (TypeError, ValueError):
-                    continue
+            values = self._roam_points_values(joined, pattern)
+            if len(values) == 1:
+                return values.pop()
+            # 整窗 OCR 漏读积分（2026-12-27 实机：衬线大数字「0」整窗读不出）→ 放大 OCR 积分区再读
+            zoomed = " ".join(text for text, _cx, _cy in self._roam_scan_region(region))
+            values = self._roam_points_values(zoomed, pattern)
             return values.pop() if len(values) == 1 else None
         label = self._roam_cfg_text("Roam Points Label", ROAM_POINTS_LABEL)
         if not label:
@@ -444,6 +551,8 @@ class RoamGiftFlowMixin:
         """读取城中漫游页：标题 + 五个档位 + 积分 + 亮档/已领取状态；读数不全返回 None/unknown。"""
 
         boxes = self._roam_ocr_boxes()
+        # 紧随其后（同帧）的中间页处理复用这批框，省掉一次整窗 OCR
+        self._roam_last_ocr_boxes = list(boxes)
         if not boxes:
             return None
         size = self._roam_frame_size()
@@ -451,30 +560,15 @@ class RoamGiftFlowMixin:
             return None
         fw, fh = size
         title_texts = set(self._roam_cfg_texts("Roam Page Title Texts", (ROAM_PAGE_TITLE_TEXT,)))
-        rows = []
-        for box in boxes:
-            text = self._roam_norm(getattr(box, "name", ""))
-            if not text:
-                continue
-            try:
-                cx, cy = self._roam_box_center(box)
-            except (AttributeError, TypeError, ValueError):
-                continue
-            rows.append((text, box, cx, cy))
+        rows = self._roam_rows(boxes)
         title_ok = any(any(title in text for title in title_texts) for text, _, _, _ in rows)
-        tier_boxes = {}
-        for tier in sign_rules.TIERS:
-            matches = [(box, cx, cy) for text, box, cx, cy in rows if text == str(tier)]
-            if len(matches) != 1:
-                return None
-            tier_boxes[tier] = matches[0]
+        # 五档数字：整窗 OCR 优先，缺档用档位格放大 OCR 补读（2026-12-27 实机「100」整窗必漏）
+        tier_boxes = self._roam_tier_centers(rows)
+        if tier_boxes is None:
+            return None
         points = self._roam_read_points(rows, fw, fh)
-        cells_raw = str(self.config.get("Roam Tier Cells") or "").strip()
-        cells = None
-        if cells_raw:
-            cells = self._roam_parse_rects(cells_raw, len(sign_rules.TIERS))
-            if cells is None:
-                return None
+        cells = self._roam_tier_cells()
+        if cells is not None:
             for tier, (x1, y1, x2, y2) in zip(sign_rules.TIERS, cells):
                 _box, cx, cy = tier_boxes[tier]
                 rx, ry = cx / float(fw), cy / float(fh)
@@ -622,7 +716,8 @@ class RoamGiftFlowMixin:
             self._ensure_foreground()
             self.log_info("[漫游足迹礼盒] 按 ESC 返回主世界（第 %d/%d 次）" % (attempt, max_escapes))
             self.send_key("esc", after_sleep=settle)
-            if self._wait_main_world(self._ui_timeout()):
+            # 第一下 ESC 常停在 ESC 菜单：菜单已开就立刻按下一下，不干等 UI Timeout（2026-12-27 实机）
+            if self._wait_main_world(self._ui_timeout(), stop_on_esc_menu=True):
                 self.log_info("[漫游足迹礼盒] 已确认回到主世界")
                 return True
         self._fail_with_evidence(
@@ -654,6 +749,7 @@ class RoamGiftFlowMixin:
         hits = 0
         fresh_seen = False
         saw_view = False
+        dismissed = set()
         while True:
             self._foreground_frame()
             try:
@@ -671,6 +767,10 @@ class RoamGiftFlowMixin:
                         return view, ""
                 else:
                     hits = 0
+                    # 回执未通过：领取礼盒后先弹「已获得」奖励浮层（2026-12-27 实机），点掉再等；
+                    # 同一次领取每种中间页只点一次，仍不出现合规回执就按超时如实失败
+                    if self._roam_dismiss_post_claim_pages(dismissed):
+                        deadline += REWARD_PAGE_EXTRA_SEC
             if time.time() >= deadline:
                 if not fresh_seen:
                     return None, "stale_frame"
@@ -679,6 +779,13 @@ class RoamGiftFlowMixin:
                 return None, "verify_failed"
             if poll > 0:
                 self._safe_sleep(poll)
+
+    def _roam_dismiss_post_claim_pages(self, dismissed):
+        """点掉领取后的中间页（「已获得」浮层等，口径见 tasks/reward_pages.py）；返回是否点了。"""
+        boxes = getattr(self, "_roam_last_ocr_boxes", None)
+        if not boxes:
+            return False
+        return self._reward_dismiss_post_claim_pages(boxes, dismissed)
 
     def run_roam_flow(self, context=None, *, keep_menu=False, respect_enable_flag=True):
         """漫游足迹礼盒主流程：返回 ModuleResult；未启用/未配置不发送任何输入。"""
@@ -778,11 +885,11 @@ class RoamGiftFlowMixin:
 
 
 class RoamGiftTask(RoamGiftFlowMixin, RoamFootprintTask):
-    """漫游足迹礼盒任务（默认关闭、任务页隐藏、evidence=OFFLINE_VERIFIED）。
+    """漫游足迹礼盒任务（默认关闭、任务页隐藏、evidence=LIVE_VERIFIED）。
 
     继承 RoamFootprintTask 的骨架默认配置与规则映射接口；配置键「启用漫游足迹」与骨架共用，
-    但类名不同（configs/RoamGiftTask.json 独立）；2026-12-24 已实机取证并导出模板
-    （见 ROAM_CALIBRATED_DEFAULTS），待接入默认配置并跨档实机复核后再上调 evidence。
+    但类名不同（configs/RoamGiftTask.json 独立）；2026-12-27 已提权实机验收（见
+    ROAM_CALIBRATED_DEFAULTS，校准常量已并入 ROAM_EXTRA_DEFAULTS），40–100 跨档待复核。
 
     骨架钩子（read_view/decide/verify/point_key_for/action_effect）与 run_module 只暴露在
     叶子类，不下沉到 RoamGiftFlowMixin，避免与 SignInFlowMixin 在一条龙 MRO 中同名遮蔽。

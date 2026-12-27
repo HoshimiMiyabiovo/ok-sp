@@ -6,7 +6,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 import uuid
 import zipfile
@@ -50,7 +49,7 @@ def make_secrets():
 
 class TempDirCase(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.gettempdir()) / ("oksp_diag_%d_%s" % (os.getpid(), uuid.uuid4().hex[:8]))
+        self.root = ROOT / ".temp" / ("oksp_diag_%d_%s" % (os.getpid(), uuid.uuid4().hex[:8]))
         self.root.mkdir(parents=True, exist_ok=False)
         self.addCleanup(shutil.rmtree, self.root, True)
 

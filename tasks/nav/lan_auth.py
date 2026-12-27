@@ -86,6 +86,7 @@ class LanAuthManager:
     MAX_IP_FAILS = 5
     LOCKOUT_SECONDS = 60.0
     MAX_GLOBAL_FAILS = 10
+    GLOBAL_WINDOW_SECONDS = 60.0
 
     def __init__(
         self,
@@ -100,7 +101,7 @@ class LanAuthManager:
         self._clock = clock or time.monotonic
         self._ip_failures: dict[str, int] = {}
         self._ip_lockout_until: dict[str, float] = {}
-        self._global_failures = 0
+        self._global_fail_times: list[float] = []
 
     @property
     def lan_token(self) -> str:
@@ -129,7 +130,8 @@ class LanAuthManager:
         ip = str(remote_ip or "unknown")
         cleaned = str(code or "").strip()
         with self._lock:
-            if self._global_failures >= self.MAX_GLOBAL_FAILS:
+            self._prune_global_failures(now)
+            if len(self._global_fail_times) >= self.MAX_GLOBAL_FAILS:
                 return False, 429, "全局配对失败次数过多，已锁定"
             until = self._ip_lockout_until.get(ip, 0.0)
             if now < until:
@@ -140,14 +142,21 @@ class LanAuthManager:
             ):
                 self._ip_failures.pop(ip, None)
                 self._ip_lockout_until.pop(ip, None)
+                self._global_fail_times.clear()
                 return True, 200, "配对成功"
             fails = self._ip_failures.get(ip, 0) + 1
             self._ip_failures[ip] = fails
-            self._global_failures += 1
+            self._global_fail_times.append(now)
             if fails >= self.MAX_IP_FAILS:
                 self._ip_lockout_until[ip] = now + self.LOCKOUT_SECONDS
                 return False, 429, "失败次数过多，该设备已暂时锁定 60 秒"
             return False, 403, "配对码错误"
+
+    def _prune_global_failures(self, now: float) -> None:
+        """丢弃超出时间窗的全局失败记录，避免永久锁定。"""
+        cutoff = now - self.GLOBAL_WINDOW_SECONDS
+        while self._global_fail_times and self._global_fail_times[0] <= cutoff:
+            self._global_fail_times.pop(0)
 
 
 # ---------------- 纯标准库 QR Code（Byte 模式 / ECC-L，版本 1-4） ----------------

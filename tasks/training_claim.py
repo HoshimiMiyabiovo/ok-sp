@@ -12,8 +12,13 @@
 流程（`_claim_training_reward(run_index, ...)`）：
 1. 通关回主世界后，先用局部 ROI 核查当前视角有没有「F 领取奖励」提示；没看到就按
    `Claim Scan Turn Pixels` 逐步转镜头（最多 `Claim Scan Max Turns` 步）寻找 `training_claim_marker`
-   书页徽记或中央「Nm」距离文字，找到后纠偏对准画面中央（`CLAIM_ALIGN_TOLERANCE_RATIO`）；
-2. 对准后按 W 小步靠近并监测距离变化防停滞（卡住/走过头时后退或侧移恢复），直到出现「F 领取奖励」；
+   书页徽记或中央「Nm」距离文字，找到后纠偏对准画面中央（`CLAIM_ALIGN_TOLERANCE_RATIO`）。
+   **2026-12-27 加白光校验**：书页徽记模板命中必须同时在其正下方找到沙漏白色光晕（亮白低饱和
+   横向亮斑），否则视为背景/任务同类图标忽略（12-27 实机 14:38 模板 0.912 的假目标下方没有白光）；
+   徽记移出视锥后白光仍在画面里，改用白光框继续对准/逼近（source=glow）；白光面积当近距代理；
+2. 对准后按 W 小步靠近并监测距离/白光面积变化防停滞（卡住/走过头时后退或侧移恢复；近距 overhead
+   阶段恢复不跳跃），直到出现「F 领取奖励」；走路中白光与徽记都从视野里消失 = 疑似已走过、
+   沙漏在背后，按 `CLAIM_MAX_TURN_AROUNDS` 转身（半圈）找回，不再盲推/盲跳；
    若只识别到「F 开启历练」= 本轮未通关，直接失败取证；转满/超时仍找不到提示也失败取证；
 3. 按 F 打开弹窗后，OCR 必须同时确认「可消耗精力」「请确认是否领取」「放弃奖励」
    与底部「领取奖励」按钮、选项与右上角精力「当前/上限」（支持普通本 x1/x2 与周本单档 x1=60），
@@ -36,6 +41,9 @@ OneDragonTask 满足（`_step_key` 来自 StaminaFlowMixin）。
 
 import re
 import time
+
+import cv2
+from ok import Box
 
 from tasks import training_dungeons, training_plan, training_rules
 from tasks.stamina import APPROACH_STEP_SEC, APPROACH_STEPS, OPEN_PROMPT_TEXT
@@ -71,12 +79,28 @@ CLAIM_JUMP_WALK_SEC = 0.45          # 翻越栏杆/花坛时前推跳跃持续�
 CLAIM_JUMP_SETTLE_SEC = 0.25        # 跳跃落地后短暂稳定秒数
 CLAIM_MAX_RECOVERY_CYCLES = 2       # 最多恢复重试轮数
 CLAIM_LOST_SETTLE_SEC = 0.25        # 逼近时标记突然消失先等一帧确认提示是否弹出
-# 高沙漏贴近后书页徽记会升到画面顶部/头顶，距离数字随之消失；此时已在交互范围内，
-# 不能把“头顶看不到徽记/距离”误判成走丢而后退，应继续前推等 F 提示。
-CLAIM_OVERHEAD_Y_RATIO = 0.25       # 徽记中心高于此屏高比例即判「已贴到沙漏脚下」
+# 高沙漏贴近后书页徽记会升到画面顶部/头顶，距离数字随之消失；此时放宽横向对准容差少转镜头。
+# 注意：2026-12-27 实测 y<=0.25 屏高在 9m 外也会成立（14:38 假图标帧），所以 overhead
+# 只用于放宽对准容差，不再当作「已到脚下」继续盲推；距离/接近改看沙漏白光面积，走丢看白光。
+CLAIM_OVERHEAD_Y_RATIO = 0.25       # 徽记中心高于此屏高比例 → 放宽横向对准容差
 CLAIM_OVERHEAD_ALIGN_TOL_RATIO = 0.08  # 头顶近距放宽横向对准容差（1920 下 ±154px），少转镜头
-CLAIM_OVERHEAD_LOST_WALK_STEPS = 3  # 头顶后徽记移出视锥时继续前推等提示的步数（不立刻后退）
-CLAIM_OVERHEAD_MAX_WALK_STEPS = 6   # 头顶且无距离读数时连续前推上限，超过仍无提示按受阻恢复
+# 沙漏发光体（白色光晕）：世界里的发光体，只在面向沙漏时可见、越近越大。2026-12-27 用 4 张
+# 实机帧（training_claim_world 6m / training_claim_prompt 3m / 14:38 假图标帧 / 14:55 8m 帧）实测：
+# 亮白低饱和像素（V>=235,S<=45）连成的横向亮斑：6m 5280px(217x110)、8m 6993px(260x116)、
+# 3m 25000px(551x199)；14:38 模板 0.912 的同类书页图标正下方没有任何白光（最大亮斑 1070px）。
+# 因此「书页徽记模板命中 + 正下方有白光」才算真沙漏；没有白光的模板命中一律忽略。
+CLAIM_GLOW_V_MIN = 235
+CLAIM_GLOW_S_MAX = 45
+CLAIM_GLOW_MIN_AREA_RATIO = 0.0008   # 1920x1080 ≈ 1660px
+CLAIM_GLOW_MIN_WIDTH_RATIO = 0.05    # 1920 ≈ 96px
+CLAIM_GLOW_MIN_ASPECT = 1.6          # 实测 1.97 / 2.24 / 2.77
+CLAIM_GLOW_UNDER_X_RATIO = 0.16      # 徽记正下方横向范围 ±16% 屏宽
+CLAIM_GLOW_UNDER_Y_START_RATIO = 0.01
+CLAIM_GLOW_UNDER_Y_SPAN_RATIO = 0.45
+CLAIM_GLOW_SEARCH_X = (0.08, 0.92)   # 没有模板/模板被否掉时独立找白光的画面区域
+CLAIM_GLOW_SEARCH_Y = (0.20, 0.62)
+CLAIM_GLOW_GROWTH_RATIO = 0.03       # 前进一步白光面积至少涨 3% 才算在靠近
+CLAIM_MAX_TURN_AROUNDS = 2           # 走路中白光+徽记消失（疑似走过、在背后）时最多转身找回次数
 DEFAULT_CLAIM_MAX_WALK_STEPS = 24   # 闭环逼近单轮最大 W 步数（不低于 Max Approach Steps）
 DEFAULT_CLAIM_MULTIPLIER = 1
 DEFAULT_CLAIM_LOCATE_TIMEOUT = 60
@@ -350,6 +374,72 @@ class TrainingClaimFlowMixin:
             return None
         return max(matches, key=lambda box: getattr(box, "confidence", 0.0))
 
+    def _find_claim_glow(self, frame, marker_box=None):
+        """在帧里找沙漏白色光晕（亮白低饱和的横向亮斑），返回 dict 或 None。
+
+        给了 marker_box 时只认「徽记正下方」区域的光晕（校验模板是不是真沙漏）；
+        不给时在画面中部独立找（徽记出视锥/被挡时的兜底）。dict 含 area/width/height/
+        cx/cy/box，area 同时充当近距代理（越近越大）。
+        """
+        if frame is None or getattr(frame, "ndim", 0) < 3:
+            return None
+        height, width = frame.shape[:2]
+        if width < 200 or height < 120:
+            return None
+        try:
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            mask = cv2.inRange(
+                hsv, (0, 0, CLAIM_GLOW_V_MIN), (179, CLAIM_GLOW_S_MAX, 255))
+            count, _labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+        except Exception as exc:
+            self.log_info(f"沙漏白光检测失败（忽略）: {exc}")
+            return None
+        min_area = max(120, int(CLAIM_GLOW_MIN_AREA_RATIO * width * height))
+        min_width = max(24, int(CLAIM_GLOW_MIN_WIDTH_RATIO * width))
+        best = None
+        for idx in range(1, count):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+            bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            if area < min_area or bw < min_width or bh <= 0:
+                continue
+            if bw / float(bh) < CLAIM_GLOW_MIN_ASPECT:
+                continue
+            cx = float(centroids[idx][0])
+            cy = float(centroids[idx][1])
+            if marker_box is not None:
+                mcx = marker_box.x + marker_box.width / 2.0
+                mb = marker_box.y + marker_box.height
+                if abs(cx - mcx) > CLAIM_GLOW_UNDER_X_RATIO * width:
+                    continue
+                if not (mb + CLAIM_GLOW_UNDER_Y_START_RATIO * height <= cy
+                        <= mb + CLAIM_GLOW_UNDER_Y_SPAN_RATIO * height):
+                    continue
+            else:
+                if not (CLAIM_GLOW_SEARCH_X[0] * width <= cx <= CLAIM_GLOW_SEARCH_X[1] * width
+                        and CLAIM_GLOW_SEARCH_Y[0] * height <= cy
+                        <= CLAIM_GLOW_SEARCH_Y[1] * height):
+                    continue
+            if best is not None and area <= best["area"]:
+                continue
+            best = {
+                "area": area, "width": bw, "height": bh,
+                "cx": cx, "cy": cy,
+                "box": Box(
+                    int(stats[idx, cv2.CC_STAT_LEFT]), int(stats[idx, cv2.CC_STAT_TOP]),
+                    bw, bh, 1.0, "claim_glow"),
+            }
+        return best
+
+    def _log_claim_marker_ignored(self, marker):
+        """模板命中但正下方没有白光：同一位置只记一次，避免转镜头时刷屏。"""
+        key = (round(marker.x), round(marker.y))
+        if getattr(self, "_claim_marker_ignored_key", None) == key:
+            return
+        self._claim_marker_ignored_key = key
+        self.log_info(
+            f"书页徽记模板命中但正下方没有沙漏白光（疑似背景/任务同类图标，忽略）: {marker}")
+
     def _find_claim_marker_detail(self, frame, boxes=None):
         """返回 (box, source, dist_m)；source 为 'template' / 'distance' / None。"""
         marker = self._find_claim_marker_template(frame)
@@ -367,32 +457,51 @@ class TrainingClaimFlowMixin:
         return marker
 
     def _read_claim_world_info(self, need_distance=False):
-        """取一帧并做局部 OCR/模板识别，返回 state/box/source/dist_m。
+        """取一帧并做局部 OCR/模板识别，返回 state/box/source/dist_m/glow（glow 可能为 None）。
 
-        P1 优化：先查交互提示小区域 OCR（中下部）与沙漏徽记模板；
-        模板已命中且暂不需要测距时跳过距离区 OCR；模板未命中才扫中央距离区 OCR 兜底。
+        2026-12-27：书页徽记模板命中必须在其正下方找到沙漏白光才采信（没有白光的同类图标
+        忽略）；模板没命中/被否掉时先用白光定位（徽记移出视锥但仍面向沙漏时靠它继续逼近），
+        最后才退回中央「Nm」距离文字。交互提示 OCR 始终最先判。
         """
         self._foreground_frame()
         px1, py1, px2, py2 = CLAIM_PROMPT_ROI
         prompt_boxes = self.ocr(x=px1, y=py1, to_x=px2, to_y=py2, log=False) or []
         prompt = self._interaction_prompt(prompt_boxes, self._claim_prompt_text())
         if prompt is not None:
-            return {"state": "claim_prompt", "box": prompt, "source": "ocr", "dist_m": None}
+            return {"state": "claim_prompt", "box": prompt, "source": "ocr",
+                    "dist_m": None, "glow": None}
         open_prompt = self._interaction_prompt(prompt_boxes, OPEN_PROMPT_TEXT)
         if open_prompt is not None:
-            return {"state": "open_prompt", "box": open_prompt, "source": "ocr", "dist_m": None}
-        marker = self._find_claim_marker_template(self.frame)
+            return {"state": "open_prompt", "box": open_prompt, "source": "ocr",
+                    "dist_m": None, "glow": None}
+        frame = self.frame
+        marker = self._find_claim_marker_template(frame)
         if marker is not None:
+            glow = self._find_claim_glow(frame, marker_box=marker)
+            if glow is None:
+                self._log_claim_marker_ignored(marker)
+            else:
+                dist_m = None
+                if need_distance:
+                    dist_m = self._read_distance_under_marker(frame, marker)
+                return {"state": "marker", "box": marker, "source": "template",
+                        "dist_m": dist_m, "glow": glow}
+        glow = self._find_claim_glow(frame, marker_box=None)
+        if glow is not None:
             dist_m = None
             if need_distance:
-                dist_m = self._read_distance_under_marker(self.frame, marker)
-            return {"state": "marker", "box": marker, "source": "template", "dist_m": dist_m}
+                dx1, dy1, dx2, dy2 = CLAIM_DISTANCE_ROI
+                dist_boxes = self.ocr(x=dx1, y=dy1, to_x=dx2, to_y=dy2, log=False) or []
+                _, dist_m = self._find_distance_box(dist_boxes, frame)
+            return {"state": "marker", "box": glow["box"], "source": "glow",
+                    "dist_m": dist_m, "glow": glow}
         dx1, dy1, dx2, dy2 = CLAIM_DISTANCE_ROI
         dist_boxes = self.ocr(x=dx1, y=dy1, to_x=dx2, to_y=dy2, log=False) or []
-        dist_box, dist_m = self._find_distance_box(dist_boxes, self.frame)
+        dist_box, dist_m = self._find_distance_box(dist_boxes, frame)
         if dist_box is not None:
-            return {"state": "marker", "box": dist_box, "source": "distance", "dist_m": dist_m}
-        return {"state": "none", "box": None, "source": None, "dist_m": None}
+            return {"state": "marker", "box": dist_box, "source": "distance",
+                    "dist_m": dist_m, "glow": None}
+        return {"state": "none", "box": None, "source": None, "dist_m": None, "glow": None}
 
     def _read_claim_world_state(self):
         """取一帧，返回 (state, box)：claim_prompt / open_prompt / marker / none。"""
@@ -480,8 +589,12 @@ class TrainingClaimFlowMixin:
             self.send_key_up("w")
         self._safe_sleep(CLAIM_JUMP_SETTLE_SEC)
 
-    def _recover_claim_approach(self, step_sec, stalled, recoveries):
-        """逼近受阻/走偏后的小幅恢复：退 2 步，停滞时交替侧移并可选跳跃翻越栏杆/花坛。"""
+    def _recover_claim_approach(self, step_sec, stalled, recoveries, allow_jump=True):
+        """逼近受阻/走偏后的小幅恢复：退 2 步，停滞时交替侧移并可选跳跃翻越栏杆/花坛。
+
+        2026-12-27：overhead（徽记已在画面上方/贴近沙漏）阶段调用时传 allow_jump=False——
+        14:55 实机头顶阶段恢复时“侧移+跳跃”把角色甩到 8m 外且后续转镜头失灵，近距不再跳。
+        """
         for _ in range(CLAIM_RETREAT_STEPS):
             self._step_key("s", step_sec)
         strafe_key = None
@@ -490,14 +603,28 @@ class TrainingClaimFlowMixin:
             strafe_key = "d" if recoveries % 2 == 1 else "a"
             for _ in range(CLAIM_STRAFE_STEPS):
                 self._step_key(strafe_key, step_sec)
-            if self._cfg_bool("Claim Unstuck Jump", True):
+            if allow_jump and self._cfg_bool("Claim Unstuck Jump", True):
                 self._jump_forward()
                 jumped = True
         self.log_info(
             f"沙漏逼近恢复第 {recoveries} 轮：后退 {CLAIM_RETREAT_STEPS} 步"
             + (f" + 侧移 {strafe_key.upper()} {CLAIM_STRAFE_STEPS} 步" if strafe_key else "")
             + (" + 跳跃翻越脱困" if jumped else "")
+            + ("（近距不跳跃）" if stalled and not allow_jump else "")
             + "，重新对准")
+
+    def _turn_around_look_back(self, dx, turns, max_turns):
+        """转身找回背面的沙漏：按 dx 逐次转镜头并读取，读到非 none 立即返回 (info, 步数)。
+
+        返回 (None, 步数) 表示转了 half 圈仍没看到提示/徽记/白光。步数受 max_turns 约束。
+        """
+        limit = max(1, min(int(turns), int(max_turns)))
+        for used in range(1, limit + 1):
+            self._turn_camera_step(dx)
+            info = self._read_claim_world_info(need_distance=False)
+            if info.get("state") != "none":
+                return info, used
+        return None, limit
 
     def _locate_claim_prompt(self, run_index):
         """回到主世界后闭环定位「F 领取奖励」：局部 OCR/模板 → 对准纠偏 → 测距逼近 → 受阻恢复。"""
@@ -520,11 +647,11 @@ class TrainingClaimFlowMixin:
         lost_frames = 0
         last_dist = None
         last_marker_pos = None
+        prev_glow_area = None
         stall_steps = 0
         recoveries = 0
+        turn_arounds = 0
         overhead = False
-        overhead_lost_walks = 0
-        overhead_walk_steps = 0
         last_diag = "无标记"
         last_scan_dir = 1
 
@@ -534,6 +661,8 @@ class TrainingClaimFlowMixin:
             box = info["box"]
             source = info["source"]
             dist_m = info["dist_m"]
+            glow = info.get("glow")
+            glow_area = int(glow["area"]) if glow else None
 
             if state == "claim_prompt":
                 self.log_info(
@@ -548,7 +677,6 @@ class TrainingClaimFlowMixin:
                     "training_claim_not_cleared")
             if state == "marker":
                 lost_frames = 0
-                overhead_lost_walks = 0
                 size = self._frame_size()
                 error = None
                 if size is not None:
@@ -556,8 +684,8 @@ class TrainingClaimFlowMixin:
                     marker_cx, marker_cy = self._box_center(box)
                     error = marker_cx - width / 2.0
                     last_scan_dir = 1 if error >= 0 else -1
-                    # 沙漏较高：贴近时书页徽记升到画面上方/头顶，距离数字也会消失；
-                    # 此时已进入交互范围，放宽横向容差、优先继续前推等 F 提示（少转镜头）。
+                    # 沙漏较高：贴近时书页徽记升到画面上方/头顶，此处只放宽横向容差少转镜头；
+                    # 是否够近改看白光面积，不再把 overhead 当「已到脚下」盲推（12-27 实机）。
                     overhead = marker_cy <= height * CLAIM_OVERHEAD_Y_RATIO
                     tol = width * (
                         CLAIM_OVERHEAD_ALIGN_TOL_RATIO if overhead
@@ -565,6 +693,7 @@ class TrainingClaimFlowMixin:
                     last_diag = (
                         f"src={source}, pos=({marker_cx:.0f},{marker_cy:.0f}), "
                         f"err={error:+.0f}px, dist={dist_m if dist_m is not None else '?'}m, "
+                        f"glow={glow_area if glow_area is not None else '?'}px, "
                         f"recoveries={recoveries}"
                         + (", overhead" if overhead else "")
                     )
@@ -574,16 +703,16 @@ class TrainingClaimFlowMixin:
                                 self.log_info(f"沙漏对准耗尽且无恢复额度：{last_diag}")
                                 break
                             recoveries += 1
-                            self._recover_claim_approach(step_sec, stalled=False, recoveries=recoveries)
+                            self._recover_claim_approach(
+                                step_sec, stalled=False, recoveries=recoveries)
                             align_turns = 0
                             walk_steps = 0
                             stall_steps = 0
                             last_dist = None
                             last_marker_pos = None
+                            prev_glow_area = None
                             walking = False
                             overhead = False
-                            overhead_lost_walks = 0
-                            overhead_walk_steps = 0
                             continue
                         dx = self._compute_align_dx(error, width, turn_px)
                         self._turn_camera_step(dx)
@@ -600,7 +729,7 @@ class TrainingClaimFlowMixin:
                         f"recoveries={recoveries}"
                     )
 
-                # 已对准：结合距离变化或标记像素位移判断是否受阻/走偏（栏杆/花坛/NPC）
+                # 已对准：距离文字 > 白光面积 > 标记像素位移，任一在增长都算在靠近
                 if dist_m is not None:
                     if last_dist is not None:
                         if dist_m < last_dist:
@@ -612,6 +741,14 @@ class TrainingClaimFlowMixin:
                             stall_steps += 1
                     else:
                         last_dist = dist_m
+                elif glow_area is not None:
+                    if walking and prev_glow_area is not None:
+                        if glow_area > prev_glow_area * (1.0 + CLAIM_GLOW_GROWTH_RATIO):
+                            stall_steps = 0
+                            align_turns = 0
+                        else:
+                            stall_steps += 1
+                    last_marker_pos = None
                 elif walking and size is not None:
                     w_px, h_px = size
                     cur_pos = self._box_center(box)
@@ -622,31 +759,28 @@ class TrainingClaimFlowMixin:
                         else:
                             stall_steps = 0
                     last_marker_pos = cur_pos
+                if glow_area is not None:
+                    prev_glow_area = glow_area
 
                 stalled = stall_steps >= CLAIM_STALL_STEPS
-                if overhead and walking and dist_m is None:
-                    # 头顶阶段距离读数消失是正常现象；连续前推仍等不到提示就按受阻处理
-                    overhead_walk_steps += 1
-                    if overhead_walk_steps >= CLAIM_OVERHEAD_MAX_WALK_STEPS:
-                        stalled = True
-                else:
-                    overhead_walk_steps = 0
                 if stalled or walk_steps >= max_walk_steps:
                     if recoveries >= CLAIM_MAX_RECOVERY_CYCLES:
                         self.log_info(
                             f"沙漏逼近停止（stalled={stalled}, walk_steps={walk_steps}）：{last_diag}")
                         break
                     recoveries += 1
-                    self._recover_claim_approach(step_sec, stalled=stalled, recoveries=recoveries)
+                    # 近距(徽记已在画面上方)恢复不跳跃：12-27 14:55 实机跳跃把角色甩到 8m 外
+                    self._recover_claim_approach(
+                        step_sec, stalled=stalled, recoveries=recoveries,
+                        allow_jump=not overhead)
                     align_turns = 0
                     walk_steps = 0
                     stall_steps = 0
                     last_dist = None
                     last_marker_pos = None
+                    prev_glow_area = None
                     walking = False
                     overhead = False
-                    overhead_lost_walks = 0
-                    overhead_walk_steps = 0
                     continue
 
                 prev_dist = dist_m
@@ -662,42 +796,40 @@ class TrainingClaimFlowMixin:
                         f"停滞 {stall_steps}/{CLAIM_STALL_STEPS}）：{last_diag}")
                 continue
 
-            # state == "none"
+            # state == "none"：交互提示、有效徽记、白光都没有（白光只在面向沙漏时可见）
             if walking and lost_frames == 0:
                 # 刚靠近时标记可能短暂超出视锥或贴脸，先等一帧确认提示是否弹出
                 lost_frames += 1
                 self._safe_sleep(CLAIM_LOST_SETTLE_SEC)
                 continue
-            if (walking and overhead
-                    and overhead_lost_walks < CLAIM_OVERHEAD_LOST_WALK_STEPS):
-                # 沙漏较高：贴近后徽记升到头顶直至移出视锥、距离文字消失；
-                # 继续前推等「领取奖励」提示，不把头顶看不到误判成走丢而后退。
-                overhead_lost_walks += 1
-                overhead_walk_steps += 1
-                if overhead_lost_walks == 1:
-                    self.log_info(
-                        f"沙漏徽记已到头顶/移出视锥（距离文字消失），继续前推 "
-                        f"{CLAIM_OVERHEAD_LOST_WALK_STEPS} 步等「{prompt_text}」提示")
-                self._step_key("w", step_sec)
-                walk_steps += 1
-                total_walks += 1
-                continue
-            if walking and lost_frames == 1 and recoveries < CLAIM_MAX_RECOVERY_CYCLES:
-                lost_frames += 1
-                recoveries += 1
-                self._recover_claim_approach(step_sec, stalled=False, recoveries=recoveries)
+            if walking and turn_arounds < CLAIM_MAX_TURN_AROUNDS:
+                # 走路中白光+徽记一起消失 = 走过沙漏/沙漏在背后：转身半圈找回，不再盲推或跳跃
+                turn_arounds += 1
+                half_turns = max(1, max_scan_turns // 2)
+                self.log_info(
+                    f"沙漏白光/徽记从视野消失（疑似已走过、在背后）：转身 {half_turns} 步找回")
+                found, used = self._turn_around_look_back(
+                    last_scan_dir * turn_px, half_turns, max_scan_turns)
+                total_turns += used
+                walking = False
+                overhead = False
+                lost_frames = 0
                 align_turns = 0
                 walk_steps = 0
                 stall_steps = 0
                 last_dist = None
                 last_marker_pos = None
-                walking = False
-                overhead = False
-                overhead_lost_walks = 0
-                overhead_walk_steps = 0
+                prev_glow_area = None
+                if found is not None:
+                    self.log_info(
+                        f"转身 {used} 步后找回沙漏（state={found.get('state')}, "
+                        f"source={found.get('source')}）")
                 continue
 
             walking = False
+            overhead = False
+            lost_frames = 0
+            prev_glow_area = None
             if scan_turns >= max_scan_turns:
                 break
             dx = last_scan_dir * turn_px

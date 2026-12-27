@@ -135,7 +135,7 @@
 - 配置分层与中文 UI 规范（`tasks/game_env.py`、`tasks/ui_config.py`）：安装目录 / 官方启动器路径 /
   游戏进程名 / TapTap 兜底 / 自动清理残留进程属于「这台机器」，一律放全局设置页「游戏安装」
   （兼容旧「Game Install」，落 `configs/游戏安装.json`，已 gitignore），**不许再塞回 `LauncherTask` 的任务配置**；
-  热键归全局设置页「战斗按键」（兼容旧「Combat Hotkey」，落 `configs/战斗按键.json`）；任务配置统一
+  热键归全局设置页「战斗按键」（兼容旧「Combat Hotkey」，落 `configs/战斗按键.json`，已 gitignore）；任务配置统一
   精简中文化，底层特征/超时/文案键在配置缺省时回退代码默认常量（显式传入旧英文键或空串仍兼容）。
   读取统一走 `game_env.read_game_install()` / `game_env.game_exe()` 等；旧版 `LauncherTask.json` /
   `Game Install.json` / `Combat Hotkey.json` / 旧英文任务配置由 `migrate_legacy_task_config()` 与
@@ -432,6 +432,11 @@
   「领取」数量减少，点击无效就失败取证，禁止放宽口径凑成功。
 - 2026-12-17/19 实机已跑通待办领取（含领取 1 项与空列表 0 项）；新页面继续先落 `ok_templates/` 夹具 + 回归
   （入库前涂掉 UID/昵称），再接流程。
+- **2026-12-27 回主世界 ESC 重试（15:31 实机）**：20ms 短按 ESC 被游戏吞掉，第二次按完画面仍停在
+  ESC 主菜单（失败取证截图可证），旧实现 `_return_to_main_world` 只按 2 次就报「主世界 HUD 未命中」。
+  现在 `RETURN_ESC_MAX_ATTEMPTS=4`、`RETURN_ESC_HOLD_SEC=0.07`（`send_key("esc", down_time=0.07)`），
+  每次按前 `_ensure_foreground()`、按完等 1.5s 取新帧复核（`_wait_main_world(..., stop_on_esc_menu=True)`）；
+  失败文案是「连续 4 次 ESC 后仍停留在 ESC 菜单（主世界 HUD 未命中）」。离线 `tests/test_daily.py`。
 - `StaminaTask`（清体力/开启历练副本）：主世界 → ESC → 待办事项 → 历练页签 → 日常筹备 →
   实战锻炼「前往」→（地图页「快速移动」或直接传送）→ 走到沙漏边缘出现「开启历练」提示 →
   按 F → 「实战锻炼」详情页 → 「进入历练」→ 确认副本内 HUD（「击败所有敌人」）。
@@ -455,6 +460,18 @@
   「击败所有敌人：N/10」与倒计时（02:27.35→秒）写日志/进入失败取证。
   离线测试 `tests/test_training_claim.py`（规则/流程/账本/失败分支）+ `tests/test_launcher_page.py` 识别回归。
   **实机尚未验收**：相对鼠标位移（SendInput）能否转镜头、步长、弹窗/选中态 OCR、点击后精力 120→90。
+- **2026-12-27 沙漏白光校验 + 转身找回（14:38/14:55 实机两次 `training_claim_prompt_not_found` 复盘）**：
+  ① 书页徽记模板 0.912 会命中背景/任务同类书页图标（14:38 帧图标正下方**没有白光、没有距离**，
+  角色被带去 NPC 堆）；现在模板命中必须同时在徽记正下方找到沙漏白色光晕（HSV 亮白低饱和 V≥235/S≤45、
+  宽高比≥1.6、面积≥0.0008·屏、宽≥0.05·屏的横向亮斑）才采信，否则忽略并继续找；白光实测
+  6m 5280px(217×110) / 8m 6993px(260×116) / 3m 25000px(551×199)，**越近越大**。
+  ② 徽记升出视锥/模板没命中时，先用白光框（`source=glow`）对准与前推；贴近后不靠 overhead
+  （y≤0.25 屏高在 9m 外也成立）判断「已到脚下」，改看白光面积增长（`CLAIM_GLOW_GROWTH_RATIO=0.03`，
+  连续 3 步不涨算停滞）；overhead 阶段恢复不再跳跃（14:55 实机跳跃把角色甩到 8m 外）。
+  ③ 走路中交互提示、有效徽记、白光全都没有 = 疑似走过/沙漏在背后 → 反向转半圈（`max_scan_turns//2=18`
+  步，`_turn_around_look_back`，最多 `CLAIM_MAX_TURN_AROUNDS=2` 次）找回，不再盲推/盲跳；
+  最终仍只认「F 领取奖励」OCR 才按 F。离线夹具用实机参考图 `training_claim_world/prompt.png` +
+  擦掉白光的负例帧，`tests/test_training_claim.py` 覆盖（44 项）。**实机复测待做**。
 - `OneDragonTask`（一条龙，`tasks/one_dragon.py`，2026-12-18；2026-12-19 追加城市地产与侦探行令；
   2026-12-20 追加通关后回沙漏领奖与启动时商城月度检测）：复用 `MallFlowMixin` / `EstateFlowMixin` /
   `TodoDailyFlowMixin` / `StaminaFlowMixin` / `TrainingClaimFlowMixin` / `MailClaimMixin` /
@@ -684,14 +701,14 @@
 2026-12-21 按使用者要求对照其他《白银之城》脚本补齐；默认全部不勾选/关闭，证据等级保持 `PLANNED`
 或 `OFFLINE_VERIFIED`。**2026-12-24 提权实机取证进展**（详见 `docs/validation.md`）：
 - **活动签到**（`signin.py`）：实机确认入口 `ESC → 城中大事 → 十四日推演`（08–14），点 08 格一次领完 08–11 四格
-  （夹具 `signin_before/after.png`，`sign_rules` 支持 `allow_multi_ready=True`，校准常量在 `SIGNIN_CALIBRATED_DEFAULTS`，尚未并入默认配置）；
+  （夹具 `signin_before/after.png`，`sign_rules` 支持 `allow_multi_ready=True`，校准常量在 `SIGNIN_CALIBRATED_DEFAULTS`，已并入默认配置、12-27 实机验收 LIVE_VERIFIED）；
   2026-12-26 新增 `Sign Entry Open Key`（按键入口，默认空；校准值 `f1`）：主世界按 F1 打开活动后先等签到页直接出现，
   直达则不再点击入口；未直达先做左栏页签兜底（`Sign Panel Tab Texts` 校准值 `十四日推演,一四日推演`，
   `Sign Panel Tab Rect`=`0,0.08,0.20,0.95`，只认区域内唯一命中、避免点右上同名标题，一次打开最多点一次，
   点后等页面；左栏区域内的同名文字不再算签到页标题），仍不到再回退原 ESC → 城中大事 点击
-  （`tests/test_signin.py` 43 项离线通过 + 实机夹具 `signin_before/after` 左栏区域唯一命中回归，实机手跑待验）；
+  （`tests/test_signin.py` 离线 + 实机夹具 `signin_before/after` 左栏区域唯一命中回归；2026-12-27 已提权实机验收 LIVE_VERIFIED）；
 - **漫游足迹礼盒**（`roam.py`）：实机领取 20 档（0→20），夹具 `roam_locked/ready/checked.png`，导出模板
-  `roam_gift_ready`/`roam_gift_checked`（校准常量在 `ROAM_CALIBRATED_DEFAULTS`，尚未并入默认配置）；
+  `roam_gift_ready`/`roam_gift_checked`（校准常量在 `ROAM_CALIBRATED_DEFAULTS`，已并入默认配置、12-27 实机验收 LIVE_VERIFIED）；
 - **咖啡工坊**（`coffee_flow.py`）：导航 `城中动向 → 万能事务 → 咖啡工坊 → 快速移动 → [F] → 营业菜单` 实机跑通
   （夹具 `city_trends/universal_affairs/coffee_map/coffee_prompt/coffee_menu.png`，`spcoffee.detect_entry` 命中 103/75），局内制作与结算待验收；
 - **红藤秘弈**（`vine_flow.py`）：导航与选关实机跑通，确认进度为 `已通关 0/8`（难度 I–VIII）、适配 `|红藤秘弈` 提示前缀、导出 `vine_role_next`（夹具 `vine_map/prompt/menu/stage_select.png`），牌桌与商店待验收；
@@ -787,6 +804,52 @@
   - `tasks/bounty_rules.py` + `tasks/bounty.py`（`BountyFlowMixin` / `AutoBountyTask`）：自动悬赏，星级/分类/门槛/风险拦截，默认仅巡街清剿，遇证物提交/逻辑链页面安全中止；战斗完成只认通关回执（OCR 命中 `BOUNTY_COMPLETE_TEXTS`，或注入的 `_bounty_combat_runner` 显式返回 `completed`），`run_combat_round()` 返回/超时/关闭自动战斗都不计完成，超时与无法核验走 `_fail_with_evidence`（`bounty_combat_unverified`）失败取证；
   - `tasks/training_goal.py` + `tasks/stamina.py` + `tasks/training_flow.py`：培养目标自动过滤不消耗体力途径（商店/合成/探索/委托等），并在 `_wait_goal_entry_arrival` 与 `StaminaTask.run()` 补齐未解锁传送点检测与自动换下一条目标；
   - 新增测试：`tests/test_telegraph.py`、`tests/test_partner_gift.py`、`tests/test_bounty.py`。
+
+## 2026-12-27 提权实机验收：已做的改动与待办（接手前先读）
+
+当日只把「默认禁用流程」里的**活动签到**与**漫游足迹礼盒**做成闭环，外加**阶段计划**的页面取证；
+其余实验性日常/活动（一键派遣、补活跃、每日发报、同谋赠礼、自动悬赏、咖啡工坊局内、红藤秘弈牌桌、
+希尔伯特旅馆）**当天没有碰**，仍按上面「2026-12-21」一节的口径（未实机校准、默认关闭）。
+逐轮取证流水在 `docs/validation.md` 对应行。以下改动都在工作区，**尚未提交**。
+
+**实机验收通过（evidence 已上调 `LIVE_VERIFIED`，校准常量已并入默认配置）**
+- 活动签到 `tasks/signin.py`：F1 直达 / 左栏滚动找页签 / 入口回退前先回主世界 / 领取后中间页 / 回主世界；
+- 漫游足迹礼盒 `tasks/roam.py`：档位格与积分区的放大 OCR 补读、档位格限定数字归属、领取后中间页。
+两者在一条龙里仍是「实验性日常项目」的可选项（默认不勾选），勾上即可用。
+
+**顺带改的公共件**
+- `tasks/reward_pages.py`（新）：`RewardPageMixin`——领取后的「新道具展示页」「已获得」浮层各最多点一次；
+- `tasks/game_base.py`：`scroll` 过输入守卫；`_wait_main_world(stop_on_esc_menu=True)` 在 ESC 菜单已打开时
+  提前返回（旧实现每次等满 UI Timeout 才按下一次 ESC），`daily.py` / `roam.py` / `signin.py` 的退回循环已接；
+- `tasks/one_dragon.py`：漫游/签到两条的校准常量改为后置，盖过子任务本地 json 的旧默认值；
+- `tasks/ui_config.py`：`_CALIBRATION_RESETS`——校准常量并入默认配置后，启动时把本机 json 里仍等于
+  旧默认值的键删掉重置（使用者改过的值不动）；
+- 测试：`tests/test_signin.py`（+6）、`tests/test_roam.py`（+5）、`tests/test_ui_config.py`（+1）、
+  `tests/test_game_base_helpers.py`（新）、`tests/test_launcher_page.py`（新夹具识别回归）；当日全量离线单测
+  与 `tools/check_hygiene.py` 均通过。新夹具（均脱敏）：`signin_reveal_new_item` / `signin_reward_overlay` /
+  `signin_all_claimed` / `activity_panel_other_tab` / `esc_menu_full` / `roam_checked_1227`。
+
+**待办（按优先级）**
+1. 阶段计划 `tasks/stage_plan.py` **一行没改**。现有判据（「领取」OCR + 红点偏移/像素 + 领取区比例）与实机页面
+   不符：可领取卡片的标志是顶部 ✓，按钮文字是**上下镜像**的「领取」（OCR 读成 GPO/GOOG 之类），页面上没有红点，
+   必须平滑慢点才生效，且领取不出「已获得」浮层。重做前先人工核对 12-27 用探针点过的两张卡
+   （「将1名角色的阅历提升至40级」「让1名角色掌握3个手法」）奖励是否到账——当时只看到卡片变色，未核到账。
+2. 实机复测：中间页抽成共用混入、加 ESC 菜单短路之后，签到与漫游都没有再跑过一轮实机（只有离线）；
+   签到的「新道具展示页 → 已获得 → 回签到页」整段未在一条龙里连续走过。
+3. 其余实验性流程照旧未实机。入口线索：ESC 菜单第二行有「委托」「阶段计划」「同谋」，第一行有「城中动向」「地图」
+   （夹具 `esc_menu_full.png`）；希尔伯特旅馆在待办页是「通关1次希尔伯特旅馆 · 前往」（账号是否已解锁未复查）。
+
+**防误判**
+- 本机 `configs/AutoCombatTask.json` 的 `_enabled=true` 是使用者原有状态，不是本次改动；实机作业只是每次临时
+  置 false、跑完按原字节还原。
+- 本机 `configs/SignInTask.json` / `RoamGiftTask.json` 已被启动迁移重置成新默认值（入口 F1、页签/标题文案、
+  档位格、积分区、模板特征）；`OneDragonTask.json` 未动；`configs/daily-pending.json` 不存在。
+- 一条龙里**校准常量盖过子任务本地 json**：想临时改签到/漫游的入口或读数，改 `*_CALIBRATED_DEFAULTS`，
+  改 json 不生效。
+- 页面读数的两个通病：整窗 OCR 读不到偏暗小字与衬线大数字（要区域放大 OCR）；数字与档位同名会干扰
+  「唯一命中」判据（要按格子限定）。
+- 所有流程都要求从主世界开始：游戏停在菜单/活动面板时 `AutoStartGameTask` 只会「跳过自动拉起」，
+  流程随后在 `_ensure_main_world` 失败，不会自己退回主世界。
 
 ## 变更记录
 

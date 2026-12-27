@@ -7,7 +7,6 @@
 import os
 import shutil
 import sys
-import tempfile
 import time
 import unittest
 from types import SimpleNamespace
@@ -33,8 +32,8 @@ from tasks.sign_rules import (
 
 
 def make_tmpdir():
-    path = os.path.join(tempfile.gettempdir(), f"oksp_borrowed_{os.getpid()}_{time.time_ns()}")
-    os.makedirs(path)  # 不带 mode，继承父目录授权
+    path = os.path.join(ROOT, ".temp", f"oksp_borrowed_{os.getpid()}_{time.time_ns()}")
+    os.makedirs(path, exist_ok=True)  # 不带 mode，继承父目录授权
     return path
 
 

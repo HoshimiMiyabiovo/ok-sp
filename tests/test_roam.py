@@ -12,6 +12,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -21,7 +23,7 @@ from tasks import roam as roam_module
 from tasks import sign_rules
 from tasks.framework.evidence import EvidenceLevel, ModuleStatus
 from tasks.framework.journal import PendingOperationError
-from tasks.roam import RoamGiftTask, RoamFootprintTask
+from tasks.roam import ROAM_CALIBRATED_DEFAULTS, RoamGiftTask, RoamFootprintTask
 
 TIERS = sign_rules.TIERS
 
@@ -146,6 +148,7 @@ class FakeRoamTask(RoamGiftTask):
         self.advance_stamp = True
         self.main_world_results = None
         self.main_world_calls = 0
+        self.main_world_kwargs = []
         self.main_world_features = ["main_world_key_h"]
         self.feature_results = {}
         self.feature_calls = []
@@ -196,8 +199,9 @@ class FakeRoamTask(RoamGiftTask):
     def _main_world_features(self):
         return list(self.main_world_features)
 
-    def _wait_main_world(self, timeout):
+    def _wait_main_world(self, timeout, **kwargs):
         self.main_world_calls += 1
+        self.main_world_kwargs.append(kwargs)
         if self.main_world_results is None:
             return True
         try:
@@ -297,11 +301,13 @@ class RoamTaskDefaultsTest(unittest.TestCase):
         self.assertFalse(task.default_config["启用漫游足迹"])
         self.assertEqual(task.default_config["Roam Ready Marker Texts"], "")
         self.assertEqual(task.default_config["Roam Checked Marker Texts"], "")
-        self.assertEqual(task.default_config["Roam Ready Feature"], "")
         self.assertEqual(task.default_config["Roam Gift Point"], "")
-        self.assertEqual(task.evidence, EvidenceLevel.OFFLINE_VERIFIED)
+        # 2026-12-27 实机验收后校准常量并入默认配置（模板特征/档位格/积分区）
+        for key, value in ROAM_CALIBRATED_DEFAULTS.items():
+            self.assertEqual(task.default_config[key], value, f"校准常量 {key} 应并入默认配置")
+        self.assertEqual(task.evidence, EvidenceLevel.LIVE_VERIFIED)
         self.assertLessEqual(self._columns(task.description), 34)
-        self.assertTrue(str(task.page_unavailable_reason).strip())
+        self.assertEqual(str(task.page_unavailable_reason).strip(), "")
         for key in ("Roam Tier Cells", "Roam Points Region", "Roam Points Pattern",
                     "Roam Ready Marker Texts", "Roam Checked Marker Texts", "Roam Ready Feature",
                     "Roam Checked Feature", "Roam Gift Point", "Roam Verify Timeout"):
@@ -476,6 +482,74 @@ class RoamReadViewTest(unittest.TestCase):
         task._executor.frame = None
         self.assertIsNone(task.read_view())
 
+    # ---------------- 2026-12-27 实机验收后补的行为 ----------------
+
+    @staticmethod
+    def _zoom_task(full_boxes, zoom_texts, config=None):
+        """带真实 numpy 帧的假任务：整窗 OCR 返回 full_boxes，放大区域 OCR（传 frame=）返回 zoom_texts。"""
+        task = FakeRoamTask(config=config, ocr_provider=lambda: list(full_boxes))
+        task._executor.frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        task.zoom_calls = []
+
+        def ocr(*args, **kwargs):
+            frame = kwargs.get("frame")
+            if frame is None:
+                return list(full_boxes)
+            task.zoom_calls.append(tuple(frame.shape))
+            return [make_box(text, 10, 10, 40, 30) for text in zoom_texts]
+
+        task.ocr = ocr
+        return task
+
+    def test_tier_missed_by_full_frame_ocr_is_read_from_zoomed_cell(self):
+        # 实机：整窗 OCR 漏掉最上方偏暗的「100」；配置档位格后对 100 档格做放大 OCR 补读
+        full = [box for box in roam_page_boxes(ready={40}, points=40) if box.name != "100"]
+        task = self._zoom_task(full, ["100"], config={"Roam Tier Cells": tier_cells_text()})
+        view = task.read_view()
+        self.assertIsNotNone(view)
+        self.assertEqual(view.ready_gifts, frozenset({40}))
+        self.assertEqual(view.points, 40)
+        self.assertEqual(len(task.zoom_calls), 1, "只对缺的那一档做放大 OCR")
+        # 没配档位格就没有补读依据，仍判读数不全
+        self.assertIsNone(self._zoom_task(full, ["100"]).read_view())
+        # 放大 OCR 也读不出 100 → 不猜
+        self.assertIsNone(self._zoom_task(
+            full, ["1o0"], config={"Roam Tier Cells": tier_cells_text()}).read_view())
+
+    def test_points_missed_by_full_frame_ocr_are_read_from_zoomed_region(self):
+        # 实机：底部衬线大数字积分「0」整窗读不出；积分区放大 OCR 读到 0
+        boxes = [box for box in roam_page_boxes(ready=set(), checked={20}, points=40, points_mode="region")
+                 if box.name not in ("40/150", "足迹")]
+        boxes.append(make_box("足迹", 100, 140, 60, 30))
+        task = self._zoom_task(boxes, ["0"], config={
+            "Roam Points Region": "0.05,0.10,0.30,0.20",
+            "Roam Tier Cells": tier_cells_text(),
+        })
+        view = task.read_view()
+        self.assertEqual(view.points, 0)
+        # 积分区 x 0.05~0.30、y 0.10~0.20（含 6px 边距）= 492x120，灰度 3x 放大
+        self.assertEqual(task.zoom_calls, [(360, 1476, 3)])
+        # 放大也读不出数字 → 积分未知，决策为 unknown 不点击
+        task = self._zoom_task(boxes, ["足迹"], config={
+            "Roam Points Region": "0.05,0.10,0.30,0.20",
+            "Roam Tier Cells": tier_cells_text(),
+        })
+        view = task.read_view()
+        self.assertIsNone(view.points)
+        self.assertEqual(task.decide(view), "unknown")
+
+    def test_points_number_equal_to_tier_label_does_not_confuse_cells_mode(self):
+        # 实机：积分涨到 20 后整窗 OCR 同时有档位「20」和积分「20」；配置档位格时只认格子内的数字
+        boxes = roam_page_boxes(ready={20}, points=20, points_mode="combined")
+        boxes.append(make_box("20", 820, 520, 60, 30))
+        with_cells = FakeRoamTask(config={"Roam Tier Cells": tier_cells_text()}, ocr_provider=lambda: boxes)
+        view = with_cells.read_view()
+        self.assertEqual(view.ready_gifts, frozenset({20}))
+        self.assertEqual(view.points, 20)
+        self.assertAlmostEqual(view.gift_point[1], (tier_y(0) + 18) / 1080.0, places=5)
+        without_cells = FakeRoamTask(ocr_provider=lambda: boxes)
+        self.assertIsNone(without_cells.read_view())
+
 
 class RoamFlowTest(unittest.TestCase):
     def test_happy_path_claims_highest_ready_tier_only_and_confirms(self):
@@ -647,6 +721,61 @@ class RoamFlowTest(unittest.TestCase):
             run_task(task)
         self.assertEqual(task.failures[-1][1], "roam_return_main_world_failed")
         self.assertEqual(task.keys, ["esc", "esc", "esc"])
+        # 退回主世界的等待开了「ESC 菜单已开就提前返回」短路（实机第一下 ESC 停在 ESC 菜单，不再干等 15s）；
+        # 前两次调用（开始确认主世界、退出前的 1s 预检）不带该参数
+        self.assertFalse(task.main_world_kwargs[1].get("stop_on_esc_menu"))
+        self.assertTrue(all(kwargs.get("stop_on_esc_menu") is True for kwargs in task.main_world_kwargs[2:]))
+
+    def test_post_claim_reward_overlay_is_dismissed_then_verified(self):
+        # 实机 2026-12-27：点 20 档礼盒后弹「已获得」浮层，点掉才回到城中漫游页
+        _state, provider, on_click, on_key = make_roam_scene(ready={20}, checked=set(), points=20)
+        state = _state
+        state["overlays"] = 0
+        base_provider = provider
+
+        def overlay_provider():
+            if state["phase"] == "claimed" and state["overlays"] < 1:
+                state["overlays"] += 1
+                return [make_box("已获得", 906, 210, 108, 44), make_box("10", 816, 658, 30, 20),
+                        make_box("点击空白区域关闭", 868, 977, 182, 28)]
+            return base_provider()
+
+        def overlay_click(box):
+            if box.name == "点击空白区域关闭":
+                return
+            on_click(box)
+
+        journal = FakeJournal()
+        task = FakeRoamTask(ocr_provider=overlay_provider, journal=journal,
+                            on_click=overlay_click, on_key=on_key)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(result.verified_actions, 1)
+        self.assertEqual([box.name for box in task.clicks],
+                         ["待办事项", "城中漫游", "roam_claim", "点击空白区域关闭"])
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "confirm"])
+        self.assertTrue(any("「已获得」奖励浮层" in line for line in task.logs))
+
+    def test_stuck_reward_overlay_is_clicked_once_and_keeps_pending(self):
+        _state, provider, on_click, on_key = make_roam_scene(ready={20}, checked=set(), points=20)
+        state = _state
+        base_provider = provider
+
+        def stuck_provider():
+            if state["phase"] == "claimed":
+                return [make_box("已获得", 906, 210, 108, 44),
+                        make_box("点击空白区域关闭", 868, 977, 182, 28)]
+            return base_provider()
+
+        journal = FakeJournal()
+        task = FakeRoamTask(config={"Roam Verify Timeout": 0.05}, ocr_provider=stuck_provider,
+                            journal=journal, on_click=on_click, on_key=on_key)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.failures[-1][1], "roam_verify_failed")
+        self.assertEqual([box.name for box in task.clicks].count("点击空白区域关闭"), 1)
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "uncertain"])
+        self.assertTrue(journal.has_pending())
 
     def test_run_wrapper_logs_result_when_disabled(self):
         task = FakeRoamTask(config={"启用漫游足迹": False})

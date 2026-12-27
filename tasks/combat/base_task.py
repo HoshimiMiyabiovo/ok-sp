@@ -15,7 +15,8 @@
                        （默认 skill,ultimate）盲发——发键后进入 Assumed Action Cooldown
                        冷却，冷却期内返回 False 防连按；execute 仅在处决提示可见且冷却结束时可用；
                        不在名单内的动作（parry/extra 等）返回 False
-- get_switch_gauge()   当前角色切换槽 0~1；默认 0.0
+- get_switch_gauge()   当前角色切换槽（奇袭反应釜）：0.0=未满/未知，1.0=满格金色（可触发奇袭）；
+                       2026-12-27 已按 22 张实机夹具与两段 1080p 录像标定（tasks/combat/switch_gauge.py）
 - send_action_key()    默认按全局设置页「战斗按键」（兼容旧 Combat Hotkey）发键
                        （F 处决/E 战技/Q 终结技/Shift 闪避走键盘键，右键化解/中键锁定走鼠标键）
 - hold_action_key()    默认按「战斗按键」配置长按动作键（键盘键走 down→combat_sleep 轮询闪光→up）
@@ -80,6 +81,10 @@ from tasks.combat.hud_state import (
     ULTIMATE_STATE_COOLDOWN,
     CombatHudState,
     inspect_combat_hud as _inspect_combat_hud,
+)
+from tasks.combat.switch_gauge import (
+    CauldronGaugeState,
+    inspect_switch_gauge as _inspect_switch_gauge,
 )
 
 logger = logging.getLogger(__name__)
@@ -151,6 +156,7 @@ DEFAULT_COMBAT_CONFIG = {
     "Use Ultimate": True,
     "Quickswap Mode": True,
     "HUD Skill Readout": True,
+    "Switch Gauge Readout": True,
     "Switch to Healer before and after Combat": False,
     "Switch Retry Cooldown": 2.0,
     "Assumed Actions": DEFAULT_ASSUMED_ACTIONS,
@@ -202,6 +208,18 @@ PARTY_SLOT_BADGE_FEATURES = (
     "party_slot_badge_4",
 )
 PARTY_SLOT_BADGE_DIGIT_THRESHOLD = 0.68
+# 高上限合轴开局起手顺序（仅首轮三辅助尚未挂满 buff 且开启合轴模式时生效；
+# 不拆碎主 C 灰姑娘的淬火爆发，也不硬卡固定 21 步时间轴）：
+# 灰姑娘队：库拉蒂 E/Q → 考狄莱 Q+长A（A4 微切灰姑娘短 E + 蓄力切人）→ 馨西亚二世 → 灰姑娘。
+OPENING_TEAM_SEQUENCES: dict[frozenset[str], tuple[str, ...]] = {
+    frozenset(("char_gratia", "char_cordelia", "char_cynthia_ii", "char_cinderella")): (
+        "char_gratia",
+        "char_cordelia",
+        "char_cynthia_ii",
+        "char_cinderella",
+    ),
+}
+
 # 切人超时后先屏蔽该目标一段时间（避免每轮只盯着同一个切不进去的角色反复按切换键）。
 # 2026-12-21 使用者拍板：去掉力竭判定（红弧跳过目标 / 「角色已经力竭」提示延长屏蔽），
 # 切人失败一律只按本超时屏蔽，不再区分是否力竭。
@@ -281,10 +299,13 @@ class BaseCombatTask(GameTaskBase):
         self._switching_char: bool = False
         self._last_execute_handoff_poll: float = 0.0
         self._flash_last_action_at: dict[str, float] = {}
-        # 记录闪光触发的化解/闪避次数与时间戳，用于后摇保护窗与长按/技能打断感知
+        # 闪光触发的化解/闪避次数与时间戳，用于后摇保护窗与长按/技能打断感知
         self._flash_reaction_counts: dict[str, int] = {"dodge": 0, "parry": 0}
         self._last_flash_reaction_at: dict[str, float] = {}
         self._last_hold_interrupted: bool = False
+        # 首轮开局起手顺序状态（每场战斗重置；三辅助全挂上 buff 后切回常规轮换）
+        self._opening_rotation_done: bool = False
+        self._opening_started: bool = False
 
     # ---------------- 日志与配置 ----------------
 
@@ -726,9 +747,30 @@ class BaseCombatTask(GameTaskBase):
             )
         return None
 
+    def switch_gauge_readout_enabled(self) -> bool:
+        """是否启用反应釜「奇袭就绪」切换槽读屏；默认开，关闭/无帧时回退 0.0。"""
+        return self._cfg_bool("Switch Gauge Readout", True)
+
+    def inspect_switch_gauge(self, frame=None) -> CauldronGaugeState | None:
+        """分析战斗帧左下轮盘中心反应釜状态；关闭/无帧返回 None。"""
+        if not self.switch_gauge_readout_enabled():
+            return None
+        if frame is None:
+            frame = self._current_frame()
+        if frame is None:
+            return None
+        try:
+            return _inspect_switch_gauge(frame)
+        except Exception as exc:  # noqa: BLE001 - 单帧读数异常不能打断战斗
+            self._log_debug(f"反应釜奇袭读屏失败（忽略）: {exc}")
+            return None
+
     def get_switch_gauge(self) -> float:
-        """当前角色切换槽（0~1）。实机校准后覆盖（颜色/模板/条长读数）；默认 0.0。"""
-        return 0.0
+        """当前角色切换槽（奇袭反应釜）：0.0=未满/未知，1.0=满格金色（可触发奇袭）。"""
+        state = self.inspect_switch_gauge()
+        if state is None:
+            return 0.0
+        return float(state.gauge)
 
     def is_switch_gauge_full(self) -> bool:
         return self.get_switch_gauge() >= GAUGE_FULL_EPSILON
@@ -1594,6 +1636,8 @@ class BaseCombatTask(GameTaskBase):
                     self._slot_char_memory[char.index] = info.canonical_name
         self.combat_start = time.time()
         self.support_chain_without_intro = 0
+        self._opening_rotation_done = False
+        self._opening_started = False
         loaded = [char for char in self.chars if char is not None]
         if not loaded:
             return False
@@ -1728,6 +1772,64 @@ class BaseCombatTask(GameTaskBase):
         )
         return target
 
+    def _opening_rotation_sequence(self) -> tuple[str, ...] | None:
+        """若当前队伍匹配预置开局起手序列且尚未完成首轮铺拐，返回模板名顺序。"""
+        if self._opening_rotation_done or not self.quickswap_enabled():
+            return None
+        names = [char.char_name for char in self.chars if char is not None and char.char_name]
+        if len(names) != TEAM_SIZE:
+            return None
+        return OPENING_TEAM_SEQUENCES.get(frozenset(names))
+
+    def _opening_rotation_target(self, current_char: BaseChar, candidates: list[BaseChar]) -> BaseChar | None:
+        """按预置开局序列选下一个未挂 buff 的辅助（三辅助齐全后标记完成并交回主 C）。"""
+        seq = self._opening_rotation_sequence()
+        if not seq:
+            return None
+        by_name = {char.char_name: char for char in self.chars if char is not None and char.char_name}
+        candidate_ids = {id(char) for char in candidates}
+        for name in seq[:-1]:
+            support = by_name.get(name)
+            if support is None:
+                return None
+            if not support.has_buff():
+                if id(support) in candidate_ids and not self._target_has_switch_cd(support):
+                    return support
+                return None
+        self._opening_rotation_done = True
+        finisher = by_name.get(seq[-1])
+        if finisher is not None and id(finisher) in candidate_ids and not self._target_has_switch_cd(finisher):
+            return finisher
+        return None
+
+    def _maybe_start_opening_rotation(self) -> bool:
+        """开战首帧若当前已在主 C 且预置队三辅助均未挂 buff，先切开局辅助避免浪费无拐大招。"""
+        if self._opening_started:
+            return False
+        self._opening_started = True
+        seq = self._opening_rotation_sequence()
+        if not seq:
+            return False
+        current = self.get_current_char(raise_exception=False)
+        if current is None or current.char_name != seq[-1]:
+            return False
+        by_name = {char.char_name: char for char in self.chars if char is not None and char.char_name}
+        if any(by_name.get(name) is None or by_name[name].has_buff() for name in seq[:-1]):
+            return False
+        opener = by_name.get(seq[0])
+        if (
+            opener is None
+            or opener is current
+            or self._switch_target_blocked(opener)
+            or opener.healer_full_gauge_switch_locked()
+            or opener.get_switch_priority(current_char=current, has_intro=False) <= SwitchPriority.NO
+        ):
+            return False
+        self._log_info(
+            f"合轴开局起手：先从 {current} 切 {opener} 铺增益（{' → '.join(seq)}）"
+        )
+        return self.switch_to_char(current, opener)
+
     def _choose_switch_target(self, current_char: BaseChar, has_intro: bool,
                               target_low_con: bool = False) -> BaseChar | None:
         candidates = []
@@ -1768,6 +1870,10 @@ class BaseCombatTask(GameTaskBase):
             return self._log_switch_choice(current_char, current_char, has_intro, "no_candidate_above_no_priority")
         highest = max(priority for priority, _ in prioritized)
         candidates = [char for priority, char in prioritized if priority == highest]
+        if highest < SwitchPriority.MUST:
+            opening_target = self._opening_rotation_target(current_char, candidates)
+            if opening_target is not None:
+                return self._log_switch_choice(current_char, opening_target, has_intro, "opening_rotation_order")
         if has_intro:
             if highest >= SwitchPriority.MUST:
                 target = self._oldest_switch_target(candidates) or current_char
@@ -2053,6 +2159,8 @@ class BaseCombatTask(GameTaskBase):
                     if not switched_to_healer:
                         self.switch_healer()
                         switched_to_healer = True
+                    if not self._opening_started:
+                        self._maybe_start_opening_rotation()
                     current = self.get_current_char(raise_exception=False)
                     if current is None:
                         self._log_warning("找不到当前操作角色，结束本轮自动战斗")
@@ -2101,6 +2209,8 @@ class BaseCombatTask(GameTaskBase):
         if current is not None:
             current.on_combat_end(self.chars)
         self._switch_target_block_until = {}
+        self._opening_rotation_done = False
+        self._opening_started = False
         for char in self.chars:
             if char is not None:
                 char.reset_state()
@@ -2136,4 +2246,6 @@ class BaseCombatTask(GameTaskBase):
         self._performing_char = None
         self._switching_char = False
         self._last_execute_handoff_poll = 0.0
+        self._opening_rotation_done = False
+        self._opening_started = False
         self._stop_flash_audio()

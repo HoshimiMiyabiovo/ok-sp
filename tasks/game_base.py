@@ -25,6 +25,9 @@ HEARTBEAT_INTERVAL = 30
 # 主世界 HUD 特征（assets/templates 里的切片名，必须同时命中）：
 # 左上 H、右上 Alt、右下 Tab 三个键位提示，来自 ok_templates/main_world.png（UID 已脱敏）
 DEFAULT_MAIN_WORLD_FEATURES = "main_world_key_h,main_world_key_alt,main_world_key_tab"
+# ESC 菜单已打开的判据：前两个入口文案同时命中（2026-12-27 实机 ESC 菜单：城中大事/待办事项/
+# 角色/搭档/商城/破幕/侦探行令/地图/城中动向/背包/委托/阶段计划/同谋/能力映现/地产/银河商港/线索板）
+ESC_MENU_MARKER_TEXTS = ("城中大事", "待办事项")
 # 进游戏后的抓帧/交互：游戏内 UI 只接受真实输入，Pynput 要求窗口前台
 GAME_CAPTURE_CONFIG = {
     "windows": {
@@ -366,6 +369,12 @@ class GameTaskBase(BaseTask):
         self._authorize_input()
         return super().move(x, y)
 
+    def scroll(self, x, y, count):
+        # 鼠标滚轮同样是真实输入（2026-12-27：活动面板左栏页签列表要滚动才看得到
+        # 「十四日推演」），发之前必须过守卫；count<0 向下滚、>0 向上滚
+        self._authorize_input()
+        return super().scroll(x, y, count)
+
     def swipe(self, from_x, from_y, to_x, to_y, duration=0.5, after_sleep=0.1, settle_time=0):
         self._authorize_input()
         return super().swipe(
@@ -396,8 +405,6 @@ class GameTaskBase(BaseTask):
                 self._safe_sleep(hold_start)
             controller.press(button)
             try:
-                if hold_start > 0:
-                    self._safe_sleep(hold_start)
                 for idx in range(len(abs_pts) - 1):
                     self._authorize_input()
                     seg_pts = interpolate_polyline_points([abs_pts[idx], abs_pts[idx + 1]], steps)
@@ -609,15 +616,37 @@ class GameTaskBase(BaseTask):
         threshold = self._cfg_float("Main World Threshold", 0.70)
         return all(self.find_one(name, threshold=threshold) for name in features)
 
-    def _wait_main_world(self, timeout):
+    def _wait_main_world(self, timeout, stop_on_esc_menu=False):
+        """等主世界 HUD 特征全部命中；超时返回 False。
+
+        stop_on_esc_menu=True 供「逐级按 ESC 退回主世界」的循环使用：ESC 菜单已经打开
+        （「城中大事」「待办事项」同时在）就立刻返回 False 让调用方按下一次 ESC，不再干等到
+        超时。2026-12-27 实机：待办/漫游等二级页面回主世界要按两次 ESC，第一下停在 ESC 菜单，
+        旧实现每次都等满 UI Timeout（15s）才按第二下。
+        """
         deadline = time.time() + timeout
         while True:
             self._foreground_frame()
             if self._is_main_world():
                 return True
+            if stop_on_esc_menu and self._esc_menu_visible():
+                self.log_info("ESC 菜单已打开，继续按 ESC 返回主世界")
+                return False
             if time.time() >= deadline:
                 return False
             self._safe_sleep(1)
+
+    def _esc_menu_visible(self):
+        """ESC 菜单是否已打开：入口文案「城中大事」「待办事项」同时命中（2026-12-27 实机 ESC 菜单前两项）。"""
+        try:
+            boxes = self.ocr(log=False) or []
+        except TaskDisabledException:
+            raise
+        except Exception as exc:  # OCR 自身失败按「没看到菜单」处理，交给主世界等待超时如实失败
+            self.log_info(f"ESC 菜单识别失败: {exc}")
+            return False
+        names = {"".join(str(getattr(box, "name", "")).split()) for box in boxes}
+        return all(text in names for text in ESC_MENU_MARKER_TEXTS)
 
     def _ensure_main_world(self, task_label="任务", screenshot_name="not_main_world"):
         features = self._main_world_features()

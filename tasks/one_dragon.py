@@ -21,8 +21,9 @@ trigger 任务，所以本任务把日常流程与副本内 `BaseCombatTask.run_
 
 任务页与主从配置口径（`tasks/ui_config.py`）：
 - `OneDragonTask` 配置页仅暴露 6 项默认开启的中文布尔开关 + 2 项默认空的多选列表
-  （`实验性日常项目`：`漫游足迹礼盒`/`活动签到`/`一键派遣`/`阶段计划`/`补活跃`；
-  `实验性活动项目`：`咖啡工坊`/`红藤秘弈`/`希尔伯特旅馆`），历练/自动战斗/活动细项由各自任务配置承载。
+  （`实验性日常项目`：`漫游足迹礼盒`/`活动签到`/`一键派遣`/`阶段计划`/`每日发报`/`同谋赠礼`/
+  `自动悬赏`/`补活跃`；`实验性活动项目`：`咖啡工坊`/`红藤秘弈`/`希尔伯特旅馆`），
+  历练/自动战斗/活动细项由各自任务配置承载。
 - 任务页手动区当前可见 4 项：`一条龙`、`历练清体力`（`StaminaTask`，供配置副本与倍率）、
   `启动游戏`、`皇家骑术竞技赛`；其余子流程壳（`TodoDailyTask`/`MailDailyTask`/
   `EstateDailyTask`/`DetectivePassDailyTask`/`MallMonthlyTask` 及 2026-12-21 新增子流程壳）默认隐藏。
@@ -37,7 +38,8 @@ trigger 任务，所以本任务把日常流程与副本内 `BaseCombatTask.run_
 - 副本内自动战斗沿用 `BaseCombatTask` 口径（E/Q 按 `Assumed Actions` 盲发、F 处决提示读屏门控、红黄闪光与提示音）；
 - 每步经 `_step_resilient` 执行（普通异常默认 5 秒重试、连续 5 次失败暂停+通知；重试参数支持旧英文键注入）。
 - 2026-12-21 扩展步骤均默认不勾选（2026-12-24 已对活动签到/漫游足迹/咖啡工坊/红藤秘弈/希尔伯特旅馆
-  做了入口/首阶段实机取证，完整局内与闭环仍待验收，详见 `docs/validation.md`）。
+  做了入口/首阶段实机取证；2026-12-27 活动签到/漫游足迹礼盒已实机验收 LIVE_VERIFIED，
+  其余扩展项完整局内与闭环仍待验收，详见 `docs/validation.md`）。
 """
 
 import time
@@ -126,7 +128,7 @@ ONEDRAGON_CONFIG_DESCRIPTION = {
     "城市地产收益": "收取城市地产累计收益（冷却中或里程碑就绪时跳过）",
     "历练清体力": "按「历练清体力」任务里的副本、倍率与场次打本领奖，战斗参数读取「自动战斗」",
     "侦探行令": "一键收取侦探行令「纪事」与「行录」奖励（排在日常之后）",
-    "实验性日常项目": "尚未实机校准的扩展日常步骤，默认不勾选",
+    "实验性日常项目": "扩展日常步骤，默认不勾选；活动签到/漫游足迹礼盒已实机验收，其余待实机校准",
     "实验性活动项目": "尚未实机校准的活动步骤，默认不勾选；勾选后按对应任务配置执行",
 }
 
@@ -304,8 +306,9 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             summary.append(f"待办领取 {self._todo_claimed} 项")
         if self._experimental_enabled("实验性日常项目", "漫游足迹礼盒", "Run Roam Gifts"):
             self.log_info("一条龙：开始城中漫游足迹礼盒（最高亮档，20/40/60/80/100）")
+            # 校准常量放在子任务 json 之后（理由同下方活动签到）。
             with merged_task_config(
-                self, ROAM_CALIBRATED_DEFAULTS, self._subtask_raw_overlay(RoamGiftTask)
+                self, self._subtask_raw_overlay(RoamGiftTask), ROAM_CALIBRATED_DEFAULTS
             ):
                 roam_result = self._step_resilient(
                     "漫游足迹礼盒", lambda: self.run_roam_flow(respect_enable_flag=False))
@@ -316,8 +319,11 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             summary.append("邮箱领取完成")
         if self._experimental_enabled("实验性日常项目", "活动签到", "Run Sign In"):
             self.log_info("一条龙：开始活动签到（7 格待领取）")
+            # 校准常量放在子任务 json 之后：这些壳在任务页是隐藏的，使用者改不了它的 json，
+            # 而本机旧 json 按未校准的旧默认值生成，盖在校准值前面会让流程判不出页面
+            # （2026-12-27 签到实机坑：标题文案缺「十四日推演」）。
             with merged_task_config(
-                self, SIGNIN_CALIBRATED_DEFAULTS, self._subtask_raw_overlay(SignInTask)
+                self, self._subtask_raw_overlay(SignInTask), SIGNIN_CALIBRATED_DEFAULTS
             ):
                 sign_result = self._step_resilient(
                     "活动签到", lambda: self.run_signin_flow(respect_enable_flag=False))

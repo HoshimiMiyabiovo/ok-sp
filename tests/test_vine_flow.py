@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -338,9 +337,9 @@ def shop_boxes(money=37, knower="1/5", seal="0/2", offers=(), include_next=True,
 
 class VineFlowTestBase(unittest.TestCase):
     def setUp(self):
-        self.tmp = os.path.join(tempfile.gettempdir(),
+        self.tmp = os.path.join(ROOT, ".temp",
                                 f"oksp_vine_flow_{os.getpid()}_{time.time_ns()}")
-        os.makedirs(self.tmp)
+        os.makedirs(self.tmp, exist_ok=True)
         self.state_file = os.path.join(self.tmp, "vine-state.json")
 
     def tearDown(self):

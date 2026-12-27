@@ -35,6 +35,10 @@ CITY_TAB_TEXT = "城中漫游"
 CLAIM_TEXT = "领取"
 UI_TIMEOUT = 15
 ESC_SETTLE_SEC = 1.5
+# 2026-12-27 实机（15:31 失败）：20ms 短按 ESC 被游戏吞掉，第二次按完画面仍停在 ESC 菜单；
+# 旧实现只试 2 次就判红。改为最多 4 次、每次按住 70ms、每次按前确保前台并复核新帧。
+RETURN_ESC_MAX_ATTEMPTS = 4
+RETURN_ESC_HOLD_SEC = 0.07
 MAX_CLAIMS = 20
 
 TODO_DAILY_DEFAULT_CONFIG = {
@@ -64,15 +68,19 @@ class TodoDailyFlowMixin:
         if self._wait_main_world(1):
             self.log_info("已确认在主世界")
             return
-        for attempt in range(1, 3):
+        for attempt in range(1, RETURN_ESC_MAX_ATTEMPTS + 1):
             self._ensure_foreground()
-            self.log_info(f"按 ESC 返回主世界（第 {attempt}/2 次）")
-            self.send_key("esc", after_sleep=ESC_SETTLE_SEC)
-            if self._wait_main_world(self._ui_timeout()):
+            self.log_info(
+                f"按 ESC 返回主世界（第 {attempt}/{RETURN_ESC_MAX_ATTEMPTS} 次，"
+                f"按住 {RETURN_ESC_HOLD_SEC:.2f}s）")
+            self.send_key(
+                "esc", down_time=RETURN_ESC_HOLD_SEC, after_sleep=ESC_SETTLE_SEC)
+            # 第一下 ESC 常停在 ESC 菜单：菜单已开就立刻按下一下，不干等 UI Timeout（2026-12-27 实机）
+            if self._wait_main_world(self._ui_timeout(), stop_on_esc_menu=True):
                 self.log_info("已确认回到主世界")
                 return
         self._fail_with_evidence(
-            "待办事项日常结束后未能确认回到主世界（主世界 HUD 特征未全部命中）",
+            f"连续 {RETURN_ESC_MAX_ATTEMPTS} 次 ESC 后仍停留在 ESC 菜单（主世界 HUD 未命中）",
             "daily_return_main_world_failed")
 
     # ---------------- 进入待办事项页 ----------------

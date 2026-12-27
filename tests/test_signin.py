@@ -92,7 +92,8 @@ class FakeJournal:
 
 
 class FakeSignInTask(SignInTask):
-    def __init__(self, config=None, ocr_provider=None, journal=None, on_click=None, on_key=None):
+    def __init__(self, config=None, ocr_provider=None, journal=None, on_click=None, on_key=None,
+                 on_scroll=None):
         base_config = {
             "Main World Features": "main_world_key_h",
             "Main World Threshold": 0.70,
@@ -112,9 +113,11 @@ class FakeSignInTask(SignInTask):
         self._ocr_provider = ocr_provider or (lambda: [])
         self.on_click = on_click
         self.on_key = on_key
+        self.on_scroll = on_scroll
         self.clicks = []
         self.click_journal_states = []
         self.keys = []
+        self.scrolls = []
         self.failures = []
         self.attach_calls = 0
         self.foreground_calls = 0
@@ -156,13 +159,24 @@ class FakeSignInTask(SignInTask):
             self.on_key(key)
         return True
 
+    def scroll(self, x, y, count):
+        # 左栏页签列表滚动（经守卫的滚轮输入）在离线测试里只记录，不发真实输入
+        self.scrolls.append((x, y, count))
+        if self.on_scroll is not None:
+            self.on_scroll(x, y, count)
+        return True
+
+    def _safe_sleep(self, seconds):
+        # 滚动后的 settle / 等页轮询在离线测试里不真睡
+        return True
+
     def _ui_timeout(self):
         return int(self.config.get("UI Timeout", 0) or 0)
 
     def _main_world_features(self):
         return list(self.main_world_features)
 
-    def _wait_main_world(self, timeout):
+    def _wait_main_world(self, timeout, **kwargs):
         self.main_world_calls += 1
         if self.main_world_results is None:
             return True
@@ -235,17 +249,22 @@ class SignInTaskDefaultsTest(unittest.TestCase):
         self.assertEqual(task.name, "活动签到")
         self.assertFalse(task.visible)
         self.assertFalse(task.default_config["启用活动签到"])
-        self.assertEqual(task.default_config["Sign Entry Open Key"], "")
-        self.assertEqual(task.default_config["Sign Entry Texts"], "")
+        # 2026-12-27 实机验收后校准常量并入默认配置（新装机默认即可用）
+        self.assertEqual(task.default_config["Sign Entry Open Key"], "f1")
+        self.assertEqual(task.default_config["Sign Entry Texts"], "城中大事")
+        self.assertEqual(task.default_config["Sign Entry Open Esc"], True)
         self.assertEqual(task.default_config["Sign Entry Point"], "")
-        self.assertEqual(task.default_config["Sign Panel Tab Texts"], "")
+        self.assertEqual(task.default_config["Sign Panel Tab Texts"], "十四日推演,一四日推演,四日推演")
         self.assertEqual(task.default_config["Sign Panel Tab Rect"], "0,0.08,0.20,0.95")
+        self.assertEqual(task.default_config["Sign Page Title Texts"], "十四日推演,活动签到,开幕签到,签到")
+        for key, value in SIGNIN_CALIBRATED_DEFAULTS.items():
+            self.assertEqual(task.default_config[key], value, f"校准常量 {key} 应并入默认配置")
         self.assertEqual(task.default_config["Sign Done Text"], DONE)
         self.assertEqual(task.default_config["Sign Ready Text"], READY)
         self.assertEqual(task.default_config["Sign Wait Text"], WAIT)
-        self.assertEqual(task.evidence, EvidenceLevel.OFFLINE_VERIFIED)
         self.assertLessEqual(self._columns(task.description), 34)
-        self.assertTrue(str(task.page_unavailable_reason).strip())
+        self.assertEqual(task.evidence, EvidenceLevel.LIVE_VERIFIED)
+        self.assertEqual(str(task.page_unavailable_reason).strip(), "")
         for key in ("Sign Entry Open Key", "Sign Entry Texts", "Sign Entry Point", "Sign Cell Rects",
                     "Sign Claim Point", "Sign Verify Timeout", "Sign Verify Poll Seconds",
                     "Sign Entry Open Esc", "Sign Panel Tab Texts", "Sign Panel Tab Rect"):
@@ -255,7 +274,7 @@ class SignInTaskDefaultsTest(unittest.TestCase):
         self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Entry Open Key"], "f1")
         self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Entry Open Esc"], True)
         self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Entry Texts"], "城中大事")
-        self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Panel Tab Texts"], "十四日推演,一四日推演")
+        self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Panel Tab Texts"], "十四日推演,一四日推演,四日推演")
         self.assertEqual(SIGNIN_CALIBRATED_DEFAULTS["Sign Panel Tab Rect"], "0,0.08,0.20,0.95")
 
     def test_rule_mapping_reuses_sign_rules(self):
@@ -922,6 +941,241 @@ class SignInFlowTest(unittest.TestCase):
         self.assertEqual(result.status, ModuleStatus.COMPLETED)
         self.assertEqual(result.actions, 1)
         self.assertEqual(result.verified_actions, 1)
+
+    # ---------------- 2026-12-27 实机验收后补的行为 ----------------
+
+    @staticmethod
+    def _reveal_boxes():
+        # 实机 2026-12-27 08:32 失败取证：新道具展示页（OCR 把「白」读成「自」，conf 0.93）
+        return [make_box("新", 28, 465, 34, 21), make_box("午间梦之谜", 86, 478, 200, 48),
+                make_box("点击空自处继续", 876, 987, 164, 29)]
+
+    @staticmethod
+    def _reward_overlay_boxes():
+        # 实机 2026-12-27 08:34：「已获得」浮层
+        return [make_box("已获得", 906, 210, 108, 44), make_box("点击空白区域关闭", 868, 977, 182, 28)]
+
+    def test_post_claim_reveal_and_reward_overlay_are_dismissed_then_verified(self):
+        # 实机 2026-12-27 第 14 天：领前 6「已领取」+ 1「待领取」，领后 7 格全「已领取」
+        before = (DONE,) * 6 + (READY,)
+        after = (DONE,) * 7
+        state = {"phase": "main"}
+
+        def provider():
+            phase = state["phase"]
+            if phase == "main":
+                return entry_boxes()
+            if phase == "reveal":
+                return self._reveal_boxes()
+            if phase == "reward":
+                return self._reward_overlay_boxes()
+            return page_boxes(before if phase == "sign" else after)
+
+        def on_click(box):
+            if state["phase"] == "main":
+                state["phase"] = "sign"
+            elif box.name == "signin_claim":
+                state["phase"] = "reveal"
+            elif box.name == "点击空自处继续":
+                state["phase"] = "reward"
+            elif box.name == "点击空白区域关闭":
+                state["phase"] = "claimed"
+
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True}, ocr_provider=provider,
+                              journal=journal, on_click=on_click)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(result.verified_actions, 1)
+        self.assertEqual([box.name for box in task.clicks],
+                         ["活动签到", "signin_claim", "点击空自处继续", "点击空白区域关闭"])
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "confirm"])
+        self.assertFalse(journal.has_pending())
+        self.assertTrue(any("新道具展示页" in line for line in task.logs))
+        self.assertTrue(any("「已获得」奖励浮层" in line for line in task.logs))
+
+    def test_stuck_post_claim_page_is_clicked_once_then_fails_with_pending(self):
+        before = (DONE, READY) + (WAIT,) * 5
+        state = {"phase": "main"}
+
+        def provider():
+            phase = state["phase"]
+            if phase == "main":
+                return entry_boxes()
+            if phase == "reveal":
+                return self._reveal_boxes()
+            return page_boxes(before)
+
+        def on_click(box):
+            if state["phase"] == "main":
+                state["phase"] = "sign"
+            elif box.name == "signin_claim":
+                state["phase"] = "reveal"
+
+        journal = FakeJournal()
+        task = FakeSignInTask(config={"启用活动签到": True, "Sign Verify Timeout": 0.05},
+                              ocr_provider=provider, journal=journal, on_click=on_click)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        self.assertEqual(task.failures[-1][1], "signin_verify_failed")
+        self.assertEqual([box.name for box in task.clicks], ["活动签到", "signin_claim", "点击空自处继续"])
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "uncertain"])
+        self.assertTrue(journal.has_pending())
+
+    def test_panel_tab_found_only_after_scrolling_down(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        state = {"phase": "main", "scrolls": 0}
+
+        def provider():
+            phase = state["phase"]
+            if phase == "main":
+                return entry_boxes()
+            if phase == "panel":
+                # 实机 2026-12-27：面板停在「成长叙事」，左栏视野里没有签到页签
+                return [make_box("城中大事", 104, 48, 106, 33), make_box("拾星入夜", 70, 302, 98, 34)]
+            if phase == "panel_scrolled":
+                return [make_box("城中大事", 104, 48, 106, 33),
+                        make_box("十四日推演", 74, 927, 110, 28)]
+            return page_boxes(states if phase == "sign" else after)
+
+        def on_key(key):
+            if key == "f1" and state["phase"] == "main":
+                state["phase"] = "panel"
+
+        def on_scroll(x, y, count):
+            self.assertEqual(state["phase"], "panel")
+            if count < 0:
+                state["scrolls"] += 1
+            if state["scrolls"] >= 2:
+                state["phase"] = "panel_scrolled"
+
+        def on_click(box):
+            if box.name == "十四日推演":
+                state["phase"] = "sign"
+            elif box.name == "signin_claim":
+                state["phase"] = "claimed"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True, "Sign Entry Open Key": "f1",
+            "Sign Page Title Texts": "十四日推演,活动签到,开幕签到,签到",
+            "Sign Panel Tab Texts": "十四日推演,一四日推演,四日推演",
+            "Sign Panel Tab Rect": "0,0.08,0.20,0.95",
+        }, ocr_provider=provider, on_key=on_key, on_click=on_click, on_scroll=on_scroll)
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["f1"])
+        self.assertEqual([box.name for box in task.clicks], ["十四日推演", "signin_claim"])
+        self.assertEqual([call[2] for call in task.scrolls], [-6, -6], "先向下滚动左栏找页签")
+        # 滚动点落在左栏页签列表中部（实机 (185, 600) ≈ 比例 (0.096, 0.555)）
+        self.assertTrue(all(abs(call[0] - 0.096) < 0.02 and abs(call[1] - 0.555) < 0.02
+                            for call in task.scrolls), task.scrolls)
+
+    def test_panel_scroll_is_bounded_when_tab_never_appears(self):
+        state = {"phase": "main"}
+
+        def provider():
+            if state["phase"] == "main":
+                return entry_boxes()
+            return [make_box("城中大事", 104, 48, 106, 33), make_box("拾星入夜", 70, 302, 98, 34)]
+
+        def on_key(key):
+            if key == "f1":
+                state["phase"] = "panel"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True, "Sign Entry Open Key": "f1",
+            "Sign Entry Texts": "", "Sign Panel Tab Texts": "十四日推演",
+        }, ocr_provider=provider, on_key=on_key)
+        with self.assertRaises(TaskDisabledException):
+            run_task(task)
+        from tasks.signin import SIGNIN_PANEL_MAX_SCROLLS
+        self.assertEqual(len(task.scrolls), SIGNIN_PANEL_MAX_SCROLLS)
+        counts = [call[2] for call in task.scrolls]
+        self.assertGreater(counts[-1], 0, "最后几次向上兜底")
+        self.assertLess(counts[0], 0, "先向下滚动")
+        self.assertEqual(task.clicks, [])
+
+    def test_fallback_closes_open_panel_before_opening_esc_menu(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        state = {"phase": "main"}
+
+        def provider():
+            phase = state["phase"]
+            if phase in ("main", "main_again"):
+                return entry_boxes()
+            if phase == "panel_other":
+                return [make_box("城中大事", 104, 48, 106, 33), make_box("拾星入夜", 70, 302, 98, 34)]
+            if phase == "esc_menu":
+                return [make_box("城中大事", 410, 471, 76, 21)]
+            return page_boxes(states if phase == "sign" else after)
+
+        def on_key(key):
+            if key == "f1" and state["phase"] == "main":
+                state["phase"] = "panel_other"
+            elif key == "esc" and state["phase"] == "panel_other":
+                state["phase"] = "main_again"
+            elif key == "esc" and state["phase"] == "main_again":
+                state["phase"] = "esc_menu"
+
+        def on_click(box):
+            if box.name == "城中大事":
+                state["phase"] = "sign"
+            elif box.name == "signin_claim":
+                state["phase"] = "claimed"
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True, "Sign Entry Open Key": "f1", "Sign Entry Open Esc": True,
+            "Sign Entry Texts": "城中大事", "Sign Panel Tab Texts": "十四日推演",
+        }, ocr_provider=provider, on_key=on_key, on_click=on_click)
+        task.main_world_results = iter([True, False, True, False, True])
+        result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        # 第 1 个 ESC 关面板、第 2 个开 ESC 菜单、第 3 个是领取后退出面板回主世界
+        self.assertEqual(task.keys, ["f1", "esc", "esc", "esc"], "先关面板回主世界，再开 ESC 菜单")
+        self.assertEqual([box.name for box in task.clicks], ["城中大事", "signin_claim"])
+
+    def test_panel_open_grace_ends_page_wait_early(self):
+        states = (DONE, READY) + (WAIT,) * 5
+        after = (DONE, DONE) + (WAIT,) * 5
+        state = {"phase": "main", "ticks": 0}
+
+        def provider():
+            phase = state["phase"]
+            if phase == "main":
+                return entry_boxes()
+            if phase == "panel_other":
+                return [make_box("城中大事", 104, 48, 106, 33), make_box("拾星入夜", 70, 302, 98, 34)]
+            return page_boxes(states if phase == "sign" else after)
+
+        def on_key(key):
+            if key == "f1" and state["phase"] == "main":
+                state["phase"] = "panel_other"
+            elif key == "esc" and state["phase"] == "panel_other":
+                state["phase"] = "main"
+
+        def on_click(box):
+            if box.name == "活动签到":
+                state["phase"] = "sign"
+            elif box.name == "signin_claim":
+                state["phase"] = "claimed"
+
+        def fake_time():
+            state["ticks"] += 1
+            return 1000.0 + state["ticks"]
+
+        task = FakeSignInTask(config={
+            "启用活动签到": True, "Sign Entry Open Key": "f1", "UI Timeout": 600,
+            "Sign Entry Open Esc": True, "Sign Entry Texts": "活动签到",
+        }, ocr_provider=provider, on_key=on_key, on_click=on_click)
+        task.main_world_results = iter([True, False, True, False, True])
+        with mock.patch("tasks.signin.time.time", side_effect=fake_time):
+            result = run_task(task)
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(task.keys, ["f1", "esc", "esc", "esc"], "面板已开 3s 仍不是签到页，不再干等 600s")
+        self.assertTrue(any("提前转入页签/入口回退" in line for line in task.logs))
+        self.assertLess(state["ticks"], 200, "宽限到期后应很快离开等页循环")
 
 
 if __name__ == "__main__":
