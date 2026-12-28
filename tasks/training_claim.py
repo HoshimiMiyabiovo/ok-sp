@@ -105,12 +105,21 @@ CLAIM_GLOW_S_MAX = 45
 CLAIM_GLOW_MIN_AREA_RATIO = 0.0008   # 1920x1080 ≈ 1660px
 CLAIM_GLOW_MIN_WIDTH_RATIO = 0.05    # 1920 ≈ 96px
 CLAIM_GLOW_MIN_ASPECT = 1.6          # 实测 1.97 / 2.24 / 2.77
+CLAIM_GLOW_MAX_ASPECT = 3.0          # 独立白光兜底上限：挡住地面受光长条（14:25 地面白条 351x33=10.64）
 CLAIM_GLOW_UNDER_X_RATIO = 0.16      # 徽记正下方横向范围 ±16% 屏宽
 CLAIM_GLOW_UNDER_Y_START_RATIO = 0.01
 CLAIM_GLOW_UNDER_Y_SPAN_RATIO = 0.45
 CLAIM_GLOW_SEARCH_X = (0.08, 0.92)   # 没有模板/模板被否掉时独立找白光的画面区域
 CLAIM_GLOW_SEARCH_Y = (0.20, 0.62)
 CLAIM_GLOW_GROWTH_RATIO = 0.03       # 前进一步白光面积至少涨 3% 才算在靠近
+# 2026-12-28 13:22 复盘：远距（17m）书页 (1048,458) 模板分 0.958、正下方 OCR「17m」底边 y≈515，
+# 紧贴下方 10px 就是 92x47 / 1565px / 宽高比 1.96 的横向亮斑——只差面积 93px（<1658）、宽度 4px（<96）
+# 被硬下限漏掉，导致追踪/降级全程找不到沙漏。当「高置信书页模板 + 正下方明确读到 Nm 距离文字 +
+# 白光上沿在文字底边之下」三重证据同时在场时，放宽白光面积/宽度下限（长宽比与横向中线校验不变）。
+CLAIM_LABEL_GLOW_MARKER_MIN_CONF = 0.85
+CLAIM_LABEL_GLOW_MIN_AREA_RATIO = 0.00058   # 1920x1080 ≈ 1204px
+CLAIM_LABEL_GLOW_MIN_WIDTH_RATIO = 0.042    # 1920 ≈ 81px
+CLAIM_LABEL_GLOW_MAX_TOP_GAP_RATIO = 0.015  # 白光上沿在距离文字底边下方 0~1.5% 屏高内（13:22 为 10px=0.93%h）
 # 2026-12-27 第 3 轮失败复盘（17:47:56–17:48:40）：19m 处书页徽记是真的沙漏（模板 0.925，下方有「19m」+ 白光），
 # 但远距时距离文字压在白光上、白光带向上的星芒细条，三者连成一个 103x68、宽高比 1.51 的块，被 1.6 门槛否掉
 # （日志误报成「没有沙漏白光」，其实 17:43:26 同一沙漏 13m 时还被采信过）。修法：读到距离文字时按文字底边
@@ -138,6 +147,11 @@ CLAIM_DEGRADE_CONFIRM_SEC = 0.15
 # 白光 1844px；6m/8m/3m 真沙漏 5280–25000px（模板+白光已验证）。17:48 失败帧里的假白斑：area 7169–20547px、
 # aspect 1.50/3.54（白墙/白衣/天空）。因此远距获取只认：y 0.20–0.45、area 1500–5000、width 90–230、
 # aspect 1.6–3.0，且**连续两帧位置/面积一致**；仍不采信自由距离文字。
+# 2026-12-28 两次实机失败（13:22 / 14:25）复盘：纯白斑形状窗会把主城地面受光白条
+# （14:25 地面 351x33，或 13:21 的 4863px 白斑）当 glow_far 采信，2 步就把 acquired 置 True，
+# 整圈扫描被劫持，随后追着任务书页图标（与历练徽记同一张模板）来回对准直到 60s 超时。
+# 修法：glow_far 必须同时要求画面里有一枚低阈值书页模板（阈值可降到 0.45 的"差一点命中"）
+# 位于白斑正上方/近上方（19:36 实机锚点偏 7.3%w、在白斑上方 27px），纯白斑一律不置 acquired。
 CLAIM_FAR_GLOW_AREA = (1500, 5000)
 CLAIM_FAR_GLOW_WIDTH = (90, 230)
 CLAIM_FAR_GLOW_ASPECT = (1.6, 3.0)
@@ -145,6 +159,12 @@ CLAIM_FAR_GLOW_Y = (0.20, 0.45)
 CLAIM_FAR_GLOW_CONFIRM_SEC = 0.12
 CLAIM_FAR_GLOW_CONFIRM_POS_RATIO = 0.02
 CLAIM_FAR_GLOW_CONFIRM_AREA_RATIO = 0.35
+CLAIM_FAR_MARKER_THRESHOLD = 0.45        # 锚点模板允许"差一点命中"（19:36 实机书页 0.933）
+CLAIM_FAR_ANCHOR_X_RATIO = 0.12          # 锚点书页中心须在白斑中心 ±12% 屏宽内（与正常横向透视容差 6~11% 对齐，19:36 实机 7.3%w）
+CLAIM_FAR_ANCHOR_MAX_ABOVE_RATIO = 0.30  # 锚点书页中心须在白斑上方 0~30% 屏高内（19:36 实机 27px）
+CLAIM_FAR_ANCHOR_BELOW_RATIO = 0.05      # 允许锚点中心略低于白斑中心（容差）
+CLAIM_MAX_ACQUIRE_RESETS = 3             # 追踪阶段因 acquire_invalid 清 acquired 的最大次数（防循环重置扫描预算）
+CLAIM_INVALID_CONFIRM_FRAMES = 2         # 连续 N 帧追踪候选无效才清 acquired（单帧误识别不打断追踪）
 CLAIM_MAX_TURN_AROUNDS = 2           # 走路中白光+徽记消失（疑似走过、在背后）时最多转身找回次数
 DEFAULT_CLAIM_MAX_WALK_STEPS = 24   # 闭环逼近单轮最大 W 步数（不低于 Max Approach Steps）
 DEFAULT_CLAIM_MULTIPLIER = 1
@@ -411,14 +431,19 @@ class TrainingClaimFlowMixin:
             return None, None
         return self._find_distance_box(boxes, frame, marker_box=marker_box)
 
-    def _find_claim_marker_candidates(self, frame):
-        """仅跑沙漏书页徽记全帧模板匹配（不触发 OCR），返回按置信度降序的全部命中。"""
+    def _find_claim_marker_candidates(self, frame, threshold=None):
+        """仅跑沙漏书页徽记全帧模板匹配（不触发 OCR），返回按置信度降序的全部命中。
+
+        threshold 为空用正常阈值；glow_far 锚点校验传低阈值（CLAIM_FAR_MARKER_THRESHOLD）
+        允许"差一点命中"的书页模板。
+        """
         if frame is None or getattr(frame, "ndim", 0) < 2:
             return []
+        threshold = CLAIM_MARKER_THRESHOLD if threshold is None else threshold
         try:
             matches = self.find_feature(
                 CLAIM_MARKER_FEATURE, x=0, y=0, to_x=1, to_y=1,
-                threshold=CLAIM_MARKER_THRESHOLD, frame=frame, limit=8,
+                threshold=threshold, frame=frame, limit=8,
                 robust_fallback=False)
         except Exception as exc:
             self.log_info(f"查找沙漏标记模板失败（继续扫描）: {exc}")
@@ -436,26 +461,73 @@ class TrainingClaimFlowMixin:
         """在帧里找沙漏白色光晕（亮白低饱和的横向亮斑），返回 dict 或 None。
 
         给了 marker_box 时只认「徽记正下方」区域的光晕（校验模板是不是真沙漏）；
-        不给时在画面中部独立找（徽记出视锥/被挡时的兜底）。dict 含 area/width/height/
-        cx/cy/box，area 同时充当近距代理（越近越大）。
+        不给时在画面中部独立找（徽记出视锥/被挡时的兜底，带 CLAIM_GLOW_MAX_ASPECT 上限，
+        挡住地面受光长条）。dict 含 area/width/height/cx/cy/box，area 同时充当近距代理（越近越大）。
 
         2026-12-27 17:48 复盘（19m 实机帧 ok_templates/training_claim_far19m.png）：远距时「Nm」距离文字
         压在白光上、白光还带向上的星芒细条，三者连成一个 103x68、宽高比 1.51 的块，过不了 1.6 门槛，
         被误判成「没有沙漏白光」。修法：第一遍按原样找；找不到且徽记下方读得到距离文字时，按文字底边
         把上方像素切掉再找一遍（该帧切后 103x42 / 2201px / 宽高比 2.45，见 tests/test_training_claim.py）。
         """
+        if marker_box is None:
+            blobs = self._claim_glow_blobs(
+                frame, None, max_aspect=CLAIM_GLOW_MAX_ASPECT)
+            return max(blobs, key=lambda blob: blob["area"]) if blobs else None
         blobs = self._claim_glow_blobs(frame, marker_box)
-        if not blobs and marker_box is not None:
+        if not blobs:
             dist_box, _ = self._read_distance_under_marker_detail(frame, marker_box)
             if dist_box is not None:
                 y_min = int(dist_box.y + dist_box.height)
                 blobs = self._claim_glow_blobs(frame, marker_box, y_min=y_min)
         return max(blobs, key=lambda blob: blob["area"]) if blobs else None
 
-    def _claim_glow_blobs(self, frame, marker_box=None, y_min=None):
+    def _find_claim_glow_for_marker(self, frame, marker):
+        """模板徽记正下方的白光：先按常规尺寸找，找不到且证据够强时按带距离文字的低门槛放宽。
+
+        2026-12-28 13:22 复盘：17m 远距时 (1048,458) 模板 0.958 + 下方「17m」+ 紧贴下方 10px 的
+        92x47/1565px/1.96 亮斑，只差 93px 面积与 4px 宽没过 1658px/96px 硬下限。放宽条件：
+        模板分 ≥0.85、局部 OCR 读到 Nm 距离文字、且放宽后找到的白光上沿落在距离文字底边下方
+        0~1.5% 屏高容差带内（不拉远处无关亮斑）。长宽比与横向中线校验仍由调用方一致性规则把关。
+        """
+        glow = self._find_claim_glow(frame, marker_box=marker)
+        if glow is not None or frame is None or marker is None:
+            return glow
+        if float(getattr(marker, "confidence", 0.0) or 0.0) < CLAIM_LABEL_GLOW_MARKER_MIN_CONF:
+            return None
+        height = frame.shape[0] if getattr(frame, "ndim", 0) >= 2 else 0
+        if height <= 0:
+            return None
+        dist_box, _ = self._read_distance_under_marker_detail(frame, marker)
+        if dist_box is None:
+            return None
+        label_bottom = float(dist_box.y + dist_box.height)
+        y_min = max(0, int(label_bottom))
+        relaxed = self._claim_glow_blobs(
+            frame, marker_box=marker, y_min=y_min,
+            min_area_ratio=CLAIM_LABEL_GLOW_MIN_AREA_RATIO,
+            min_width_ratio=CLAIM_LABEL_GLOW_MIN_WIDTH_RATIO)
+        tol = height * CLAIM_ACQUIRE_LABEL_TOUCH_TOL_RATIO
+        max_gap = height * CLAIM_LABEL_GLOW_MAX_TOP_GAP_RATIO
+        near = []
+        for blob in relaxed:
+            top = float(blob["box"].y) if blob.get("box") is not None else label_bottom
+            if label_bottom - tol <= top <= label_bottom + max_gap:
+                near.append(blob)
+        if near:
+            best = max(near, key=lambda blob: blob["area"])
+            self.log_info(
+                f"远距候选按「高置信书页({float(marker.confidence):.2f})+距离文字({dist_box.name})」"
+                f"放宽白光尺寸采信：area={best['area']}px, width={best['width']}, "
+                f"top={best['box'].y}, label_bottom={label_bottom:.0f}")
+            return best
+        return None
+
+    def _claim_glow_blobs(self, frame, marker_box=None, y_min=None,
+                          min_area_ratio=None, min_width_ratio=None, max_aspect=None):
         """枚举帧里所有满足基础条件的沙漏白光斑（按面积降序）；见 _find_claim_glow。
 
-        y_min 非空时只统计该像素行以下的白色像素（用于把压在白光上的距离文字/星芒切掉）。
+        y_min 非空时只统计该像素行以下的白色像素（用于把压在白光上的距离文字/星芒切掉）；
+        min_area_ratio / min_width_ratio 仅在「高置信徽记 + 距离文字」放宽分支传入。
         """
         if frame is None or getattr(frame, "ndim", 0) < 3:
             return []
@@ -472,8 +544,10 @@ class TrainingClaimFlowMixin:
         except Exception as exc:
             self.log_info(f"沙漏白光检测失败（忽略）: {exc}")
             return []
-        min_area = max(120, int(CLAIM_GLOW_MIN_AREA_RATIO * width * height))
-        min_width = max(24, int(CLAIM_GLOW_MIN_WIDTH_RATIO * width))
+        area_ratio = CLAIM_GLOW_MIN_AREA_RATIO if min_area_ratio is None else min_area_ratio
+        width_ratio = CLAIM_GLOW_MIN_WIDTH_RATIO if min_width_ratio is None else min_width_ratio
+        min_area = max(120, int(area_ratio * width * height))
+        min_width = max(24, int(width_ratio * width))
         blobs = []
         for idx in range(1, count):
             area = int(stats[idx, cv2.CC_STAT_AREA])
@@ -481,7 +555,10 @@ class TrainingClaimFlowMixin:
             bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
             if area < min_area or bw < min_width or bh <= 0:
                 continue
-            if bw / float(bh) < CLAIM_GLOW_MIN_ASPECT:
+            aspect = bw / float(bh)
+            if aspect < CLAIM_GLOW_MIN_ASPECT:
+                continue
+            if max_aspect is not None and aspect > max_aspect:
                 continue
             cx = float(centroids[idx][0])
             cy = float(centroids[idx][1])
@@ -531,15 +608,53 @@ class TrainingClaimFlowMixin:
             return glow
         return None
 
+    def _claim_glow_marker_anchor(self, frame, glow):
+        """白斑正上方/近上方是否有一枚书页徽记模板（含低阈值差一点命中）。
+
+        2026-12-28：纯白斑不再作为远距获取候选；必须找到模板锚点。返回命中的 marker Box 或 None。
+        几何参考 19:36 实机：书页图标 (1490,286) 中心 (1509.5,299.5)、沙漏白光中心 (1650,327)，
+        横向偏 +140.5px=7.3%w、纵向在白斑上方 27.5px；14:25 失败帧任务书页 (706,432) 与
+        地面白条 (1552,332) 横向偏 846px=44%w、且书页在白条下方 100px，必拒。
+        """
+        if frame is None or getattr(frame, "ndim", 0) < 2 or glow is None:
+            return None
+        height, width = frame.shape[:2]
+        if width <= 0 or height <= 0:
+            return None
+        matches = self._find_claim_marker_candidates(
+            frame, threshold=CLAIM_FAR_MARKER_THRESHOLD)
+        for marker in matches:
+            mcx, mcy = self._box_center(marker)
+            if abs(mcx - glow["cx"]) > CLAIM_FAR_ANCHOR_X_RATIO * width:
+                continue
+            low = glow["cy"] - CLAIM_FAR_ANCHOR_MAX_ABOVE_RATIO * height
+            high = glow["cy"] + CLAIM_FAR_ANCHOR_BELOW_RATIO * height
+            if not (low <= mcy <= high):
+                continue
+            return marker
+        return None
+
     def _confirm_claim_far_glow(self):
-        """远距白光候选须连续两帧位置/面积一致（白斑呼吸动画容差内）才采信。"""
+        """远距白光候选须连续两帧位置/面积一致 + 两帧正上方书页模板锚点位置一致才采信。
+
+        2026-12-28：第一帧/第二帧都要求锚点（防止主城地面受光白条把 acquired 骗成 True），
+        且两帧锚点中心偏移须 ≤2% 屏宽/高（防止拉郎配到无关固定书页图标）。
+        """
         first = self._find_claim_far_glow(self.frame)
         if first is None:
+            return None
+        anchor1 = self._claim_glow_marker_anchor(self.frame, first)
+        if anchor1 is None:
+            self._log_claim_far_glow_unanchored(first)
             return None
         self._safe_sleep(CLAIM_FAR_GLOW_CONFIRM_SEC)
         self._foreground_frame()
         second = self._find_claim_far_glow(self.frame)
         if second is None:
+            return None
+        anchor2 = self._claim_glow_marker_anchor(self.frame, second)
+        if anchor2 is None:
+            self._log_claim_far_glow_unanchored(second)
             return None
         height, width = self.frame.shape[:2]
         if abs(second["cx"] - first["cx"]) > width * CLAIM_FAR_GLOW_CONFIRM_POS_RATIO:
@@ -550,7 +665,23 @@ class TrainingClaimFlowMixin:
         smaller = min(first["area"], second["area"])
         if smaller < bigger * (1.0 - CLAIM_FAR_GLOW_CONFIRM_AREA_RATIO):
             return None
+        a1x, a1y = self._box_center(anchor1)
+        a2x, a2y = self._box_center(anchor2)
+        if abs(a2x - a1x) > width * CLAIM_FAR_GLOW_CONFIRM_POS_RATIO:
+            return None
+        if abs(a2y - a1y) > height * CLAIM_FAR_GLOW_CONFIRM_POS_RATIO:
+            return None
         return second
+
+    def _log_claim_far_glow_unanchored(self, glow):
+        """远距白斑缺少正上方书页模板锚点：同一位置只记一次，便于事后排查。"""
+        key = (round(glow.get("cx", 0.0)), round(glow.get("cy", 0.0)), int(glow.get("area", 0)))
+        if getattr(self, "_claim_far_glow_unanchored_key", None) == key:
+            return
+        self._claim_far_glow_unanchored_key = key
+        self.log_info(
+            "远距白光候选正上方没有书页模板锚点（纯白斑不采信，继续扫描）: "
+            f"pos=({glow.get('cx', 0):.0f},{glow.get('cy', 0):.0f}), area={int(glow.get('area', 0))}px")
 
     @staticmethod
     def _claim_acquire_x_tolerance(mcx, width):
@@ -699,8 +830,9 @@ class TrainingClaimFlowMixin:
         最后才退回中央「Nm」距离文字。交互提示 OCR 始终最先判。
 
         acquire=True（2026-12-27 第 3 轮失败复盘）：初始获取阶段只采信「template 命中 + 正下方白光 +
-        一致性校验」的候选；独立白光与自由距离文字不再返回 marker（不打断整圈扫描）。获取后
-        （acquire=False，默认）保留原有 source=template/glow/distance 行为供对准/逼近/找回使用。
+        一致性校验」（含高置信+距离文字的放宽白光）或带书页锚点的远距白光；独立白光与自由距离文字
+        不打断整圈扫描。获取后（acquire=False，默认）：template 未过时先看独立白光 source=glow（不被
+        假书页一票否决）；只有既无 template 又无独立白光、仅存在被拒书页时才返回 acquire_invalid=True。
         """
         self._foreground_frame()
         px1, py1, px2, py2 = CLAIM_PROMPT_ROI
@@ -714,34 +846,29 @@ class TrainingClaimFlowMixin:
             return {"state": "open_prompt", "box": open_prompt, "source": "ocr",
                     "dist_m": None, "glow": None}
         frame = self.frame
+        markers = self._find_claim_marker_candidates(frame)
+        for marker in markers:
+            glow = self._find_claim_glow_for_marker(frame, marker)
+            if glow is None:
+                self._log_claim_marker_ignored(marker)
+                continue
+            ok, reason, dist_m = self._claim_candidate_consistent(frame, marker, glow)
+            if not ok:
+                self._log_claim_marker_ignored(marker, reason)
+                continue
+            if not acquire and need_distance and dist_m is None:
+                dist_m = self._read_distance_under_marker(frame, marker)
+            return {"state": "marker", "box": marker, "source": "template",
+                    "dist_m": dist_m, "glow": glow}
+        had_rejected_marker = bool(markers)
         if acquire:
-            for marker in self._find_claim_marker_candidates(frame):
-                glow = self._find_claim_glow(frame, marker_box=marker)
-                if glow is None:
-                    self._log_claim_marker_ignored(marker)
-                    continue
-                ok, reason, dist_m = self._claim_candidate_consistent(frame, marker, glow)
-                if not ok:
-                    self._log_claim_marker_ignored(marker, reason)
-                    continue
-                return {"state": "marker", "box": marker, "source": "template",
-                        "dist_m": dist_m, "glow": glow}
             far = self._confirm_claim_far_glow()
             if far is not None:
                 return {"state": "marker", "box": far["box"], "source": "glow_far",
                         "dist_m": None, "glow": far}
             return {"state": "none", "box": None, "source": None, "dist_m": None, "glow": None}
-        marker = self._find_claim_marker_template(frame)
-        if marker is not None:
-            glow = self._find_claim_glow(frame, marker_box=marker)
-            if glow is None:
-                self._log_claim_marker_ignored(marker)
-            else:
-                dist_m = None
-                if need_distance:
-                    dist_m = self._read_distance_under_marker(frame, marker)
-                return {"state": "marker", "box": marker, "source": "template",
-                        "dist_m": dist_m, "glow": glow}
+        # 追踪阶段（acquire=False）：徽记未通过校验时不做一票否决，先看独立白光是否在场；
+        # 真沙漏白光清晰可见时不应被旁边一枚假书页打断（2026-12-28 复盘 P0-2）。
         glow = self._find_claim_glow(frame, marker_box=None)
         if glow is not None:
             dist_m = None
@@ -751,6 +878,11 @@ class TrainingClaimFlowMixin:
                 _, dist_m = self._find_distance_box(dist_boxes, frame)
             return {"state": "marker", "box": glow["box"], "source": "glow",
                     "dist_m": dist_m, "glow": glow}
+        if had_rejected_marker:
+            # 有书页模板命中但全部不像真沙漏、且无独立白光时：自由距离文字多半属于该任务书页，
+            # 不再读/追距离文字，直接交调用方做有界 acquire_invalid 处理。
+            return {"state": "none", "box": None, "source": None, "dist_m": None,
+                    "glow": None, "acquire_invalid": True}
         dx1, dy1, dx2, dy2 = CLAIM_DISTANCE_ROI
         dist_boxes = self.ocr(x=dx1, y=dy1, to_x=dx2, to_y=dy2, log=False) or []
         dist_box, dist_m = self._find_distance_box(dist_boxes, frame)
@@ -911,6 +1043,10 @@ class TrainingClaimFlowMixin:
         last_diag = "无标记"
         last_scan_dir = 1
         acquired = False
+        acquired_source = None
+        last_acquire_source = None
+        invalid_streak = 0
+        acquire_resets = 0
         degrade_mode = False
         degrade_turns = 0
         self.log_info(
@@ -923,6 +1059,33 @@ class TrainingClaimFlowMixin:
 
         while time.time() < deadline:
             info = self._read_claim_world_info(need_distance=walking, acquire=not acquired)
+            if acquired and info.get("acquire_invalid"):
+                # 连续 N 帧追踪无效才清 acquired；总重置次数有上限，且不清 scan_turns/degrade_mode/
+                # degrade_turns（全局扫描预算不被循环吃掉，防 2026-12-28 复盘的清零死循环）。
+                invalid_streak += 1
+                if (invalid_streak >= CLAIM_INVALID_CONFIRM_FRAMES
+                        and acquire_resets < CLAIM_MAX_ACQUIRE_RESETS):
+                    acquire_resets += 1
+                    self.log_info(
+                        "沙漏追踪候选连续未通过校验，清除已获取状态并回到严格获取"
+                        f"（原获取来源={acquired_source or '?'}，第 {acquire_resets}/{CLAIM_MAX_ACQUIRE_RESETS} 次）")
+                    acquired = False
+                    acquired_source = None
+                    invalid_streak = 0
+                    align_turns = 0
+                    walk_steps = 0
+                    stall_steps = 0
+                    last_dist = None
+                    last_marker_pos = None
+                    prev_glow_area = None
+                    walking = False
+                    lost_frames = 0
+                    overhead = False
+                    turn_arounds = 0
+                    last_diag = "无标记"
+                    continue
+            else:
+                invalid_streak = 0
             if not acquired and info["state"] == "none":
                 if not degrade_mode and scan_turns >= max_scan_turns:
                     degrade_mode = True
@@ -978,12 +1141,14 @@ class TrainingClaimFlowMixin:
             if state == "open_prompt":
                 self._fail_with_evidence(
                     f"第 {run_index} 轮回到主世界后，沙漏处只识别到「{OPEN_PROMPT_TEXT}」而不是"
-                    f"「{prompt_text}」（副本进度：{self._dungeon_progress_text()}）；"
+                    f"「{prompt_text}」（最后读到的副本进度：{self._dungeon_progress_text()}）；"
                     "本轮未通关/不可领奖，未发送领奖输入",
                     "training_claim_not_cleared")
             if state == "marker":
                 if not acquired:
                     acquired = True
+                    acquired_source = source
+                    last_acquire_source = source
                     acquired_steps = scan_turns
                     scan_turns = 0
                     self.log_info(
@@ -1145,8 +1310,20 @@ class TrainingClaimFlowMixin:
             overhead = False
             lost_frames = 0
             prev_glow_area = None
+            if degrade_mode:
+                # 已进入过有界降级后，任何中途 acquire 失效/丢失都继续消耗降级步数，保证有界退出
+                if degrade_turns >= CLAIM_DEGRADE_SCAN_TURNS:
+                    self.log_info(
+                        f"沙漏有界降级扫描 {degrade_turns} 步后仍无候选，停止扫描")
+                    break
+                dx = last_scan_dir * turn_px
+                self._turn_camera_step(dx)
+                degrade_turns += 1
+                total_turns += 1
+                continue
             if scan_turns >= max_scan_turns:
-                break
+                # 让下一轮 while 顶部进入 degrade_mode（与上方 not acquired 分支一致）
+                continue
             dx = last_scan_dir * turn_px
             self._turn_camera_step(dx)
             scan_turns += 1
@@ -1158,9 +1335,11 @@ class TrainingClaimFlowMixin:
 
         self._fail_with_evidence(
             f"第 {run_index} 轮回到主世界后，原地转向 {total_turns} 步、行走 {total_walks} 步仍未识别到"
-            f"「{prompt_text}」交互提示（初始获取只认「书页徽记模板+正下方白光」一致候选，整圈 "
-            f"{max_scan_turns} 步 + 有界降级 {degrade_turns} 步；最后定位：{last_diag}；"
-            f"副本进度：{self._dungeon_progress_text()}）；"
+            f"「{prompt_text}」交互提示（初始获取只认「书页徽记模板+正下方白光」一致候选或带书页锚点的"
+            f"远距白光；本次实际获取来源：{last_acquire_source or '未获取'}；整圈 "
+            f"{max_scan_turns} 步 + 有界降级 {degrade_turns} 步；追踪失效重置 {acquire_resets} 次；"
+            f"最后定位：{last_diag}；"
+            f"最后读到的副本进度：{self._dungeon_progress_text()}）；"
             "未发送领奖输入",
             "training_claim_prompt_not_found")
 

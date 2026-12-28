@@ -67,13 +67,13 @@ def offers(st, ls, *, weights=None):
     rnd = int((st.get("cur_round") or "1/1").split("/")[0])
     rows = []
     for x, y in [(857, 476), (1397, 476), (857, 698), (1397, 698)]:
-        title = [re.sub("[^一-鿿]", "", l["t"]) for l in ls
-                 if abs(l["cx"] - (x - 211)) <= 55 and abs(l["cy"] - (y - 167)) <= 12]
+        title = [re.sub("[^一-鿿]", "", item["t"]) for item in ls
+                 if abs(item["cx"] - (x - 211)) <= 55 and abs(item["cy"] - (y - 167)) <= 12]
         if len(title) != 1:
             continue
         n = title[0]
-        desc = "".join(l["t"].replace(" ", "") for l in ls
-                       if x - 294 < l["cx"] < x + 80 and y - 150 < l["cy"] < y - 42)
+        desc = "".join(item["t"].replace(" ", "") for item in ls
+                       if x - 294 < item["cx"] < x + 80 and y - 150 < item["cy"] < y - 42)
         if n in LAGER:
             hand = LAGER[n][0]
             if "提升" not in desc or hand not in desc:

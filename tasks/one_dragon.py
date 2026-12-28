@@ -496,14 +496,17 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
                 if self._handle_defeat_page(run_index):
                     return "revived"
             if self._is_main_world():
+                update = getattr(self, "_update_dungeon_progress", None)
+                if callable(update):
+                    update()
                 self.log_info(
                     f"一条龙：第 {run_index} 轮副本结束，已回到主世界"
-                    f"（{self._dungeon_progress_text()}）")
+                    f"（最后读到的副本进度：{self._dungeon_progress_text()}）")
                 return "cleared"
             if time.time() >= deadline:
                 self._fail_with_evidence(
                     f"第 {run_index} 轮副本超过 {timeout}s 仍未回到主世界且未识别到"
-                    f"「{self._failure_text()}」页（{self._dungeon_progress_text()}）",
+                    f"「{self._failure_text()}」页（最后读到的副本进度：{self._dungeon_progress_text()}）",
                     "onedragon_dungeon_timeout")
             self._update_dungeon_progress()
             if fight and self.in_combat():

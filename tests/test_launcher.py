@@ -27,7 +27,7 @@ from tasks.launcher import (
     MAX_TITLE_CLICKS, MAX_TITLE_WAKES, MAX_UPDATE_CLICKS, MAX_UPDATE_RESTARTS,
     SHADER_COMPILE_MAX_SEC, SHADER_COMPILE_REGION, SHADER_COMPILE_TEXT, START_TIMEOUT,
     TITLE_WAKE_HOLD_SEC, TITLE_WAKE_REGION, UPDATE_CLICK_VERIFY_SEC, UPDATE_DIALOG_REGION,
-    UPDATE_DIALOG_SETTLE_SEC, UPDATE_RESTART_TIMEOUT, pynput_slow_click,
+    UPDATE_DIALOG_SETTLE_SEC, pynput_slow_click,
 )
 
 
@@ -98,8 +98,9 @@ class ConfigContractTest(unittest.TestCase):
         # 框架直启 exe 会绕过官方启动器的版本检查/更新/登录
         self.assertFalse(self.config["windows"]["start_exe"])
 
-    def test_interaction_starts_with_post_message(self):
-        self.assertEqual(self.config["windows"]["interaction"], ["PostMessage"])
+    def test_interaction_is_unified_pynput(self):
+        # 2026-12-28 用户决策：后台 PostMessage 抓得了帧点不了，统一 Pynput（面板/实际动作一致）
+        self.assertEqual(self.config["windows"]["interaction"], ["Pynput"])
 
     def test_launcher_task_registered(self):
         registered = {tuple(item) for item in self.config["onetime_tasks"]}

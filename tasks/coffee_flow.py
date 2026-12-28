@@ -66,7 +66,7 @@ from ok import TaskDisabledException
 from ok.util.process import is_admin
 
 from tasks import coffee_rules as rules
-from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase
+from tasks.game_base import GameTaskBase
 from tasks.privacy import scrub_text
 from tasks.task_ui import apply_task_ui
 from tasks.ui_config import coffee_config_to_runtime, merged_task_config

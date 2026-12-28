@@ -296,7 +296,7 @@ class SkeletonPipelineTest(unittest.TestCase):
     def test_skip_and_unknown_decisions_do_not_click(self):
         task = wired(EstateIncomeTask, {"启用城市地产": True, "Estate Milestone Point": "0.1,0.2"})
         # 读数不完整 → 规则返回 unknown → UNCONFIRMED
-        order = wire_running(task, est_view(balance=(None, 2000)), est_view())
+        wire_running(task, est_view(balance=(None, 2000)), est_view())
         with mock.patch("tasks.flow_base.is_admin", return_value=True):
             result = task.run_module()
         self.assertEqual(result.status, ModuleStatus.UNCONFIRMED)

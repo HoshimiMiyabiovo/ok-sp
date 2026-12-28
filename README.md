@@ -64,7 +64,7 @@
 > `tests/test_launcher_page.py`；待办事项「历练」的四个分类页都有整图夹具（`daily_training.png`
 > 日常筹备、`daily_training_potential.png` 潜质探索、`daily_training_technique.png` 手法积累、
 > `daily_training_core.png` 重案回顾，UID 均已涂黑），关卡名/材料名/体力/「前往」OCR 与分类互斥
-> 矩阵已回归，副本清单（5 个分类；2026-12-21 补全「行装整顿」后共 21 个副本：分类/名称/材料/体力/网格布局）见 `tasks/training_dungeons.py`；
+> 矩阵已回归，副本清单（5 个分类；2026-12-26 补齐后共 24 个副本：分类/名称/材料/体力/网格布局）见 `tasks/training_dungeons.py`；
 > 点关卡「前往」后游戏自动切到地图并设好传送点，右侧显示所选关卡详情（消耗精力、可获得奖励、
 > 「快速移动」），该页面夹具 `daily_training_map.png`（UID 已涂黑）与标记 OCR 已回归；
 > 可配置关卡/刷本流程于 2026-12-21 按参考项目补齐（`TrainingFlowMixin` + `training_plan.py`，自选分类/副本/难度、
@@ -217,8 +217,8 @@
 | 一键派遣（地产协助） | `tasks/dispatch.py` + `dispatch_rules.py` | 一条龙 `实验性日常项目` → `一键派遣` | 离线测试 |
 | 活动签到 7 格 | `tasks/signin.py`（复用 `sign_rules`） | 一条龙 `实验性日常项目` → `活动签到` | 12-24 实机取证十四日推演多格同领；**12-27 一条龙实机验收（LIVE_VERIFIED，`SIGNIN_CALIBRATED_DEFAULTS` 已并入默认配置）**：F1 直达 / 左栏滚动找页签 / 入口回退前先回主世界 / 新道具展示页与「已获得」浮层 / 回主世界；剩余：展示页→浮层→回签到页整段未在一条龙连续走、非 1080p |
 | 漫游足迹礼盒 20–100 | `tasks/roam.py`（复用 `sign_rules`） | 一条龙 `实验性日常项目` → `漫游足迹礼盒` | 12-24 实机取证 20 档及模板；**12-27 一条龙实机验收（LIVE_VERIFIED，`ROAM_CALIBRATED_DEFAULTS` 已并入默认配置）**：档位格/积分区放大 OCR 补读、格内数字归属、20 档领取与「已获得」浮层回执；剩余：40–100 跨档与更高积分读数待复核 |
-| 每日发报 | `tasks/telegraph.py` + `telegraph_rules.py` | 一条龙 `实验性日常项目` → `每日发报` | 离线测试 |
-| 同谋赠礼 | `tasks/partner_gift.py` + `partner_gift_rules.py` | 一条龙 `实验性日常项目` → `同谋赠礼` | 离线测试（12-26 补齐 8 名内置角色头像；赠礼页未实机取证） |
+| 每日发报 | `tasks/telegraph.py` + `telegraph_rules.py` | 一条龙 `实验性日常项目` → `每日发报` | 离线测试；**12-28 提权实机只读取证**：入口 = ESC 第二页（右缘翻页箭头需按住 Alt 显示光标慢点）→「发报」→ 发报页（收益预估 20000 / 待选讯息 2 条 / 4 个「＋」空栏 / 未完成版面选稿 / 阅览往期），首页色块与讯息卡合并已按实机 OCR 固化进默认值；拖拽/交付/领奖仍待实机（evidence 保持 PLANNED、默认关闭） |
+| 同谋赠礼 | `tasks/partner_gift.py` + `partner_gift_rules.py` | 一条龙 `实验性日常项目` → `同谋赠礼` | 离线测试（12-26 补齐 8 名内置角色头像）；**12-28 提权实机只读取证**：ESC「同谋」→ 侧写页「赠礼」→ 未邀请确认框「确认」→ 事务所门口（Alt+慢点「对话」；F 只开互动动作）→ 会话「赠送礼物」→ 赠礼页（今日可接受 `3/3 (+0)` / 今日可赠送 12 / 2 个礼物格：紫框猫玩偶带红心×1、金框水晶球无红心×1）；入口链路已固化，选礼物→「赠送」→回执仍待实机（evidence 保持 PLANNED、默认关闭） |
 | 自动悬赏 | `tasks/bounty.py` + `bounty_rules.py` | 一条龙 `实验性日常项目` → `自动悬赏` | 离线测试 |
 | 补活跃（峰值咖啡/绿色消耗品） | `tasks/active_boost.py` + `boost_rules.py` | 一条龙 `实验性日常项目` → `补活跃` | 离线测试 |
 | 邮件「领取全部」亮灰多状态 | `tasks/mail.py` | 内部键 `Verify Mail Button State`（默认关） | 离线测试 |
@@ -294,7 +294,7 @@ python -m venv .venv
 - 等的是 **`SilverPalaceLauncherCN.exe`**（界面进程）与 **Shipping 客户端**，
   不是 0.2s 就退的引导壳 `Launcher.exe`，也不是 `SilverPalaceClient.exe` / `SilverPalaceMonitorCN.exe`。
 - 点「开始」之前在启动器窗口上走 `ensure_capture` + `_ensure_real_input`：
-  Qt 启动器对 PostMessage 注入不响应，必须等交互实例真的换成 Pynput。
+  交互已统一为 Pynput（后台 PostMessage 抓得了帧点不了游戏/启动器），等真实输入实例就绪后再点。
 - 点完 20s 内验证生效（游戏进程出现或启动器窗口隐藏），最多 3 次；
   启动器右下角出现「更新中/下载中」时不重复点。
 - 进程起来后客户端停在标题页「CLICK TO START」（OCR 识别成 `CLICKTOSTART`），
@@ -332,13 +332,19 @@ ok-sp/
 ├── tasks/estate.py            # EstateFlowMixin + EstateDailyTask（城市地产收益，规则见 estate_rules.py）
 ├── tasks/detective_pass.py    # DetectivePassFlowMixin + DetectivePassDailyTask（侦探行令，规则见 pass_rules.py）
 ├── tasks/stamina.py           # StaminaTask（历练清体力：5 分类/周本开本 + 一条龙主从配置卡）
-├── tasks/training_dungeons.py # 历练 5 分类 21 副本清单；training_plan.py / training_flow.py 增强计划与会话
+├── tasks/training_dungeons.py # 历练 5 分类 24 副本清单；training_plan.py / training_flow.py 增强计划与会话
 ├── tasks/training_claim.py    # TrainingClaimFlowMixin（回沙漏领奖/选档/核验/退出或续战，规则见 training_rules.py）
 ├── tasks/signin.py / roam.py / stage_plan.py / dispatch.py / active_boost.py / entry_flow.py # 扩展日常与登录/月卡
 ├── tasks/coffee_flow.py / vine_flow.py / hotel.py / race.py   # 活动流程与各自 *_rules.py
 ├── tasks/quest_flow.py / clues_flow.py                        # 常驻触发任务：自动推进剧情 / 自动收集线索
-├── tasks/combat/              # 自动战斗框架（characters / chars / character / char_registry / custom_team / base_task / auto_combat / hotkeys / execute_prompt / ammo_state / flash_detector / flash_audio）
-├── tasks/vine/                # MIT 移植红藤秘弈计分/决策策略（Gloaming02/silverpalace-auto）
+├── tasks/combat/              # 自动战斗框架（characters / chars / character / char_registry / custom_team / base_task / auto_combat / hotkeys / execute_prompt / ammo_state / flash_detector / flash_audio / cynthia_dial / hud_state）
+├── tasks/nav/ + tasks/nav_task.py  # 手机副屏实时视觉导航（minimap_tracker / progress_store / auto_mark / server / lan_auth）与只读 VisualNavTask
+├── tasks/map_travel_rules.py / tasks/map_fast_travel.py   # 大地图「快速移动」判定与自动确认（拦截未解锁/禁词）
+├── tasks/foreground_guard.py  # force_foreground：常规置顶 → Alt 解锁 → AttachThreadInput → 最小化还原
+├── tasks/reward_pages.py      # RewardPageMixin：新道具展示页 /「已获得」浮层统一处理
+├── tasks/screenshot_retention.py  # 截图目录 800MB 保留兜底（挂接上游清理）
+├── tasks/detective_rules.py   # 侦探行令页签金环/回执判定（tasks/detective_pass.py 使用）
+├── tasks/vine/                # MIT 移植红藤秘弈计分/决策策略（Gloaming02/silverpalace-auto：cards / informants / advise / score / market / strategy / es_solver）
 ├── third_party/spcoffee/      # MIT 移植咖啡工坊 SIFT 识别核心（Qian0318/sp-auto-coffee）
 ├── tasks/framework/           # 借鉴机制层（evidence / journal / frame_gate / orchestrator / reward_cycle / adapters）
 ├── tasks/inspection.py        # 只读核验任务（整窗 OCR / 按模块巡检，不点击）
@@ -350,7 +356,7 @@ ok-sp/
 ├── assets/templates/          # generate_templates 生成的特征切片（运行时用）
 ├── assets/sounds/             # 红黄闪光提示音主模板（flash_yellow.wav / flash_red.wav）
 ├── ok_tasks/                  # 自定义脚本任务
-├── tools/                     # check_hygiene.py（隐私体检）/ export_diagnostics.py（诊断包）/ record_process_audio.py（音频标定）
+├── tools/                     # check_hygiene.py（隐私体检）/ export_diagnostics.py（诊断包）/ record_process_audio.py（音频标定）/ start_nav.py（视觉导航服务端）/ vine_advise.py（红藤牌桌决策 CLI）
 ├── docs/validation.md         # 实机验证单模板与当前状态
 ├── .github/workflows/test.yml # CI：离线单测 + 隐私体检
 ├── logs/ screenshots/ cache/  # 运行时产物（不提交）
@@ -522,7 +528,7 @@ ok-sp/
 | --- | --- | --- |
 | `character.py` | `src/char/BaseChar.py` | `BaseChar`、`CharType`（主C/副C/奶）、`SwitchPriority`、默认有界输出轴、普攻/重击/技能/长按技能/大招/处决/额外动作/切人 API、切换槽与 buff/freeze 计时 |
 | `char_registry.py` + `characters.py` | `src/char/CharFactory.py` | 角色注册与头像模板识别（阈值 0.70，8 个内置角色头像来自 `party_hud.png` / `party_hud_firtho.png` / `party_hud_cinderella.png`），`get_char_by_pos`，4 人齐后套自定义队伍类 |
-| `chars/`（detective/lorin/afu/cordelia/cynthia_ii/firtho/cinderella/gratia） | — | 8 个内置角色输出轴：按 `docs/silver_palace_combat_rotations.md` 整理，有界循环，E/Q 盲发带冷却、F 处决提示门控、侦探长 E 仅满能量门控、灰姑娘淬火循环（禁连按两次 Q）、库拉蒂套盾后立刻交棒 |
+| `chars/`（detective/lorin/afu/cordelia/cynthia_ii/firtho/cinderella/gratia） | — | 8 个内置角色输出轴：按 `docs/silver_palace_combat_rotations.md` 整理，有界循环，E/Q 盲发带冷却、F 处决提示门控、侦探长 E 仅满能量门控（Q 只接满能量长 E 之后 / 整窗没攒满才收尾）、灰姑娘淬火循环（禁连按两次 Q）、库拉蒂套盾后立刻交棒 |
 | `custom_team.py` | `src/char/CustomCharLoader.py`（精简版） | `configs/custom_teams/<A__B__C__D>/team.json + A/B/C/D.py`：校验、类名/继承校验、mtime+size 缓存、保存即热重载 |
 | `base_task.py` | `src/task/BaseCombatTask.py` | 角色加载、切人投票（入场/未挂 buff 辅助优先、主C buff 剩余最低、奶满槽锁 16s、辅助无入场连切上限 1）、`_perform_switch` 轮询确认、frozen-time 计时、热键（F 处决/右键走鼠标 click、长按动作键走 down→`combat_sleep` 轮询→up）、`react_to_flash()` 视觉闪光反应、`poll_flash()` 汇总视觉+声音提示音事件（共用冷却）、`[FLASH] 轮询诊断` 日志 |
 | `auto_combat.py` | `src/task/AutoCombatTask.py` | `AutoCombatTask(BaseCombatTask, TriggerTask)` 主循环：战斗检测 → 加载角色 → `perform()` 循环 → 退战/阵亡/熔断/停用重置 |

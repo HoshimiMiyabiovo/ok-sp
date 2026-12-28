@@ -120,6 +120,40 @@ class TrainingGoalRulesTest(unittest.TestCase):
         bad_ov = tg.parse_goal_overview([B("加载中", 1000, 500, 120, 30)], (1920, 1080))
         self.assertEqual(bad_ov.state, "unreadable")
 
+    def test_world_boss_and_region_goal_cards_are_non_stamina(self):
+        # 2026-12-28 实机截图「培养目标 厄什栗」三条材料：燃烧实验 / 于采集区获取 / 大世界击败「狼人」类敌人后获取
+        boxes = [
+            B("燃烧实验", 620, 420, 160, 34),
+            B("前往", 1500, 430, 80, 34),
+            B("于采集区获取", 620, 600, 180, 34),
+            B("前往", 1500, 610, 80, 34),
+            B("大世界击败「狼人」类敌人后获取", 620, 760, 420, 34),
+            B("前往", 1500, 770, 80, 34),
+        ]
+        ov = tg.parse_goal_overview(boxes, (1920, 1080))
+        self.assertEqual(ov.state, "ready")
+        self.assertEqual(len(ov.entries), 3)
+        self.assertEqual(ov.entries[0].dungeon, "燃烧实验")
+        self.assertFalse(ov.entries[0].non_stamina)
+        self.assertTrue(ov.entries[1].non_stamina)
+        self.assertEqual(ov.entries[2].category, "")
+        self.assertEqual(ov.entries[2].dungeon, "")
+        self.assertTrue(ov.entries[2].non_stamina)
+
+        chosen, reason = tg.select_goal_entry(ov, skip_non_stamina=True)
+        self.assertEqual(reason, "")
+        self.assertEqual(chosen.dungeon, "燃烧实验")
+
+        # 只剩大世界/采集途径时应跳过而不是选中后点前往卡住
+        world_only = tg.parse_goal_overview([
+            B("大世界击败「狼人」类敌人后获取", 620, 760, 420, 34),
+            B("前往", 1500, 770, 80, 34),
+        ], (1920, 1080))
+        self.assertEqual(world_only.state, "ready")
+        picked, skip_reason = tg.select_goal_entry(world_only, skip_non_stamina=True)
+        self.assertIsNone(picked)
+        self.assertIn("跳过不消耗体力", skip_reason)
+
     def test_infer_and_progress_conflict_handling(self):
         self.assertEqual(tg.infer_dungeon_from_texts(["实战锻炼"]), ("日常筹备", "实战锻炼", False))
         self.assertEqual(tg.infer_dungeon_from_texts(["潜质突破材料-电激"]), ("潜质探索", "电激实验", False))

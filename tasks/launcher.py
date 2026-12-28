@@ -39,17 +39,16 @@ from ok import BaseTask, TaskDisabledException
 from ok.util.process import execute, is_admin
 from tasks import game_env, process_guard, taptap
 from tasks.entry_flow import (
-    ENTRY_CONFIG_DESCRIPTIONS,
     ENTRY_CONFIG_LOGIN_KEY,
     ENTRY_CONFIG_MONTHLY_KEY,
-    ENTRY_DEFAULT_CONFIG,
     RESULT_COMPLETED,
     RESULT_DISABLED,
     RESULT_STOPPED,
     EntryFlowMixin,
 )
 from tasks.game_base import (
-    DEFAULT_MAIN_WORLD_FEATURES, GAME_DIALOG_HOLD_SEC, HEARTBEAT_INTERVAL, GameTaskBase,
+    DEFAULT_MAIN_WORLD_FEATURES,  # noqa: F401 —— re-export 给 tests/test_launcher.py（勿删）
+    GAME_DIALOG_HOLD_SEC, HEARTBEAT_INTERVAL, GameTaskBase,
     delegated_task_run, pynput_slow_click,
 )
 from tasks.task_ui import apply_task_ui
@@ -332,8 +331,8 @@ class LauncherTask(EntryFlowMixin, GameTaskBase):
             try:
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                 restored.append(hwnd)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log_debug(f"还原最小化窗口 hwnd={hwnd} 失败（忽略）: {exc}")
             return True
 
         try:

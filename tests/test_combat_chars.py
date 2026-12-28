@@ -501,6 +501,94 @@ class BuiltinRotationTest(unittest.TestCase):
         self.assertGreaterEqual(len(order), 2)
         self.assertEqual(order[:2], ["hold_e", "q"])
 
+    @staticmethod
+    def _make_blind_detective_task(cooldown: float = 0.05):
+        """FakeBlindCombatTask + 侦探队（走真实 Assumed Actions 盲发门控）测试夹具。"""
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "Assumed Action Cooldown": cooldown,
+            },
+            team_index=0,
+        )
+        task.chars = [
+            cls(task, index, char_name=CLASS_TEMPLATES[cls], char_type=CLASS_TYPES[cls])
+            for index, cls in enumerate(BUILTIN_CLASSES[:4])
+        ]
+        for char in task.chars:
+            char.is_current_char = char.index == 0
+        det = task.chars[0]
+        det.SKILL_CHAIN_INTERVAL = 0.02
+        det.SKILL_COOLDOWN_WAIT_CAP = 0.2
+        det.ULTIMATE_TIMEOUT = 0.02
+        det.SKILL_TIMEOUT = 0.02
+        det.HEAVY_ATTACK_DURATION = 0.02
+        det.CHARGED_SKILL_DURATION = 0.02
+        det.ATTACK_BURST = 0.02
+        det.ATTACK_INTERVAL = 0.01
+        det.perform_window = 0.8
+        return task, det
+
+    def test_detective_ultimate_waits_for_full_energy_charge(self):
+        # 2026-12-28 使用者口径（B 方案）：势能不满时不能起手先交 Q；先 E 链攒势能，
+        # 满 100 长按 E 之后再接 Q（Prydwen 轴：长按 E → Q 取消后摇）；每个窗口 Q 最多一次。
+        task, det = self._make_blind_detective_task()
+        seq: list[str] = []
+        skill_hits = {"n": 0}
+        energy_full = {"val": False}
+        orig_send = task.send_action_key
+        orig_hold = det.hold_skill
+        orig_ult = det.click_ultimate
+
+        def track_send(action, char=None):
+            res = orig_send(action, char)
+            if action == "skill" and res:
+                skill_hits["n"] += 1
+                seq.append(f"E{skill_hits['n']}")
+                if skill_hits["n"] == 3:
+                    energy_full["val"] = True
+            return res
+
+        def track_hold(*args, **kwargs):
+            seq.append("HOLD_E")
+            energy_full["val"] = False
+            return orig_hold(*args, **kwargs)
+
+        def track_ult(*args, **kwargs):
+            res = orig_ult(*args, **kwargs)
+            seq.append("Q" if res else "Q_MISS")
+            return res
+
+        task.send_action_key = track_send
+        task.is_player_energy_full = lambda: energy_full["val"]
+        det.hold_skill = track_hold
+        det.click_ultimate = track_ult
+        det.perform()
+        self.assertIn("HOLD_E", seq, f"满能量应打出强化长按 E: {seq}")
+        self.assertIn("Q", seq, f"满能量长按 E 之后应接 Q: {seq}")
+        self.assertNotEqual(seq[0], "Q", f"势能不满时不能起手先交 Q: {seq}")
+        self.assertLess(seq.index("HOLD_E"), seq.index("Q"), f"Q 应在长按 E 之后: {seq}")
+        self.assertEqual(seq.count("Q"), 1, f"每个窗口 Q 最多打出一次: {seq}")
+
+    def test_detective_ultimate_finisher_when_energy_never_full(self):
+        # 2026-12-28 使用者口径（B 方案）：整个窗口都没攒满势能（没打出强化长按 E）
+        # 才用 Q 收尾铺重力场，且只按一次。
+        task, det = self._make_blind_detective_task()
+        seq: list[str] = []
+        orig_send = task.send_action_key
+
+        def track_send(action, char=None):
+            res = orig_send(action, char)
+            if res and action in ("skill", "ultimate"):
+                seq.append(action)
+            return res
+
+        task.send_action_key = track_send
+        det.perform()
+        self.assertEqual(seq.count("ultimate"), 1, f"整窗没满能量应 Q 收尾一次: {seq}")
+        self.assertEqual(seq[-1], "ultimate", f"Q 收尾应在窗口最后: {seq}")
+
     def test_detective_short_e_chain_waits_cooldown_without_normal_attack_interrupt(self):
         # 2026-12-23 实机录像回归：E1→E2→E3 段间只能等盲发冷却，不能插普攻打断三段连招；
         # 并在连招中途能量刚满时立刻释放强化长按 E，而不是拖到第二个大招。

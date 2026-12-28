@@ -1,0 +1,22 @@
+# 2026-12-27 审计 P3-1：基础 lint 门禁（本地与 CI 同一配置，`ruff check .`）。
+# E402 是本仓库既定模式：tests/ 与 tools/ 先把仓库根插进 sys.path 再 import tasks/ok；
+# config.py 与部分 tasks 模块在导入时挂 WGC 探针、截图保留、隐私预览等补丁。
+# E501 行宽不设硬限制：中文注释与长配置键名普遍超过 88 列。
+target-version = "py312"
+extend-exclude = [
+    "third_party",  # MIT 第三方移植代码，保持上游风格，不参与门禁
+    "ok_tasks",     # ok-script 自定义脚本目录（运行时生成）
+    "temp",
+    ".temp",
+    "output",
+    "logs",
+    "cache",
+    "screenshots",
+]
+
+[lint]
+select = ["E", "F", "W"]
+ignore = [
+    "E402",
+    "E501",
+]

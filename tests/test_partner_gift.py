@@ -448,5 +448,78 @@ class PartnerGiftFlowTest(unittest.TestCase):
         self.assertNotIn("赠送", task.clicks)
 
 
+class PartnerGiftLiveEntryTest(unittest.TestCase):
+    """2026-12-28 实机路径：同谋侧写页「赠礼」→ 未邀请确认框「确认」→ 事务所门口 Alt+「对话」
+    → 会话面板「赠送礼物」→ 赠送礼物页（不送礼物）。"""
+
+    def test_uninvited_chain_reaches_gift_page(self):
+        task = FakeGiftTask({})
+        talk = B("对话", 1052, 581, 52, 35)
+        give_entry = B("赠送礼物", 1444, 584, 94, 27)
+        confirm = B("确认", 1102, 621, 58, 36)
+        tab = B("赠礼", 782, 226, 92, 34)
+        waited = []
+        cursor_clicks = []
+        dialog = [B("馨西亚二世暂未被邀请来访，是否前往事务所门口向馨西亚二世赠", 610, 500, 698, 26)]
+        page_marker = B("请选择要赠送的礼物", 1656, 979, 224, 32)
+
+        def fake_wait_text(text, timeout=None):
+            waited.append(text)
+            return {"确认": confirm, "对话": talk, "赠送礼物": give_entry}.get(text)
+
+        def fake_cursor_click(box):
+            cursor_clicks.append(box.name)
+
+        with mock.patch.object(task, "_find_boxes", side_effect=lambda text: [tab] if text == "赠礼" else []), \
+                mock.patch.object(task, "_wait_text_box", side_effect=fake_wait_text), \
+                mock.patch.object(task, "ocr", return_value=dialog), \
+                mock.patch.object(task, "cursor_click_box", side_effect=fake_cursor_click), \
+                mock.patch.object(task, "_gift_wait_any_textbox", return_value=page_marker):
+            self.assertTrue(task._gift_open_tab())
+
+        self.assertEqual(waited, ["确认", "对话", "赠送礼物"])
+        self.assertEqual(task.clicks, ["赠礼", "确认"])
+        self.assertEqual(cursor_clicks, ["对话", "赠送礼物"])
+
+    def test_no_uninvited_dialog_returns_false_without_blind_click(self):
+        task = FakeGiftTask({})
+        tab = B("赠礼", 782, 226, 92, 34)
+        with mock.patch.object(task, "_find_boxes", side_effect=lambda text: [tab] if text == "赠礼" else []), \
+                mock.patch.object(task, "_wait_text_box", return_value=None), \
+                mock.patch.object(task, "ocr", return_value=[B("馨西亚二世", 290, 296, 210, 47)]), \
+                mock.patch.object(task, "cursor_click_box") as cursor_click:
+            self.assertFalse(task._gift_open_tab())
+        self.assertEqual(task.clicks, ["赠礼"])
+        cursor_click.assert_not_called()
+
+    def test_missing_talk_prompt_fails_with_evidence(self):
+        task = FakeGiftTask({})
+        tab = B("赠礼", 782, 226, 92, 34)
+        confirm = B("确认", 1102, 621, 58, 36)
+        dialog = [B("馨西亚二世暂未被邀请来访，是否前往事务所门口向馨西亚二世赠", 610, 500, 698, 26)]
+
+        def fake_wait_text(text, timeout=None):
+            return confirm if text == "确认" else None
+
+        with mock.patch.object(task, "_find_boxes", side_effect=lambda text: [tab] if text == "赠礼" else []), \
+                mock.patch.object(task, "_wait_text_box", side_effect=fake_wait_text), \
+                mock.patch.object(task, "ocr", return_value=dialog), \
+                mock.patch.object(task, "cursor_click_box") as cursor_click:
+            with self.assertRaises(TaskDisabledException):
+                task._gift_open_tab()
+        self.assertIn("gift_talk_prompt_missing", task.shots)
+        cursor_click.assert_not_called()
+
+    def test_real_gift_page_ocr_parses_quota_and_affinity(self):
+        # 2026-12-28 实机赠送礼物页 OCR 原样（去 UID/延迟）
+        texts = [
+            "羊", "赠送礼物", "默契等级", "馨西亚二世", "2", "55/500",
+            "馨西亚二世今日可接受", "3/3 (+0)", "今日可赠送：12", "请选择要赠送的礼物",
+        ]
+        self.assertEqual(gr.parse_daily_gift_quota(texts), (3, 3))
+        self.assertFalse(gr.is_affinity_maxed(texts))
+        self.assertEqual(gr.normalize_partner_name("馨西亚二世"), "馨西亚二世")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -6,10 +6,13 @@
 「自动清理残留进程」（兼容旧「Clean Zombie Processes」）显式打开（默认关闭），避免误杀正在启动/加载的游戏。
 """
 import ctypes
+import logging
 import time
 from dataclasses import dataclass
 
 import psutil
+
+logger = logging.getLogger(__name__)
 
 ZOMBIE_CPU_DELTA_MS = 5.0
 ZOMBIE_SAMPLE_SECONDS = 1.0
@@ -60,8 +63,9 @@ def visible_window_handles(pid, require_title=False):
             _, window_pid = win32process.GetWindowThreadProcessId(hwnd)
             if window_pid == pid:
                 handles.append(hwnd)
-        except Exception:
-            pass
+        except Exception as exc:
+            # 查询失败的窗口会被漏判「有可见窗口」，可能连带误判僵尸，至少留 debug 痕迹
+            logger.debug("枚举窗口 hwnd=%s（pid=%s）失败（忽略）: %s", hwnd, pid, exc)
         return True
 
     win32gui.EnumWindows(callback, None)
@@ -102,7 +106,8 @@ def _process_name(proc):
         pass
     try:
         return proc.name() or ""
-    except Exception:
+    except Exception as exc:
+        logger.debug("读取进程 %s 名称失败（忽略）: %s", getattr(proc, "pid", "?"), exc)
         return ""
 
 
@@ -115,7 +120,8 @@ def _create_time(proc):
         pass
     try:
         return float(proc.create_time())
-    except Exception:
+    except Exception as exc:
+        logger.debug("读取进程 %s 创建时间失败（忽略）: %s", getattr(proc, "pid", "?"), exc)
         return None
 
 
@@ -123,7 +129,8 @@ def _cpu_ms(proc):
     try:
         times = proc.cpu_times()
         return float(times.user + times.system) * 1000.0
-    except Exception:
+    except Exception as exc:
+        logger.debug("读取进程 %s CPU 时间失败（忽略）: %s", getattr(proc, "pid", "?"), exc)
         return None
 
 
@@ -136,7 +143,9 @@ def detect_zombie_processes(exe_name, *, processes=None, process_iter=psutil.pro
     if processes is None:
         try:
             processes = list(process_iter(["pid", "name", "create_time"]))
-        except Exception:
+        except Exception as exc:
+            # 静默返回空列表会让上层「没发现僵尸」，失败原因必须可查
+            logger.debug("枚举系统进程失败，僵尸检测跳过: %s", exc)
             return []
     candidates = []
     current = now()

@@ -568,6 +568,19 @@
       ],
       "area": 812.0,
       "iscrowd": 0
+    },
+    {
+      "id": 36,
+      "image_id": 3,
+      "category_id": 34,
+      "bbox": [
+        1188.0,
+        973.0,
+        26.0,
+        26.0
+      ],
+      "area": 676.0,
+      "iscrowd": 0
     }
   ],
   "categories": [
@@ -734,6 +747,11 @@
     {
       "id": 33,
       "name": "cynthia_dial_e_key",
+      "supercategory": ""
+    },
+    {
+      "id": 34,
+      "name": "combat_hud_e_key",
       "supercategory": ""
     }
   ]

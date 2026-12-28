@@ -301,18 +301,24 @@ def find_forbidden_purchase_texts(texts, extra=()) -> list[str]:
 
 
 def parse_daily_gift_quota(texts) -> Optional[tuple[int, int]]:
-    """解析每日剩余赠礼次数 `(remaining, total)`；上限提示返回 `(0, 3)`。"""
+    """解析每日剩余赠礼次数 `(remaining, total)`；上限提示返回 `(0, 3)`。
+
+    2026-12-28 实机赠送礼物页同时有默契等级进度「55/500」与今日次数「3/3 (+0)」，
+    进度条（默契/好感/进度行，或分母 > 20）不能当赠礼次数。
+    """
     for raw in texts or ():
         norm = normalize_text(raw)
         if not norm:
             continue
         if "今日已达上限" in norm or "赠礼已达上限" in norm or "已达每日上限" in norm:
             return (0, 3)
+        if any(token in norm for token in ("默契", "好感", "进度")):
+            continue
         match = _QUOTA_RE.search(norm)
         if match:
             rem = int(match.group(1))
             tot = int(match.group(2))
-            if tot > 0 and 0 <= rem <= tot:
+            if 0 < tot <= 20 and 0 <= rem <= tot:
                 return (rem, tot)
     return None
 

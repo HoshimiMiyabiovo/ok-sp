@@ -6,18 +6,17 @@ ok_templates/mall_*.png 夹具。
 """
 
 import os
-import shutil
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
-import uuid
 from datetime import datetime
-from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+from tests._tmp_dirs import make_test_tmp_dir  # noqa: E402
 
 import numpy as np
 from ok import Box, TaskDisabledException
@@ -28,7 +27,6 @@ from tasks.mall import (
     CONFIRM_TEXT,
     ITEM_DETAIL_TITLE_TEXT,
     MALL_PLUS_FEATURE,
-    MALL_TARGETS,
     MALL_TITLE_TEXT,
     QUANTITY_LABEL_TEXT,
     REWARD_CLOSE_HINT,
@@ -538,7 +536,6 @@ class MallFlowTest(unittest.TestCase):
         task = FakeMall({"UI Timeout": 2}, state="thought_gravel")
         task._state_boxes = lambda: (list(PAGE_TITLE_BOXES) + list(TAB_TEXTS)
                                      + list(GRAVEL_UNIQUE_BOXES) + list(SHARED_ITEM_BOXES))
-        original_click = task.click
 
         def click_wrong_dialog(x=-1, y=-1, after_sleep=0, **kwargs):
             name = getattr(x, "name", None) or str(x)
@@ -819,9 +816,7 @@ class MallFlowTest(unittest.TestCase):
 
 class MallAutoStateTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(__file__).resolve().parent / f"tmp_mall_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-        self.tmp.mkdir(parents=True, exist_ok=True)
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = make_test_tmp_dir(self, "tmp_mall_")
         self.state_path = self.tmp / "mall-state.json"
 
     def test_current_month_key_is_local_year_month(self):
@@ -850,9 +845,7 @@ class MallMonthlyOnceTest(unittest.TestCase):
     """一条龙启动时的月度检测（MallFlowMixin._run_mall_monthly_once）。"""
 
     def setUp(self):
-        self.tmp = Path(__file__).resolve().parent / f"tmp_mall_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-        self.tmp.mkdir(parents=True, exist_ok=True)
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = make_test_tmp_dir(self, "tmp_mall_")
         self.state_path = self.tmp / "mall-state.json"
         self.month = "2026-12"
         month_patch = mock.patch("tasks.mall.current_month_key", side_effect=lambda: self.month)

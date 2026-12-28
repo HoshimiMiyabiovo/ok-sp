@@ -12,6 +12,10 @@ class Detective(BaseChar):
 
     输出轴依据 docs/silver_palace_combat_rotations.md 3.1 与视频教学（BV1BRSFzuEGq）：
     - 能量条已满时进场先长按 E「贯穿蓄力射击」（再由 Q 取消后摇，避免 Q 动画吞掉长 E）；
+    - Q「重力场」（伤害 + 约 3s 重力场 + 3s 时缓）不再无脑起手（2026-12-28 使用者口径 B）：
+      势能满 → 先长按 E 再 Q（Prydwen 轴 `长按 E → Q → E 链…`）；势能不满 → 先 E 链/重击攒势能，
+      满 100 长按 E 之后再接 Q；整个窗口都没攒满势能（没打出强化长按 E）才用 Q 收尾；
+      每个 perform 窗口 Q 最多打出一次；
     - 双核心连招（依据实机 6 格子弹读屏自动切换）：
       1. 常规/合轴主力 **3E + A**（E1 → E2 → E3 → 派生 5A 普攻补 2 弹）：E1/E2 段间严禁插普攻
          或切人打断连段；每段 E 后立刻检满能量释放长按 E；
@@ -44,9 +48,10 @@ class Detective(BaseChar):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.perform_window = self.MAIN_DPS_PERFORM_WINDOW
+        self._ultimate_done = False
 
     def _try_charged_skill(self, start: float) -> bool:
-        """能量条满时释放强化长按 E「贯穿蓄力射击」。
+        """能量条满时释放强化长按 E「贯穿蓄力射击」，出手成功后立刻接 Q（见 `_try_ultimate`）。
 
         2026-12-19 使用者口径：E 本身没有 CD，短按 E 只受子弹数量限制；强化长按 E
         不受子弹数量限制，能量条（重力势能）满就能放。因此只看 is_player_energy_full()，
@@ -56,7 +61,32 @@ class Detective(BaseChar):
         if self.time_left(start) <= 0 or not self.task.is_player_energy_full():
             return False
         self.logger.info("能量条已满：长按 E 强化射击")
-        return self.hold_skill(self.CHARGED_SKILL_DURATION, require_available=False)
+        fired = self.hold_skill(self.CHARGED_SKILL_DURATION, require_available=False)
+        if fired:
+            # 2026-12-28 使用者口径：满能量长按 E 之后再 Q（Prydwen 轴：长按 E → 用 Q 取消后摇）
+            self._try_ultimate(start)
+        return fired
+
+    def _try_ultimate(self, start: float, *, require_time_left: bool = True) -> bool:
+        """Q 终结技「重力场」：直伤 + 约 3s 重力场（最多 3 跳）+ 3s 时缓。
+
+        2026-12-28 使用者口径（B 方案，更贴攻略）：
+        - 势能满 → 先长按 E，再用 Q 取消后摇（Prydwen 轴 `长按 E → Q → E 链…`）；
+        - 势能不满 → 不先交 Q：先 E 链/重击攒势能，满 100 长按 E 之后再接 Q；
+        - 整个窗口都没攒满势能（没打出强化长按 E）才用 Q 收尾。
+        每个 perform 窗口 Q 最多打出一次（`_ultimate_done`）；`Use Ultimate` 开关仍由
+        `click_ultimate` 门控。收尾调用传 require_time_left=False（窗口最后一个动作，不再
+        受剩余预算门控，否则势能一直没满的窗口会因为 time_left<=0 把 Q 整段丢掉）。
+        """
+        if self._ultimate_done:
+            return False
+        if require_time_left and self.time_left(start) <= 0:
+            return False
+        if not self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT):
+            return False
+        self._ultimate_done = True
+        self.sleep(min(0.05, self.ATTACK_INTERVAL) if self.quickswap_enabled() else 0.1)
+        return True
 
     def _wait_skill_ready_for_chain(self, start: float) -> bool:
         """短按 E 连招段间只等盲发防连按冷却，不穿插普攻打断 E1→E2→E3。
@@ -194,13 +224,9 @@ class Detective(BaseChar):
         start = time.time()
         self.check_combat()
         quickswap = self.quickswap_enabled()
-        # 能量条（重力势能）已满：进场先打强化长按 E，再用 Q 取消后摇；
-        # 避免先按 Q 进入 ~1.8s 大招动画把紧随其后的长按 E 吞掉。
-        self._try_charged_skill(start)
-        # Q：铺重力场（持续伤害 + 时缓）；Use Ultimate 由任务配置控制
-        if self.time_left(start) > 0:
-            self.click_ultimate(time_out=self.ULTIMATE_TIMEOUT)
-            self.sleep(min(0.05, self.ATTACK_INTERVAL) if quickswap else 0.1)
+        self._ultimate_done = False
+        # 势能（重力势能）已满：进场先打强化长按 E，成功后立刻 Q 取消后摇（_try_charged_skill 内）；
+        # 势能不满不再起手交 Q：先 E 链/重击攒势能，满 100 长按 E 之后再 Q（见 _try_ultimate）。
         self._try_charged_skill(start)
         last_charged = False
         for cycle in range(self.MAX_CYCLES):
@@ -217,4 +243,7 @@ class Detective(BaseChar):
             else:
                 self.continues_normal_attack(0.15, interval=self.ATTACK_INTERVAL)
                 self._try_charged_skill(start)
+        if not self._ultimate_done:
+            # 整个窗口都没攒满势能（没打出强化长按 E）→ 用 Q 收尾铺重力场
+            self._try_ultimate(start, require_time_left=False)
         self.switch_next_char()

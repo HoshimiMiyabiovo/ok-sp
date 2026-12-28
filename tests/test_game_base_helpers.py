@@ -15,8 +15,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from ok import BaseTask, TaskDisabledException
-from tasks.game_base import ESC_MENU_MARKER_TEXTS, GameTaskBase
+from ok import BaseTask, Box, TaskDisabledException
+from ok.device.interaction import PynputInteraction
+from tasks.game_base import ESC_MENU_MARKER_TEXTS, GAME_DIALOG_HOLD_SEC, GameTaskBase
 
 
 class WaitTask(GameTaskBase):
@@ -109,6 +110,51 @@ class GuardedScrollTest(unittest.TestCase):
                 mock.patch.object(BaseTask, "scroll", return_value="sent") as base_scroll:
             self.assertEqual(task.scroll(185, 600, 6), "sent")
         base_scroll.assert_called_once_with(185, 600, 6)
+
+
+class _FakePynputInteraction(PynputInteraction):
+    """不调用父类 __init__ 的 Pynput 交互桩：只为让 isinstance 分支成立并给出绝对坐标映射。"""
+
+    def __init__(self):
+        self.capture = SimpleNamespace(get_abs_cords=lambda x, y: (x + 10, y + 20))
+
+
+class CursorClickBoxTest(unittest.TestCase):
+    def _task(self, interaction):
+        task = GameTaskBase.__new__(GameTaskBase)
+        task.config = {}
+        task._executor = SimpleNamespace(interaction=interaction)
+        task._ensure_foreground = lambda: None
+        task._authorize_input = lambda: None
+        task.send_key_down = mock.Mock()
+        task.send_key_up = mock.Mock()
+        task.click = mock.Mock(return_value="clicked")
+        return task
+
+    def test_alt_cursor_click_holds_alt_then_pynput_clicks(self):
+        task = self._task(_FakePynputInteraction())
+        with mock.patch("tasks.game_base.pynput_slow_click") as slow, \
+                mock.patch("tasks.game_base.time.sleep"):
+            result = task.cursor_click_box(Box(100, 200, 40, 20, 1.0, "talk"))
+        self.assertTrue(result)
+        task.send_key_down.assert_called_once_with("alt")
+        task.send_key_up.assert_called_once_with("alt")
+        slow.assert_called_once_with(130, 230, hold=GAME_DIALOG_HOLD_SEC)
+        task.click.assert_not_called()
+
+    def test_alt_is_released_even_if_click_raises(self):
+        task = self._task(_FakePynputInteraction())
+        with mock.patch("tasks.game_base.pynput_slow_click", side_effect=RuntimeError("boom")), \
+                mock.patch("tasks.game_base.time.sleep"):
+            with self.assertRaises(RuntimeError):
+                task.cursor_click_box(Box(100, 200, 40, 20, 1.0, "talk"))
+        task.send_key_up.assert_called_once_with("alt")
+
+    def test_non_pynput_falls_back_to_framework_click(self):
+        task = self._task(object())
+        self.assertEqual(task.cursor_click_box(Box(100, 200, 40, 20, 1.0, "talk")), "clicked")
+        task.click.assert_called_once_with(120, 210, down_time=GAME_DIALOG_HOLD_SEC, after_sleep=1)
+        task.send_key_down.assert_not_called()
 
 
 if __name__ == "__main__":

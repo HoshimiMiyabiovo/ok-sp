@@ -1,9 +1,12 @@
-"""白银之城「每日发报」子流程与任务壳（offline/planned，默认关闭，尚未实机验证）。
+"""白银之城「每日发报」子流程与任务壳（offline/planned，默认关闭，页面已实机取证）。
 
 流程（参考 MaaSilverPalace 的「每日发报：L 形拖拽 4 栏讯息并交付领奖」；
-**本仓库尚无发报页实机截图或模板，全部入口/按钮/栏位比例为可配置默认值，
-`启用每日发报` / `Run Daily Telegraph` 默认 False，关闭时不发送任何输入**）：
-1. 主世界 → ESC → 点「每日发报/发报」入口 → 等待发报页面；
+**2026-12-28 实机取证（1920x1080）**：入口不在 ESC 菜单第一页，而是主世界 ESC →
+菜单右缘翻页箭头（按住 Alt 显示光标 + Pynput 慢点，约 (1660,530)）切到第二页 → 点
+「发报」(约 (316,588)) → 发报页（收益预估 20000 / 待选讯息 / 4 个「＋」空栏 /
+未完成版面选稿 / 阅览往期）；`启用每日发报` / `Run Daily Telegraph` 默认 False，
+关闭时不发送任何输入；拖拽/交付/领奖仍未实机验证**）：
+1. 主世界 → ESC → 翻到第二页点「发报」入口 → 等待发报页面；
 2. 检测付费/购买等风险文案（命中直接中止），检测今日已发报/无讯息（跳过）；
 3. 有界循环逐栏将待拖讯息按 L 形路径（`GameTaskBase.drag_path`）拖入 4 个空栏位，
    每拖一栏重取帧核验 `verify_slot_filled`，失败按 `单栏拖拽重试次数` 重试；
@@ -23,7 +26,7 @@ from ok.util.process import is_admin
 
 from tasks import telegraph_rules
 from tasks.framework.evidence import EvidenceLevel
-from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES, GameTaskBase, build_l_drag_waypoints
+from tasks.game_base import GameTaskBase, build_l_drag_waypoints
 from tasks.mail import ESC_MENU_MARKER_TEXTS
 from tasks.task_ui import apply_task_ui
 from tasks.ui_config import (
@@ -41,6 +44,10 @@ DEFAULT_RECEIPT_TIMEOUT = 8.0
 DEFAULT_OVERLAY_TIMEOUT = 5.0
 DEFAULT_DRAG_RETRIES = 2
 DEFAULT_MAX_TOTAL_DRAGS = 12
+# 2026-12-28 实机 1920x1080：ESC 菜单右缘翻页箭头中心 (1660,530)；入口「发报」在第二页。
+ESC_MENU_NEXT_PAGE_RATIO = (0.8646, 0.4907)
+ESC_MENU_NEXT_PAGE_WIDTH = 0.030
+ESC_MENU_NEXT_PAGE_HEIGHT = 0.050
 
 TELEGRAPH_UI_DEFAULT_CONFIG = {
     "启用每日发报": False,
@@ -177,18 +184,34 @@ class TelegraphFlowMixin:
             "telegraph_esc_menu_failed",
         )
 
+    def _telegraph_menu_next_page_box(self):
+        cx, cy = ESC_MENU_NEXT_PAGE_RATIO
+        w, h = ESC_MENU_NEXT_PAGE_WIDTH, ESC_MENU_NEXT_PAGE_HEIGHT
+        return self.box_of_screen(
+            cx - w / 2.0, cy - h / 2.0, width=w, height=h, name="esc_menu_next_page")
+
+    def _telegraph_find_entry_box(self, entry_texts):
+        for entry_text in entry_texts:
+            hits = self._find_boxes_containing(entry_text)
+            if hits:
+                return hits[0]
+        return None
+
     def _telegraph_open_page(self):
         labels = self._telegraph_labels()
         self._telegraph_open_esc_menu()
-        entry_box = None
-        for entry_text in labels.entry_texts:
-            hits = self._find_boxes_containing(entry_text)
-            if hits:
-                entry_box = hits[0]
-                break
+        entry_box = self._telegraph_find_entry_box(labels.entry_texts)
+        if entry_box is None:
+            # 2026-12-28 实机：ESC 第一页没有「发报」，要按住 Alt 点右缘箭头翻到第二页
+            self.log_info("每日发报：ESC 菜单第一页无入口，按住 Alt 点右缘翻页箭头切到第二页")
+            self._foreground_frame()
+            self.cursor_click_box(self._telegraph_menu_next_page_box())
+            self._safe_sleep(0.8)
+            self._foreground_frame()
+            entry_box = self._telegraph_find_entry_box(labels.entry_texts)
         if entry_box is None:
             self._fail_with_evidence(
-                f"每日发报：ESC 菜单中未识别到入口（{'/'.join(labels.entry_texts)}）",
+                f"每日发报：ESC 菜单两页均未识别到入口（{'/'.join(labels.entry_texts)}）",
                 "telegraph_entry_missing",
             )
         self.log_info(f"每日发报：点击入口「{getattr(entry_box, 'name', '')}」: {entry_box}")

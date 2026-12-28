@@ -25,7 +25,6 @@ from tasks.framework.evidence import (
 from tasks.framework.frame_gate import FrameGate, StaleFrameError
 from tasks.framework.journal import ActionJournal, PendingOperationError
 from tasks.framework.orchestrator import DailyOrchestrator
-from tasks.framework.reward_cycle import Snapshot, Target
 from tasks.sign_rules import (
     DONE, READY, WAIT, RoamView, SignView, roam_decision, roam_verified, sign_decision, sign_verified,
 )

@@ -5,7 +5,7 @@
 显式标注为实机验证过的等级，PLANNED/BLOCKED 一律禁止自动输入。
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 
 

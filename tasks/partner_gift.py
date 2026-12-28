@@ -1,9 +1,15 @@
-"""白银之城「同谋赠礼 / 每日送礼」子流程与任务壳（offline/planned，默认关闭，尚未实机验证）。
+"""白银之城「同谋赠礼 / 每日送礼」子流程与任务壳（offline/planned，默认关闭，入口链路已实机取证）。
 
 流程（参考 ok-spa / Xicheng-Z/ok-sp / MaaSilverPalace：识别角色名、多时装头像、红心喜爱与金/紫品质条；
-**本仓库尚无同谋赠礼页实机截图与专用多时装模板，严禁点击购买/商行/交易行/古董币等付费入口，
-`启用同谋赠礼` / `Run Partner Gift` 默认 False，关闭时不发送任何输入**）：
-1. 主世界 → ESC → 进入「同谋」页；
+**2026-12-28 实机取证（1920x1080）**：ESC 菜单「同谋」→ 角色侧写页（馨西亚二世；右上默契等级 2
+55/500；偏左「赠礼」按钮）→ 点「赠礼」弹「提示：…暂未被邀请来访，是否前往事务所门口向…赠送
+礼物？取消/确认」→ 点「确认」→ 加载到事务所门口 → **按住 Alt 显示光标 + Pynput 慢点**
+「对话」提示（OCR 框约 (1052,581,52,35)）→ 会话面板出现「赠送礼物」/「离开」→ 点「赠送礼物」
+→ 赠送礼物页（左上标题「赠送礼物」、右上默契等级/55/500、右下「…今日可接受 3/3 (+0)」「今日可
+赠送：12」、底部「请选择要赠送的礼物」、左下仅 2 个礼物格：紫色猫玩偶带红心×1、金色水晶球无红
+心×1）。礼物格选择→「赠送」按钮→回执仍未实机验证，未校准前不猜不点；严禁点击购买/商行/交易
+行/古董币等付费入口，`启用同谋赠礼` / `Run Partner Gift` 默认 False，关闭时不发送任何输入**）：
+1. 主世界 → ESC → 进入「同谋」页 → 「赠礼」→ 确认前往事务所门口 → Alt+点「对话」→「赠送礼物」；
 2. 逐个处理配置的目标角色（或可见角色，上限 `单次最多处理角色数`）：
    - 结合多时装头像模板（`filter_available_portrait_specs` 过滤已导出模板）与 OCR 角色名交叉判定身份，
      冲突或无法确认身份时中止不误送（fail-closed）；
@@ -47,6 +53,16 @@ GIFT_TAB_TEXTS = ("赠礼", "送礼", "礼物", "喜好")
 GIFT_GIVE_BUTTON_TEXTS = ("赠送", "赠礼", "送礼", "确认赠送")
 GIFT_RECEIPT_TEXTS = ("好感提升", "亲密提升", "赠礼成功", "已获得")
 GIFT_DISMISS_TEXT = "点击空白区域关闭"
+# 2026-12-28 实机取证（1920x1080）：未邀请来访时的确认框 / 事务所门口提示 / 会话面板 / 赠礼页
+GIFT_CONFIRM_BUTTON_TEXT = "确认"
+GIFT_UNINVITED_DIALOG_MARKER = "暂未被邀请来访"
+GIFT_TALK_PROMPT_TEXT = "对话"
+GIFT_GIVE_ENTRY_TEXT = "赠送礼物"
+GIFT_PAGE_MARKER_TEXTS = ("请选择要赠送的礼物", "今日可赠送", "今日可接受")
+GIFT_CONFIRM_WAIT_SEC = 3.0
+GIFT_SCENE_TALK_WAIT_SEC = 30.0
+GIFT_PANEL_WAIT_SEC = 12.0
+GIFT_PAGE_WAIT_SEC = 15.0
 
 GIFT_UI_DEFAULT_CONFIG = {
     "启用同谋赠礼": False,
@@ -207,21 +223,85 @@ class PartnerGiftFlowMixin:
 
     # ---------------- 礼物扫描与赠礼核验 ----------------
 
+    def _gift_wait_any_textbox(self, texts, timeout):
+        """轮询等待任一包含匹配的 OCR 框出现（找不到返回 None，由调用方失败取证）。"""
+        deadline = time.time() + max(1.0, timeout)
+        while True:
+            self._foreground_frame()
+            for text in texts:
+                try:
+                    hits = self._find_boxes_containing(text)
+                except Exception:
+                    hits = []
+                if hits:
+                    return hits[0]
+            if time.time() >= deadline:
+                return None
+            self._safe_sleep(0.5)
+
     def _gift_open_tab(self):
+        """从同谋侧写页走到「赠送礼物」页并确认到达（2026-12-28 实机路径）。
+
+        路径：点「赠礼」→ 未邀请确认框「确认」→ 等加载到事务所门口 → 按住 Alt 点「对话」
+        提示 → 会话面板点「赠送礼物」→ 等「请选择要赠送的礼物/今日可赠送/今日可接受」。
+        任何一步没出现预期文案都 fail-closed 返回 False（不猜路径、不盲点）。
+        """
         self._foreground_frame()
+        tab_box = None
         for tab in GIFT_TAB_TEXTS:
             hits = self._find_boxes(tab)
             if hits:
-                self._ensure_foreground()
-                self.click(hits[0], after_sleep=1.0)
-                self._foreground_frame()
-                return True
-        return False
+                tab_box = hits[0]
+                break
+        if tab_box is None:
+            self.log_info("同谋赠礼：当前页未识别到「赠礼」入口，跳过")
+            return False
+        self._ensure_foreground()
+        self.click(tab_box, after_sleep=1.5)
+
+        confirm = self._wait_text_box(GIFT_CONFIRM_BUTTON_TEXT, timeout=GIFT_CONFIRM_WAIT_SEC)
+        self._foreground_frame()
+        dialog_texts = [
+            gift_rules.normalize_text(str(getattr(b, "name", "") or ""))
+            for b in (self.ocr(log=False) or [])
+        ]
+        if confirm is None or not any(GIFT_UNINVITED_DIALOG_MARKER in t for t in dialog_texts):
+            # 已邀请来访 / 直接进入事务所内时没有这个确认框，该分支未实机验证，不猜
+            self.log_info("同谋赠礼：点「赠礼」后未出现未邀请确认框（可能已邀请或页面不同），跳过")
+            return False
+        self.log_info("同谋赠礼：确认前往事务所门口赠送礼物")
+        self._ensure_foreground()
+        self.click(confirm, after_sleep=2.0)
+
+        talk_box = self._wait_text_box(GIFT_TALK_PROMPT_TEXT, timeout=GIFT_SCENE_TALK_WAIT_SEC)
+        if talk_box is None:
+            self._fail_with_evidence(
+                "同谋赠礼：确认前往后未识别到事务所门口的「对话」提示",
+                "gift_talk_prompt_missing",
+            )
+        self.log_info("同谋赠礼：按住 Alt 显示光标点击事务所门口「对话」提示")
+        self.cursor_click_box(talk_box)
+
+        entry_box = self._wait_text_box(GIFT_GIVE_ENTRY_TEXT, timeout=GIFT_PANEL_WAIT_SEC)
+        if entry_box is None:
+            self._fail_with_evidence(
+                "同谋赠礼：点击「对话」后未识别到会话面板「赠送礼物」",
+                "gift_give_entry_missing",
+            )
+        self.log_info("同谋赠礼：点击会话面板「赠送礼物」")
+        self.cursor_click_box(entry_box)
+
+        if self._gift_wait_any_textbox(GIFT_PAGE_MARKER_TEXTS, timeout=GIFT_PAGE_WAIT_SEC) is None:
+            self._fail_with_evidence(
+                "同谋赠礼：点击「赠送礼物」后未确认进入赠送礼物页",
+                "gift_page_failed",
+            )
+        self.log_info("同谋赠礼：已进入赠送礼物页")
+        return True
 
     def _gift_scan_candidates(self, frame, ocr_boxes):
         """从当前礼物页提取候选格子（支持配置网格框或基于 OCR 数量框构造）。"""
         grid_boxes = (getattr(self, "config", None) or {}).get("Gift Slot Boxes") or ()
-        texts = [str(getattr(b, "name", "") or "").strip() for b in (ocr_boxes or ())]
         candidates = []
         if grid_boxes:
             for idx, box in enumerate(grid_boxes):
@@ -443,7 +523,9 @@ class PartnerGiftFlowMixin:
                     continue
                 self._ensure_foreground()
                 self.click(hits[0], after_sleep=1.0)
-                self._gift_open_tab()
+                if not self._gift_open_tab():
+                    notes.append(f"{name}(未进入赠礼页)")
+                    continue
                 sent, note = self._gift_process_current_partner(name, expected_target=name)
                 total_given += sent
                 notes.append(f"{name}({note})")
@@ -457,7 +539,9 @@ class PartnerGiftFlowMixin:
                 self.log_info(f"同谋赠礼：{reason}，跳过")
                 self._gift_leave_to_main_world()
                 return "未识别到角色，跳过"
-            self._gift_open_tab()
+            if not self._gift_open_tab():
+                self._gift_leave_to_main_world()
+                return "未进入赠礼页，跳过"
             sent, note = self._gift_process_current_partner(partner_name)
             total_given += sent
             notes.append(f"{partner_name}({note})")

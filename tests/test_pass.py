@@ -1,4 +1,4 @@
-﻿"""侦探行令收取（DetectivePassDailyTask / DetectivePassFlowMixin）的离线测试。
+"""侦探行令收取（DetectivePassDailyTask / DetectivePassFlowMixin）的离线测试。
 
 不连真实窗口：像素判定用脱敏夹具 ok_templates/pass_tabs_chron.png / pass_tabs_track.png
 （2026-12-19 使用者 1919x1079 实机截图的顶部页签条裁剪，只含标题与页签图标），
@@ -27,7 +27,7 @@ from tasks import pass_rules
 from tasks.framework.journal import PendingOperationError
 from tasks.detective_pass import (
     CHRON_TAB_TEXTS, PASS_CLAIM_TEXT, PASS_ENTRY_TEXT, PASS_NOTICE_TEXTS, PASS_PAGE_MARKERS,
-    PASS_PAGE_ANCHOR_TEXT, PASS_REWARD_CLOSE_HINT,
+    PASS_REWARD_CLOSE_HINT,
     PASS_REWARD_TEXT, PASS_TAB_BOX_SIZE, DetectivePassDailyTask, DetectivePassFlowMixin,
 )
 

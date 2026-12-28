@@ -24,6 +24,9 @@ GOAL_TAB_TEXT = "培养目标"
 GOAL_EMPTY_TEXTS = ("当前暂无培养目标", "暂无培养目标")
 GOAL_COMPLETED_TEXTS = ("已达成", "已完成", "已满足", "已集齐")
 GOAL_GO_TEXT = "前往"
+# 不消耗体力的获取途径关键词（条目文本未命中副本地名/分类名时才用）：
+# 「采集」覆盖「于采集区获取」类文案；「大世界」「击败」覆盖 2026-12-28 实机截图
+# 「培养目标 厄什栗」第三条「大世界击败「狼人」类敌人后获取」。
 NON_STAMINA_KEYWORDS = (
     "商店",
     "商城",
@@ -36,6 +39,8 @@ NON_STAMINA_KEYWORDS = (
     "签到",
     "委托",
     "采集",
+    "大世界",
+    "击败",
 )
 
 GOAL_SCOPE_ALL = "all"
@@ -89,7 +94,7 @@ TRAINING_GOAL_CONFIG_DESCRIPTION = {
         "培养目标材料范围：all=全部材料 / skip_weekly=跳过周本 / 或 5 个历练分类名之一"
     ),
     CONFIG_GOAL_SKIP_NON_STAMINA: (
-        "培养目标筛选时是否自动跳过商店/合成/探索/委托等不消耗体力的获取途径（默认 True）"
+        "培养目标筛选时是否自动跳过商店/合成/探索/委托/采集/大世界击败等不消耗体力的获取途径（默认 True）"
     ),
     CONFIG_GOAL_EMPTY_TEXTS: "培养目标为空时的提示文案（逗号分隔）",
     CONFIG_GOAL_COMPLETED_TEXTS: "培养目标单条或总览已达成/已完成状态文案（逗号分隔）",

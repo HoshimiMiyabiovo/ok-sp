@@ -119,19 +119,63 @@ class DragPrimitiveTest(unittest.TestCase):
 
 class TelegraphRulesTest(unittest.TestCase):
     def _sample_boxes(self, filled=0, msg_count=4, extra=()):
-        # 1920x1080 下默认 4 栏中心 y 约 308, 470, 632, 794, x 约 556
-        boxes = [B("每日发报", 180, 80, 160, 40)]
-        col_ys = [280, 445, 605, 765]
-        for idx, y in enumerate(col_ys):
+        # 2026-12-28 实机校准：1920x1080「发报」页 4 个「＋」空栏位 + 右侧待选讯息卡片列
+        boxes = [
+            B("发报", 100, 46, 64, 35),
+            B("收益预估", 32, 131, 106, 28),
+            B("待选讯息", 1453, 47, 132, 53),
+        ]
+        slot_centers = [(870, 335), (1065, 620), (686, 750), (1063, 885)]
+        for idx, (cx, cy) in enumerate(slot_centers):
             if idx < filled:
-                boxes.append(B(f"已填入讯息{idx + 1}", 300, y, 220, 36))
+                boxes.append(B(f"已填入讯息{idx + 1}", cx - 120, cy - 20, 240, 40))
             else:
-                boxes.append(B("空栏位", 300, y, 120, 36))
+                boxes.append(B("十", cx - 18, cy - 17, 36, 34))
         for i in range(msg_count):
-            boxes.append(B(f"港口见闻{i + 1}", 1300, 240 + i * 110, 220, 40))
-        boxes.append(B("交付", 620, 940, 140, 48))
+            base_y = 165 + i * 171
+            boxes.append(B(f"港口见闻{i + 1}", 1486, base_y, 204, 32))
+            boxes.append(B("摘要文字一行", 1490, base_y + 49, 348, 26))
         boxes.extend(extra)
         return boxes
+
+    def test_live_20261228_publish_page_and_esc_menu_page2(self):
+        # 2026-12-28 实机 1920x1080 OCR 原样（只去掉 UID/延迟/时间）
+        live_publish = [
+            ("发报", 100, 46, 64, 35), ("PESKSET", 534, 107, 36, 14), ("收益预估", 32, 131, 106, 28),
+            ("20000", 54, 226, 78, 34), ("待选讯息", 1453, 47, 132, 53),
+            ("皇家银行盜窃案告破", 1486, 165, 204, 32),
+            ("轰动全城的皇家银行盗窃案终于迎来了惊人", 1490, 214, 348, 26),
+            ("定论。经警方与侦探某甲的深入调查，真相", 1492, 238, 356, 26),
+            ("十", 852, 314, 36, 35), ("YOSH CA", 836, 351, 66, 20),
+            ("联合时械厂惨案真相", 1484, 336, 204, 31),
+            ("联合时械厂惨案真相：揭开白银城人体走私", 1490, 385, 350, 26),
+            ("黑幕！…", 1492, 409, 78, 28),
+            ("十", 1044, 600, 36, 35), ("YCSA CA", 1032, 641, 62, 14),
+            ("十", 677, 730, 18, 43), ("YCS A", 656, 774, 62, 14),
+            ("YOS HA", 1031, 911, 62, 27), ("十", 1046, 879, 34, 34),
+            ("日阅览往期", 74, 951, 130, 34), ("未完成版面选稿", 1480, 971, 210, 40),
+        ]
+        publish_boxes = [Box(x, y, w, h, 1.0, t) for t, x, y, w, h in live_publish]
+        view = tr.parse_telegraph_view(publish_boxes, (1920, 1080))
+        self.assertTrue(view.on_page)
+        self.assertEqual([c.status for c in view.columns], ["empty"] * 4)
+        self.assertEqual([m.text for m in view.messages], ["皇家银行盜窃案告破", "联合时械厂惨案真相"])
+        self.assertIsNone(view.deliver_box, "页面标题「发报」不能当交付按钮")
+        status, _, reason = tr.select_next_drag_pair(view)
+        self.assertEqual(status, "insufficient_messages")
+        self.assertIn("剩余讯息 2 条", reason)
+
+        # ESC 菜单第二页也有「发报」入口字样，但页面判据必须为 False（否则未进页就误判）
+        live_menu2 = [
+            ("合成", 316, 471, 42, 23), ("悬赏缉录", 410, 471, 76, 21), ("侦探联盟", 516, 467, 82, 27),
+            ("城区探索", 630, 471, 78, 21), ("切换马匹", 740, 471, 78, 21), ("雀鸟邮件", 1096, 471, 78, 21),
+            ("教程百科", 1206, 471, 76, 21), ("记忆宫殿", 1316, 471, 78, 21), ("成就", 1446, 469, 42, 23),
+            ("资讯", 1552, 467, 50, 29), ("发报", 316, 588, 42, 23), ("脱离卡死", 1516, 655, 100, 34),
+        ]
+        menu_boxes = [Box(x, y, w, h, 1.0, t) for t, x, y, w, h in live_menu2]
+        menu_view = tr.parse_telegraph_view(menu_boxes, (1920, 1080))
+        self.assertFalse(menu_view.on_page)
+        self.assertIsNone(menu_view.deliver_box)
 
     def test_parse_and_select_drag_pair_all_states(self):
         # 正常拖拽
@@ -342,6 +386,32 @@ class TelegraphFlowTest(unittest.TestCase):
                 task_unv._run_daily_telegraph()
         self.assertTrue(task_unv._claim_journal_override.pending)
         self.assertIn("telegraph_deliver_unverified", task_unv.shots)
+
+    def test_open_page_flips_to_esc_menu_page2_with_alt_cursor_click(self):
+        task = FakeTelegraphTask({})
+        on_page = self._make_view(0, 2)
+        calls = []
+
+        def fake_click_menu():
+            calls.append("esc_menu")
+
+        def fake_cursor_click(box):
+            calls.append(("cursor_click", box))
+
+        with mock.patch.object(task, "_telegraph_open_esc_menu", side_effect=fake_click_menu), \
+                mock.patch.object(task, "_find_boxes_containing",
+                                  side_effect=[[], [], [], [], [], [B("发报", 316, 588, 42, 23)]]), \
+                mock.patch.object(task, "cursor_click_box", side_effect=fake_cursor_click), \
+                mock.patch.object(task, "_telegraph_read_view", return_value=on_page):
+            view = task._telegraph_open_page()
+        self.assertTrue(view.on_page)
+        self.assertEqual(calls[0], "esc_menu")
+        self.assertEqual(calls[1][0], "cursor_click")
+        self.assertEqual(getattr(calls[1][1], "name", ""), "esc_menu_next_page")
+        self.assertEqual(task.clicks, ["发报"])
+        # 翻页箭头中心按 1920x1080 实机 (1660,530) 取比例
+        self.assertAlmostEqual(calls[1][1].x + calls[1][1].width / 2, 1660, delta=3)
+        self.assertAlmostEqual(calls[1][1].y + calls[1][1].height / 2, 530, delta=3)
 
     def test_insufficient_messages_and_task_defaults(self):
         task = FakeTelegraphTask({"Run Daily Telegraph": True, "Telegraph Skip Insufficient": True})

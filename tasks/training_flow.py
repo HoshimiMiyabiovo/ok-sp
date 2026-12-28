@@ -149,8 +149,14 @@ class TrainingFlowMixin:
                 if callable(handle) and handle(run_index):
                     return "revived"
             if self._is_main_world():
+                # 回主世界后 _dungeon_progress 缓存可能停留在 run_combat_round 阻塞前的旧值
+                # （如 32 秒前的 7/10、02:03），这里刷新一次当前帧；若主城 HUD 无副本进度条，
+                # 日志明确标注「最后读到的副本进度」避免被误读成实时进度。
+                update = getattr(self, "_update_dungeon_progress", None)
+                if callable(update):
+                    update()
                 self.log_info(
-                    "第 %d 轮副本结束，已回到主世界（%s）"
+                    "第 %d 轮副本结束，已回到主世界（最后读到的副本进度：%s）"
                     % (run_index, self._training_progress_text()))
                 return "cleared"
             if weekly:
@@ -160,7 +166,7 @@ class TrainingFlowMixin:
                     return "complete"
             if time.time() >= deadline:
                 self._fail_with_evidence(
-                    "第 %d 轮副本超过 %ds 仍未回到主世界且未识别到失败/完成页（%s）"
+                    "第 %d 轮副本超过 %ds 仍未回到主世界且未识别到失败/完成页（最后读到的副本进度：%s）"
                     % (run_index, timeout, self._training_progress_text()),
                     "training_dungeon_timeout")
             update = getattr(self, "_update_dungeon_progress", None)
@@ -689,7 +695,7 @@ class TrainingFlowMixin:
                                     ledger["dungeon"] = switched
                             else:
                                 self._open_dungeon_entry()
-                    except LockedWaypointError as exc:
+                    except LockedWaypointError:
                         if is_queue_mode:
                             self.log_info(
                                 "队列模式：副本 %s/%s 传送点未解锁，跳过该项并继续下一项"

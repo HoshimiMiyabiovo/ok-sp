@@ -14,7 +14,7 @@
 
 import re
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Iterable, Optional, Tuple
 
 # 关卡与难度（任务要求可配置项；配置留空 = 沿用游戏当前选择）
 LEVELS = ("辉煌岁月", "窃语与秘辛", "摩登时代")

@@ -20,9 +20,6 @@ from tasks.estate import (
     ESTATE_BALANCE_COLUMNS,
     ESTATE_BALANCE_ROWS,
     ESTATE_ENTRY_TEXT,
-    ESTATE_READY_TEXTS,
-    ESTATE_STATUS_REGION,
-    EstateDailyTask,
     EstateFlowMixin,
 )
 from tasks.estate_rules import EstateView

@@ -71,7 +71,7 @@ from ok.test.TaskTestCase import TaskTestCase
 from config import config
 from tasks import training_rules
 from tasks.combat.auto_combat import AutoCombatTask
-from tasks.combat.base_task import BaseCombatTask, DEFAULT_COMBAT_FEATURE_NAMES
+from tasks.combat.base_task import COMBAT_HUD_E_KEY_FEATURE, DEFAULT_COMBAT_FEATURE_NAMES
 from tasks.combat.character import CharType
 from tasks.launcher import LauncherTask
 from tasks.estate import EstateDailyTask
@@ -281,6 +281,18 @@ MALL_REWARD_HINT_RECT = (864, 974, 1053, 1003)
 EXECUTE_PROMPT_FIXTURE = Path(ROOT) / "ok_templates" / "combat_execute_prompt.png"
 EXECUTE_PROMPT_FEATURE = "combat_execute_prompt"
 EXECUTE_PROMPT_RECT = (929, 604, 29, 29)
+# 2026-12-28 实机：上面 4 个视频取证入战特征在实机战斗里会随切人/掉血/弹药/能量状态变化整段失效，
+# 新增实机常驻的 E 键帽模板 combat_hud_e_key（源图 combat_hud_full_ammo.png，bbox (1188,973,26,26)）。
+# 6 张实机战斗帧（满弹/满能量/半能量/副本/力竭/处决提示）原始匹配 0.953~1.000，
+# 脱战/主世界/ESC 菜单/待办/交互提示帧全部不命中。
+LIVE_COMBAT_HUD_FIXTURES = (
+    FULL_AMMO_HUD_FIXTURE,
+    ENERGY_FULL_HUD_FIXTURE,
+    ENERGY_PARTIAL_HUD_FIXTURE,
+    TRAINING_COMBAT_FIXTURE,
+    PARTY_EXHAUSTED_FIXTURE,
+    EXECUTE_PROMPT_FIXTURE,
+)
 # 公测视频里两帧独立正样本（1920x1080，原本只用于闪光负样本）：(夹具, 处决键帽左上角)
 EXECUTE_PROMPT_VIDEO_POSITIVES = (
     (Path(ROOT) / "ok_templates" / "combat_flash_fire_negative_n8_10606.jpg", (771, 693)),
@@ -1253,6 +1265,17 @@ class LauncherHomePageTest(TaskTestCase):
                 self.assertGreaterEqual(box.confidence, 0.80)
         self.assertTrue(task.in_combat())
 
+    def test_live_combat_hud_fixtures_are_in_combat(self):
+        """实机战斗 HUD 切人/掉血/满弹/满能量/力竭/处决提示状态都必须判战斗中（2026-12-28 停手回归）。"""
+        for fixture in LIVE_COMBAT_HUD_FIXTURES:
+            self.set_image(str(fixture))
+            task = self._auto_combat_task()
+            with self.subTest(fixture=fixture.name):
+                box = task.find_one(COMBAT_HUD_E_KEY_FEATURE, threshold=0.70)
+                self.assertIsNotNone(box, f"实机战斗帧应命中 E 键帽特征: {fixture.name}")
+                self.assertGreaterEqual(box.confidence, 0.90)
+                self.assertTrue(task.in_combat(), f"实机战斗帧应判定入战: {fixture.name}")
+
     def test_combat_evidence_frames_are_in_combat(self):
         # 四个红黄闪光帧与蓝光圈帧都是战斗态（玩家血条/菱形/E 图标任一命中即入战）
         for fixture in COMBAT_POSITIVE_FIXTURES:
@@ -1270,6 +1293,18 @@ class LauncherHomePageTest(TaskTestCase):
                 with self.subTest(fixture=fixture.name, feature=name):
                     self.assertIsNone(task.find_one(name, threshold=0.70))
             with self.subTest(fixture=fixture.name):
+                self.assertFalse(task.in_combat())
+
+    def test_combat_e_key_absent_on_non_combat_pages(self):
+        # E 键帽只在战斗 HUD 出现：ESC 菜单/待办/历练交互提示/沙漏领奖提示都不能判入战
+        for fixture in (
+            COMBAT_OUT_OF_COMBAT_FIXTURE, MAIN_WORLD_FIXTURE, ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE,
+            TRAINING_OPEN_PROMPT_FIXTURE, TRAINING_CLAIM_PROMPT_FIXTURE,
+        ):
+            self.set_image(str(fixture))
+            task = self._auto_combat_task()
+            with self.subTest(fixture=fixture.name):
+                self.assertIsNone(task.find_one(COMBAT_HUD_E_KEY_FEATURE, threshold=0.70))
                 self.assertFalse(task.in_combat())
 
     def test_combat_fixtures_have_uid_redacted(self):

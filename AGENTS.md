@@ -45,20 +45,27 @@
 
 ## 窗口交互与抓帧
 
-- 启动/设备准备阶段必须保持 `PostMessage`：后台也能抓帧，无窗口冷启动时框架取首帧不会死等前台。
-  `config.py` 顶层 `windows.interaction` 只列 `["PostMessage"]`，并在导入时把
-  `configs/devices.json` 里记住的 `Pynput` 重置回 `PostMessage`（框架 `set_interaction`
-  在配置值已相同时会跳过切换）。
-- 游戏内/启动器点击必须用 `Pynput` 真实输入，且窗口必须前台：后台时 `should_capture()` 为 False，
+- **统一 Pynput（2026-12-28 用户决策）**：后台 `PostMessage` 抓得了帧却点不了游戏 UI / Qt 启动器，
+  两套口径还让面板显示（待机 PostMessage）跟实际动作（运行 Pynput）看起来不一致。现在
+  `config.py` 顶层 `windows.interaction` 只列 `["Pynput"]`，并在导入时把 `configs/devices.json`
+  里记住的旧 `PostMessage` 重置回 `Pynput`（框架 `set_interaction` 在配置值已相同时会跳过切换）。
+  启动/待机/运行全程真实输入，不再静默切后端。
+- **统一 Pynput 的前提补丁** `tasks/executor_sleep_compat.py`（`config.py` 导入时安装）：上游
+  `TaskExecutor.sleep` 在 `interaction is None` 或 `should_capture()` 为 False 时只 0.1s 空转
+  不计时，`next_frame(time_out=...)` 的超时永不生效（无窗口冷启动/非前台会永久阻塞，2026-12-25
+  实机卡 26 分钟）。补丁保留显式暂停的无限等待，但非前台/无交互时按 deadline 返回；不要删或绕过。
+- 游戏内/启动器点击走 `Pynput` 真实输入，且窗口必须前台：后台时 `should_capture()` 为 False，
   既不抓帧也不点击。`ensure_capture` 的 `windows.interaction` 只能传字符串，传列表会把列表写进
   `win_interaction_class`，后续 `isinstance` 直接崩。
-- **点「开始」前必须等交互实例真的换成 Pynput**（`_ensure_real_input`）：`set_interaction` 只换
-  「待用类」，真正干活的实例由 RefreshAdb 线程异步替换；抢在切换前点击会走 PostMessage，
-  Qt 启动器完全不响应。
+- **点「开始」前必须等交互实例真的就绪**（`_ensure_real_input`）：`set_interaction` 只换
+  「待用类」，真正干活的实例由 RefreshAdb 线程异步替换；不等就绪就点击会没有可用真实输入
+  （旧版会退回 PostMessage，Qt 启动器完全不响应）。实例未换好时它用「先置 PostMessage 再
+  set_interaction(Pynput)」逼框架重建实例，最终 `devices.json` 仍落回 Pynput。
 - **点完必须验证生效**：20s 内游戏进程出现、或启动器窗口自己隐藏才算点进去；没有就重点，
   最多 3 次；启动器正在更新（右下「更新中/下载中」）时不许重复点。
-- **进程级等待不能用 `self.sleep`**：Pynput 下窗口不存在时 `TaskExecutor.sleep` 只在前台计时，
-  会永久阻塞。`launcher.py` 统一用 `_safe_sleep`（`executor.check_enabled()` + `time.sleep`），
+- **进程级等待不能用 `self.sleep`**：Pynput 下窗口不存在时框架 `TaskExecutor.sleep` 只在
+  可抓帧时计时（`executor_sleep_compat` 补丁后虽会超时返回，但等待语义仍不可靠）。
+  `launcher.py` 统一用 `_safe_sleep`（`executor.check_enabled()` + `time.sleep`），
   并覆盖了 `BaseTask.sleep`，让 `click(..., after_sleep=)` 也走同一实现。
 - **启动器隐藏窗口占前排坑（2026-12-25 实机，卡死 26 分钟）**：启动器点「开始游戏」后把自身
   Qt 主窗口隐藏（`IsWindowVisible=False`），但 Windows 的 `GetForegroundWindow()` 仍停在那个
@@ -71,7 +78,9 @@
   最小化还原；`GameTaskBase._ensure_foreground()` 用它重试到 `FOREGROUND_SWITCH_TIMEOUT=10s`，
   超时走 `_abort_foreground`（有缓存帧才失败取证，无缓存帧直接抛错——否则取证会走
   `self.frame` 再次进入卡死的 `next_frame`）；`GameTaskBase.next_frame()` 统一先
-  `_ensure_foreground()`，`_attach_game()` 也改用强切。改取帧/前台逻辑时不要绕过
+  `_ensure_foreground()`，`_attach_game()` 也改用强切。统一 Pynput 后
+  `tasks/executor_sleep_compat.py` 又在框架层兜住了非前台 sleep（`next_frame` 超时能正常返回），
+  但任务侧仍必须先 `_ensure_foreground`/输入守卫，改取帧/前台逻辑时不要绕过
   `_ensure_foreground` 或退回只调 `bring_to_front()`。`_ensure_foreground` 只对已经
   `_capture_window_identity()` 绑定的窗口（`_window_identity[0] == 当前 hwnd`）做强制前台
   重试；未绑定任务/离线识别测试（`TaskTestCase` 共用全局 `ok.executor`）直接放行，避免
@@ -211,10 +220,20 @@
   `flash_audio.py`（红黄提示音 WASAPI 进程回环采集 + 模板/频谱检测器 + 监控封装）；
   `party_state.py`（力竭红弧检测）已于 2026-12-21 从战斗主链路摘除、仅保留历史模块代码。
 - `AutoCombatTask` 默认 `_enabled=False`；显式将 `Combat Features` 设为空串时 `in_combat()` 恒 False，
-  键缺省（如精简中文 UI 配置）时回退默认 4 个取证模板（`combat_player_hp_bar,combat_player_hp_diamonds,combat_skill_e,combat_ultimate_q`，
-  源图 `ok_templates/combat_hud.png`，任一命中即入战；敌人血条不能单独当入战判据）；
+  键缺省（如精简中文 UI 配置）时回退默认 5 个取证模板（`combat_hud_e_key,combat_player_hp_bar,combat_player_hp_diamonds,combat_skill_e,combat_ultimate_q`，
+  `combat_hud_e_key` 源图 `ok_templates/combat_hud_full_ammo.png` bbox (1188,973,26,26)，其余源图 `ok_templates/combat_hud.png`，
+  任一命中即入战；敌人血条不能单独当入战判据）；
   `get_switch_gauge()` 默认 0.0；`get_team_state()` 已按 1080p 队伍轮盘帧标定（头像模板命中才返回
   True，未注册/未命中仍 False）。
+  **2026-12-28 实机「打着打着不打了」修复**：整天日志 21:22~21:28 共 28 次「连续 12 帧未命中战斗特征，判定退出战斗」
+  → 触发任务反复停手（空窗 0.5~49s）。原因：4 个视频取证模板在实机状态变化后同时失效——
+  `combat_player_hp_bar` 含 HP 数值与血条填充（掉血/换人后 ≤0.47）、`combat_player_hp_diamonds` 实为弹药前两格
+  （切人/弹药变化 0.05）、`combat_skill_e`/`combat_ultimate_q` 与实机 E/Q 图标位置不符（0~0.17）；
+  `combat_party_exhausted.png` 实机战斗帧 4 项全不命中。新增实机常驻 E 键帽特征 `combat_hud_e_key`
+  （能量条右侧 E 提示框，放默认特征最前）：6 张实机战斗帧 0.953~1.000，脱战/主世界/ESC/待办/交互提示帧
+  0.11~0.23 全不命中；`tests/test_launcher_page.py` 补实机战斗帧入战 + 非战斗页负例回归，`tests/test_combat.py`
+  默认特征数改 5。**实机复核待做**：需重新加载任务/重启 GUI 才会用新模板（运行中的进程是旧代码）；
+  21:28:07 的「切换前台未成功（当前前台 '搜索'）」是切走窗口后输入守卫按设计停手，不是本次根因。
 - **2026-12-18 使用者要求实际接入 E/Q/F 与红黄闪光判定**（不要改回全部门控 False）：
   - `action_available()` 默认按配置 `Assumed Actions`（**2026-12-19 起默认 `skill,ultimate`**）盲发——视为
     可用，`send_action_key`/`hold_action_key` 发键后记 `Assumed Action Cooldown`（默认 0.5s）冷却，
@@ -296,6 +315,13 @@
   `hold_skill(..., require_available=False)`（开场满能量先打长 E）；回归见
   `tests/test_combat_chars.py::BuiltinRotationTest.test_detective_enhanced_hold_e_gated_only_by_full_energy`。
   独立正样本 `combat_hud.png`（视频满能量帧 0.758），半能量/空能量/脱战/主世界均不命中。
+- **侦探 Q 顺序（2026-12-28 使用者口径，B 方案）**：Q「重力场」（伤害 + 约 3s 重力场 ≤3 跳 +
+  3s 时缓）不再每次进场无条件先按：势能满 → 先长按 E 再 Q（用 Q 取消后摇，Prydwen 轴 `长按 E → Q`）；
+  势能不满 → 不先交 Q，先 E 链/重击攒势能，满 100 长按 E 之后再接 Q；整个 perform 窗口都没攒满势能
+  （没打出强化长按 E）才用 Q 收尾（收尾不看 `time_left`，是窗口最后一个动作）。每个窗口 Q 最多打出一次
+  （`Detective._try_ultimate` / `_ultimate_done`）；回归见
+  `tests/test_combat_chars.py::BuiltinRotationTest.test_detective_ultimate_waits_for_full_energy_charge` 与
+  `test_detective_ultimate_finisher_when_energy_never_full`。
 - 角色头像与队伍识别（2026-12-17 实机 1080p 轮盘取证）：`ok_templates/party_hud.png`（左下 UID/延迟已涂黑）
   标注 `char_detective`/`char_lorin`/`char_afu`/`char_cordelia` 与 `party_slot_badge`（非当前位数字键角标），
   经 `generate_templates` 导出；`characters.py` 注册四角色（侦探（女）主C；劳伦/阿芙/考狄莱副C）；
@@ -495,6 +521,44 @@
   template+glow 全齐的真候选，而 glow_far 形状窗 area≤5000 兜不住 6m+ 白光 5280px+ 的配对候选），拒绝日志带
   命中位置（如 >±8.9% 屏宽@0.79w）。`tests/test_training_claim.py` 新增 3 项（屏心基线不变 / 19:36 几何采信 /
   屏缘封顶）共 54 项通过，`test_one_dragon`/`test_stamina` 58 项通过；实机复测仍待做。
+- **2026-12-28 两次 `training_claim_prompt_not_found`（13:22 第 3 轮 / 14:25 第 1 轮）复盘 + A 最小收口**：
+  两次回主世界后第 2 步都被 `source=glow_far` 白斑（4863px / 2414px）骗成 `acquired=True`，随后追着主城任务
+  「十万个为什么 / 观察桌案上的笔记」的白书页图标（与 `training_claim_marker` 是同一张模板，14:25 模板 0.975
+  @ (687,419) 中心 (706,432)、18m；13:22 0.958 @ (1048,458)、17m）来回对准到 60s 超时；14:25 报的
+  `glow=3009px` 是 (957,658) 的 351×33 地面受光白条，偏徽记中线 251px（容差约 140px），13:22 终帧 0 个合格
+  白斑。修复（`tasks/training_claim.py`）：① `glow_far` 必须两帧一致 + 白斑正上方 0~30% 屏高 / ±18% 屏宽内
+  有书页模板锚点（低阈值 0.45 "差一点命中"；19:36 实机偏 7.3%w、上方 27px 通过），纯白斑不再置 `acquired`；
+  ② 追踪阶段复用 `_claim_candidate_consistent`，模板命中但白光/一致性不过时不再退独立白光或自由距离文字；
+  ③ 追踪阶段 `acquire_invalid` 清 `acquired` 回整圈扫描；④ 失败文案记录本次实际获取来源（`last_acquire_source`）。
+  实机失败帧夹具 `ok_templates/training_claim_false_1425.png` / `training_claim_false_1322.png`；
+  `tests/test_training_claim.py` 59 项（新增 6 项）、全量 1701 项通过，`check_hygiene`/ruff 通过；**实机复测待做**。
+  **二次复盘与修正（12-28 21:30，离线代码评审后修订，仍未实机复跑）**：真像素+真 OCR 回放发现上一版有两处偏差——
+  ① 13:22 终帧 `(1048,458)`（模板 0.958，正下方真实 OCR「17m」@ (1042,492,47,20)、左侧任务追踪 308m）下方 10px
+  其实有 `92x47 / 1565px / 宽高比 1.96` 横向亮斑，只是差 93px 面积 / 4px 宽没过旧硬下限（1658px / 96px）被漏掉；
+  ② 上一版 `acquire_invalid` 在模板一致性不过时一票否决独立白光，且清 `acquired` 时把 `scan_turns`/`degrade_mode`/
+  `degrade_turns` 全清零，主城假书页密集时可能循环重置扫描预算直到超时。修正（`tasks/training_claim.py`、
+  `tasks/training_flow.py`、`tasks/one_dragon.py`）：
+  - 新增 `_find_claim_glow_for_marker`：仅在模板分 ≥0.85 + 局部 OCR 读到 `Nm` 距离文字 + 白光上沿在文字底边下方
+    0~1.5% 屏高内时，放宽白光面积/宽度下限到 `CLAIM_LABEL_GLOW_MIN_AREA_RATIO=0.00058`（~1204px）/
+    `0.042`（~81px），长宽比与横向中线一致性校验不变；
+  - 追踪阶段模板不过不再截断独立白光 `source=glow`（独立白光新增 `CLAIM_GLOW_MAX_ASPECT=3.0` 上限，挡地面长条），
+    只有既无 template 又无独立白光时才置 `acquire_invalid=True`；
+  - 清 `acquired` 需连续 `CLAIM_INVALID_CONFIRM_FRAMES=2` 帧且总次数上限 `CLAIM_MAX_ACQUIRE_RESETS=3`；重置时
+    不清 `scan_turns`/`degrade_mode`/`degrade_turns`，并修正 `last_diag`；底部 `state=none` 分支在 `degrade_mode`
+    下按 `degrade_turns` 继续有界推进；
+  - `glow_far` 锚点横向容差从 ±18% 收窄到 `CLAIM_FAR_ANCHOR_X_RATIO=0.12`（±12% 屏宽），两帧确认增加锚点中心
+    一致性（≤2% 屏宽/高）；注意 19:36 帧本身是失败帧，其右缘图标 `(1490,286)` 几何不再作为唯一正例基准；
+  - 进度缓存误导修正：增强历练 `_wait_training_dungeon_finished` 与一条龙 `_wait_dungeon_finished` 判
+    `_is_main_world()` 为 True 时补调一次 `_update_dungeon_progress()`，回城日志与失败文案统一写「最后读到的副本进度」
+    （此前 13:22 报的 `7/10 02:03` 是 32 秒前、`14:25` 的 `8/10 01:24` 是 47 秒前的旧缓存，画面确已回主城）；
+  - 测试改用真实 OCR 框坐标（`17m @ (1042,492,47,20)`、`18m @ (686,453,42,21)`），补完整 `_locate_claim_prompt`
+    多帧闭环用例（单帧无效不重置 / 连续 2 帧重置一次 / 反复失效最多重置 3 次并有界退出）与锚点收窄/两帧一致性用例；
+    实机组件级回放（真 `FeatureSet` + 真 `onnxocr`）确认 13:22 原图 `acquire=True` 采信 `template/dist=17m/area=1565px`、
+    14:25 原图继续拒绝；`tests/test_training_claim.py` 68 项、`test_one_dragon` 29 项、全量 `unittest discover` 1708 项
+    通过，`check_hygiene`（含 `--history`）与改动文件 `ruff check` 通过（全仓 `ruff check .` 另有非本任务临时文件
+    `tests/_tmp_combat_probe.py` 报 E401/E702/W292，未动）。**未实机复跑**：需提权 GameAuto 跑白银之城一条龙确认
+    13:22 类远距沙漏能否一路走到「F 领取奖励」。另外把误留在 `tasks/`、`tests/` 下的 `.bak` 副本移入
+    `.temp/backup_20261228/`。
 - `OneDragonTask`（一条龙，`tasks/one_dragon.py`，2026-12-18；2026-12-19 追加城市地产与侦探行令；
   2026-12-20 追加通关后回沙漏领奖与启动时商城月度检测）：复用 `MallFlowMixin` / `EstateFlowMixin` /
   `TodoDailyFlowMixin` / `StaminaFlowMixin` / `TrainingClaimFlowMixin` / `MailClaimMixin` /
@@ -712,7 +776,18 @@
   新增安全测试：`test_input_guard.py` / `test_privacy.py` / `test_process_guard.py` / `test_claim_guard.py` /
   `test_launcher_safety.py` / `test_taptap.py` / `test_wgc_compat.py` / `test_robust_vision.py` / `test_hygiene.py`；
   全量测试需保持离线、不向真实游戏发输入。CI（`.github/workflows/test.yml`）在 windows-latest + Python 3.12
-  跑全量离线测试 + `tools/check_hygiene.py --history`。新页面实机验证按 `docs/validation.md` 的验证单记录。
+  跑 ruff lint 门禁（`ruff check .`，配置在 `ruff.toml`：E/F/W 基础规则，E402=仓库既定的
+  sys.path 注入/导入时挂补丁模式、E501 行宽豁免；third_party/ 不参与；ruff 版本锁在
+  `requirements-dev.txt`）+ 全量离线测试 + `tools/check_hygiene.py --history`。
+  新页面实机验证按 `docs/validation.md` 的验证单记录。
+- **测试临时目录统一走 `tests/_tmp_dirs.py`（2026-12-27 审计 P2-1）**：
+  `make_test_tmp_dir(tc, prefix)` 建 `tests/<prefix><pid>_<hex>` 目录并在 TestCase 上登记
+  「有界重试」清理（`rmtree_retry` 对付 Windows 瞬时文件锁）；首次调用会按目录名里的 PID
+  清扫上次运行残留（`_combat_tmp_*` / `tmp_mall_*` / `tmp_onedragon_*`，活进程目录不动，
+  闲置 1 小时以上视为残留——对付 Ctrl+C/崩溃后 addCleanup 整体不执行；2026-12-27 实测
+  优雅跑完零残留，84+10 个历史残留全是硬中断留下的）。不要再在测试里手写
+  `mkdir + addCleanup(shutil.rmtree, ..., ignore_errors=True)`（`tests/tmpcltto1gl` 这类
+  无前缀 mkdtemp 残留不在清扫范围）。单测 `tests/test_tmp_dirs.py`。
 
 ## 借鉴机制层与页面骨架（2026-12-17，默认禁用；2026-12-19 管线完善）
 
@@ -891,6 +966,59 @@
   「唯一命中」判据（要按格子限定）。
 - 所有流程都要求从主世界开始：游戏停在菜单/活动面板时 `AutoStartGameTask` 只会「跳过自动拉起」，
   流程随后在 `_ensure_main_world` 失败，不会自己退回主世界。
+
+## 2026-12-28 实机只读取证：每日发报 / 同谋赠礼（入口链路固化，拖拽与赠礼仍待实机）
+
+提权冷启动（LauncherTask，`--tag launch1`）进主世界后只做页面导航与只读 OCR，没有拖拽、没有
+交付、没有送礼物、没写 `daily-pending.json`；每日发报与同谋赠礼 evidence 仍保持 `PLANNED`、
+默认关闭（避免未验收分支被一条龙自动执行）。逐轮记录在 `docs/validation.md` 两行。
+
+**每日发报（`tasks/telegraph.py` + `telegraph_rules.py`）**
+- 入口实机：主世界 ESC → 菜单**第一页没有「发报」**；右缘翻页箭头中心 (1660,530) 必须
+  **按住 Alt 显示光标 + Pynput 慢点**（框架 PostMessage click / 不按 Alt 的 Pynput 都不翻页）→
+  第二页点「发报」(316,588) → 发报页（收益预估 20000 / 待选讯息 / 4 个「＋」空栏 / 未完成版面选稿 /
+  阅览往期）。`_telegraph_open_page` 已改为第一页找不到入口就 `cursor_click_box` 翻页再找；
+  `DEFAULT_PAGE_MARKERS` 改为实机独有文案（待选讯息/收益预估/未完成版面选稿/阅览往期，
+  「发报」在 ESC 第二页也会出现不能当判据）；`DEFAULT_DELIVER_TEXTS` 去掉「发报」（否则 deliver_box
+  恒命中页面标题）；`DEFAULT_COLUMN_RECTS` / `DEFAULT_MESSAGE_REGION` 按实机 4 个「＋」框与右侧
+  卡片列改为比例值；空栏占位「十/YOSHCA」等噪音按空栏识别；右侧同一张卡的标题+摘要按纵向间距
+  合并成 1 条讯息（否则 2 张卡会被数成 6 条，`insufficient_messages` 失效）。
+- 仍未实机：拖拽 4 栏（L 形路径/按住/落点）、填入后的栏位判定、4 栏满后的可点按钮与交付确认、
+  「已获得」浮层/收益到账、今日已发报/冷却、≥4 条讯息的真实拖拽、非 1080p。
+
+**同谋赠礼（`tasks/partner_gift.py` + `partner_gift_rules.py`）**
+- 入口实机：ESC「同谋」→ 角色侧写页（默契等级 2、55/500；「赠礼」按钮 (782,226)）→ 点「赠礼」
+  弹「提示：…暂未被邀请来访，是否前往事务所门口向…赠送礼物？」取消/确认 → 点「确认」→ 加载到
+  事务所门口 → 右侧 `[F] 互动` 与 `[气泡] 对话` 两行提示（按 F 只开「互动动作」面板：同行/椅上
+  小憩/牵手，没有对话/赠礼）→ **必须按住 Alt 显示光标 + Pynput 慢点「对话」**(OCR 框
+  (1052,581,52,35)) → 会话面板「赠送礼物」(1444,584)/「离开」→ 点「赠送礼物」→ 赠送礼物页
+  （右上 55/500；「今日可接受 3/3 (+0)」「今日可赠送：12」；左下 2 个礼物格：紫色边框猫玩偶带
+  红心×1、金色边框水晶球无红心×1）。
+- 代码固化：`GameTaskBase.cursor_click_box`（按住 Alt + Pynput，finally 松 Alt）；
+  `_gift_open_tab` 改为走完整实机链路并在缺任一预期文案时 fail-closed 返回 False；`_run_partner_gift`
+  未进入赠礼页时跳过不猜；`parse_daily_gift_quota` 跳过默契/好感/进度行与分母 >20（实机同屏
+  `55/500` 与 `3/3` 会先误命默契进度，已回归）。
+- 仍未实机：礼物格选中态/「赠送」按钮/回执（次数、数量、好感、浮层）、禁买入口真实表现、已邀请
+  来访时无确认框的分支（当前 fail-closed 跳过）、`Gift Slot Boxes` 与红心/品质检测在真实页面的
+  命中（实机红心在图标左上、品质是紫/金边框，现有 detect 假设需核对）、满好感状态、skin_1 槽位。
+
+**测试**：`tests/test_telegraph.py`（实机 OCR 原样回归 2 卡/4 空栏/insufficient_messages/ESC 第二页
+on_page=False + 翻页路径）、`tests/test_partner_gift.py`（实机入口链路/无确认框不盲点/缺对话提示
+失败取证/真实 OCR 次数解析）、`tests/test_game_base_helpers.py`（Alt 点击与异常松键）；
+`test_telegraph`/`test_partner_gift`/`test_game_base_helpers`/`test_one_dragon*`/`test_ui_config`/
+`test_launcher_entry_20261221`/`test_flow_skeletons` 离线通过。临时实机工具在 `.temp/live`
+（不入库），备份在 `.temp/backup_20261228`。
+
+## 2026-12-28 培养目标补齐：大世界 / 击败类获取途径按非体力跳过
+
+- `tasks/training_goal.py` `NON_STAMINA_KEYWORDS` 新增「大世界」「击败」：实机截图「培养目标 厄什栗」的第三条
+  「大世界击败「狼人」类敌人后获取」此前既不匹配任何副本/分类，也不在旧关键词里，会被 `select_goal_entry`
+  当成可刷条目，点「前往」后等不到副本详情/传送点（`stamina_goal_arrive_failed`）。现在按「不消耗体力的获取途径」
+  跳过（「于采集区获取」此前已由「采集」跳过）；`Training Goal Skip Non Stamina` 默认 True 时生效。
+- 回归：`tests/test_training_goal.py` 新增 `test_world_boss_and_region_goal_cards_are_non_stamina`
+  （截图同款 3 条卡片解析 / 只选「燃烧实验」/ 仅剩大世界条时返回跳过原因而非选中）。
+- 本机 `configs/StaminaTask.json`「历练分类」=`培养目标`、「培养目标材料范围」=`全部材料`（2026-12-28 已切回，未实机跑过一轮）。
+- 尚未实机验证：真实「培养目标」总览页上未解锁/未知来源条目的跳过表现。
 
 ## 变更记录
 

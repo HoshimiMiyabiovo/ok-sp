@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 
 from tasks.combat.hotkeys import make_combat_hotkey_option
+from tasks.executor_sleep_compat import install as install_executor_sleep_compat
 from tasks.game_env import GAME_EXE as GAME_PROCESS_NAME, make_game_install_option
 from tasks.game_env import migrate_legacy_task_config
 from tasks.preview_privacy import install as install_preview_privacy
@@ -33,20 +34,21 @@ version = "0.1.0"
 
 
 def reset_saved_device_interaction(config_folder: Path):
-    """把 devices.json 记住的交互重置为 PostMessage。
+    """把 devices.json 记住的交互重置为 Pynput（统一真实输入，不再使用 PostMessage）。
 
-    与 ok-hna 同一个坑：框架的 `set_interaction` 在配置值已经等于目标名时直接跳过，
-    连交互类都不换。启动/设备准备阶段必须用 PostMessage（无窗口冷启动也能过框架取首帧）；
-    进入游戏阶段由 tasks/launcher.py 的 ensure_capture 显式切 Pynput。
+    2026-12-28 用户决策：后台 PostMessage 抓得了帧却点不了游戏/启动器，两套口径还让
+    面板显示（待机 PostMessage）和实际动作（运行 Pynput）看起来不一致；统一为 Pynput。
+    旧版在 configs/devices.json 里记的 PostMessage 不会被框架自动换掉
+    （`set_interaction` 在配置值已等于目标名时直接跳过），导入时先清回 Pynput。
     """
     path = config_folder / "devices.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if not isinstance(data, dict) or data.get("interaction") == "PostMessage":
+    if not isinstance(data, dict) or data.get("interaction") == "Pynput":
         return
-    data["interaction"] = "PostMessage"
+    data["interaction"] = "Pynput"
     try:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
     except OSError:
@@ -54,6 +56,11 @@ def reset_saved_device_interaction(config_folder: Path):
 
 
 reset_saved_device_interaction(ROOT / "configs")
+
+# ok-script 3.0.13 的 TaskExecutor.sleep 在 should_capture() 为 False（Pynput 窗口不在前台/
+# 还没出现）时不计时，next_frame(time_out=...) 会永远走不到超时；统一 Pynput 后无窗口冷启动
+# 必然撞上，导入时安装同构补丁让等待预算照常消耗。
+install_executor_sleep_compat()
 
 # 旧版把「启动器路径 / 游戏进程名」放在任务配置（configs/LauncherTask.json）里；现在归全局
 # 「游戏安装」（兼容旧 Game Install.json）。迁移只在全局配置还没写过值时执行，避免丢失用户配置。
@@ -92,9 +99,10 @@ config = {
         # 2026-12-18 实机取证：主窗口标题为 'SilverPalace  '（尾部两个空格，精确匹配必须带上）。
         # 启动器任务的窗口识别用自己的 LAUNCHER_UI_TITLE 正则，不依赖这里，改这里不影响启动链。
         "title": "SilverPalace  ",
-        # 启动/设备准备阶段必须用 PostMessage：后台也能抓帧，无窗口冷启动时不卡首帧。
-        # 进入游戏后的点击由 tasks/launcher.py 的 ensure_capture 切到 Pynput。
-        "interaction": ["PostMessage"],
+        # 统一 Pynput：抓帧（WGC）与真实输入后端全程一致，启动器/游戏/战斗都走真实输入，
+        # 不再有「待机 PostMessage、运行切 Pynput」两套口径。框架在非前台/无窗口时的
+        # sleep 死等由 tasks/executor_sleep_compat.py 兜底超时。
+        "interaction": ["Pynput"],
         "capture_method": ["WGC", "BitBlt_RenderFull", "BitBlt"],
         "check_hdr": False,
         "force_no_hdr": False,

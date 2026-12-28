@@ -4,11 +4,8 @@
 副本结束回主世界、战斗回合驱动、超时/战斗失败页直接点「复苏」（不消耗道具）并跳过领奖。
 """
 
-import os
-import shutil
 import sys
 import unittest
-import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -17,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests._tmp_dirs import make_test_tmp_dir  # noqa: E402
 from ok import BaseTask, TaskDisabledException
 
 from tasks.combat.base_task import BaseCombatTask
@@ -237,9 +235,7 @@ class RunFlowTest(unittest.TestCase):
             "Run Mall Monthly": True, "Run Todo Daily": False, "Claim Mail": False,
             "Run Estate": False, "Run Stamina": False, "Run Detective Pass": False,
         })
-        tmp = Path(__file__).resolve().parent / f"tmp_onedragon_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-        tmp.mkdir(parents=True, exist_ok=True)
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = make_test_tmp_dir(self, "tmp_onedragon_")
         task.mall_state_path = str(tmp / "mall-state.json")
         with mock.patch("tasks.one_dragon.is_admin", return_value=True), \
                 mock.patch.object(task, "_assert_claim_journal_clear"), \
@@ -458,7 +454,8 @@ class DungeonFinishTest(unittest.TestCase):
                 mock.patch.object(task, "_safe_sleep"), \
                 mock.patch.object(task, "_update_dungeon_progress", side_effect=fake_update) as upd:
             task._wait_dungeon_finished(1)
-        upd.assert_called_once()
+        # 轮询中更新一次 + 确认回到主世界后再刷新一次（防 run_combat_round 阻塞后的缓存陈旧）
+        self.assertEqual(upd.call_count, 2)
         self.assertTrue(task.has_log("第 1 轮副本结束，已回到主世界"))
         self.assertTrue(task.has_log("击败所有敌人 7/10，倒计时 00:12"))
 

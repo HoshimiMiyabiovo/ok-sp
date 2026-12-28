@@ -1,3 +1,13 @@
 ok-script[default,qt,ocr]==3.0.13
 opencv-python==5.0.0.93
 onnxruntime==1.32.0
+
+# 关键传递依赖锁定（2026-12-27 审计 P3-2）：按 .venv 实测版本锁定，
+# 防止 ok-script 升级带动 numpy/pillow/OCR 模型包/输入栈漂移；
+# 升级其中任何一个都需全量离线单测回归后再提交。
+numpy==2.5.5
+pillow==13.0.0
+onnxocr-ppocrv6==0.0.3
+ok-pyside-minimal==6.12.1
+shiboken6==6.12.1
+pynput==1.8.2

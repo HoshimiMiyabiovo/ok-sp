@@ -10,7 +10,6 @@ import struct
 import sys
 import time
 import unittest
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
@@ -24,7 +23,6 @@ if str(ROOT) not in sys.path:
 from tasks.nav.auto_mark import (
     AutoChestMarker,
     ChestMarker,
-    LootDetection,
     LootToastDetector,
     nearby_uncollected,
 )

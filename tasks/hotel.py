@@ -31,7 +31,7 @@ from ok import TaskDisabledException
 from ok.util.process import is_admin
 
 from tasks import hotel_rules
-from tasks.combat.base_task import DEFAULT_COMBAT_CONFIG, BaseCombatTask
+from tasks.combat.base_task import BaseCombatTask
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import DEFAULT_MAIN_WORLD_FEATURES
 from tasks.task_ui import apply_task_ui

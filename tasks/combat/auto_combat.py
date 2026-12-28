@@ -24,7 +24,6 @@ import time
 from ok import TaskDisabledException, TriggerTask
 
 from tasks.combat.base_task import (
-    DEFAULT_COMBAT_CONFIG,
     BaseCombatTask,
 )
 from tasks.task_ui import apply_task_ui

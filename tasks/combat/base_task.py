@@ -91,7 +91,17 @@ logger = logging.getLogger(__name__)
 
 # 视频取证（2026-12-16）：战斗专属 HUD 任一模板命中即入战；敌人血条只作「有目标」信号，
 # 不能单独作为入战判据（144.0s 敌人血条已空但玩家血条/E/Q 仍在 = 仍算战斗）。
+# 2026-12-28 实机：上面 4 个视频取证模板撑不住整场战斗，触发任务反复「打着打着不打」——
+#   * combat_player_hp_bar 模板含 HP 数值与血条填充，掉血/换人后掉到 0.47 以下；
+#   * combat_player_hp_diamonds 实际是弹药前两格，弹药数/切人后失效；
+#   * combat_skill_e / combat_ultimate_q 来自视频，实机 E/Q 图标与位置不同（0~0.17）；
+#   实机日志 21:22~21:28 共 28 次「连续 12 帧未命中战斗特征，判定退出战斗」。
+# 新增实机常驻的 E 键帽特征（能量条右侧 E 键提示框，源图 combat_hud_full_ammo.png 1919x1079，
+# bbox 1188,973,26,26）：实机 6 张战斗帧原始匹配 0.953~1.000，脱战/主世界/菜单/交互提示帧
+# 0.11~0.23；切人、掉血、子弹数、能量条变化都不影响。放在最前，命中即入战。
+COMBAT_HUD_E_KEY_FEATURE = "combat_hud_e_key"
 DEFAULT_COMBAT_FEATURE_NAMES = (
+    COMBAT_HUD_E_KEY_FEATURE,
     "combat_player_hp_bar",
     "combat_player_hp_diamonds",
     "combat_skill_e",

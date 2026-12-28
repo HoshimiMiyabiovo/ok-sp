@@ -7,7 +7,6 @@ AutoCombatTask 主循环（离战/阵亡/停用重置/超时熔断）、热键�
 """
 
 import os
-import shutil
 import sys
 import time
 import unittest
@@ -23,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if ROOT not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests import _tmp_dirs  # noqa: E402
 from ok import BaseTask, TaskDisabledException  # noqa: E402
 
 from tasks.combat import char_registry, custom_team  # noqa: E402
@@ -267,7 +267,10 @@ class FakeAutoCombatTask(FakeTaskMixin, AutoCombatTask):
         self._executor = FakeExecutor()
 
 
-def make_temp_dir():
+def make_temp_dir(tc=None):
+    """建临时目录；传入 TestCase 时自动登记有界重试清理（P2-1，见 tests/_tmp_dirs.py）。"""
+    if tc is not None:
+        return _tmp_dirs.make_test_tmp_dir(tc, "_combat_tmp_")
     path = Path(__file__).resolve().parent / f"_combat_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -346,7 +349,7 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(DEFAULT_HOTKEYS["Switch Keys"], "1,2,3,4")
         task = FakeCombatTask()
         self.assertEqual(len(task.chars), 4)
-        self.assertEqual(len(DEFAULT_COMBAT_FEATURE_NAMES), 4)
+        self.assertEqual(len(DEFAULT_COMBAT_FEATURE_NAMES), 5)
 
 
 class CharacterTest(unittest.TestCase):
@@ -806,8 +809,7 @@ class HotkeyTest(unittest.TestCase):
 
 class RegistryAndLoadTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = make_temp_dir()
-        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.tmp = make_temp_dir(self)
         char_registry.clear_characters()
         custom_team.clear_team_char_cache()
         char_registry.register_character(CharA, "char_a", CharType.MAIN_DPS)
@@ -960,8 +962,7 @@ class RegistryAndLoadTest(unittest.TestCase):
 
 class CombatLoopTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = make_temp_dir()
-        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.tmp = make_temp_dir(self)
         char_registry.clear_characters()
         custom_team.clear_team_char_cache()
         char_registry.register_character(CharA, "char_a", CharType.MAIN_DPS)

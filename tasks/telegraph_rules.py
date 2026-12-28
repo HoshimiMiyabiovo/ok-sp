@@ -16,12 +16,16 @@ from typing import Optional
 TELEGRAPH_COLUMN_COUNT = 4
 
 DEFAULT_ENTRY_TEXTS = ("每日发报", "发报", "报社", "电报")
-DEFAULT_PAGE_MARKERS = ("每日发报", "发报", "讯息", "交付")
-DEFAULT_DELIVER_TEXTS = ("交付", "确认发报", "发报", "提交")
+# 2026-12-28 实机（1920x1080，ESC 第二页「发报」）：页面独有文案是 待选讯息/收益预估/
+# 未完成版面选稿/阅览往期；「发报」两字在 ESC 菜单第二页也会出现，不能单独当页面判据。
+DEFAULT_PAGE_MARKERS = ("待选讯息", "收益预估", "未完成版面选稿", "阅览往期")
+# 「发报」是页面标题（实机 (100,46)），不能当交付按钮，否则 deliver_box 恒命中标题
+DEFAULT_DELIVER_TEXTS = ("交付", "确认发报", "提交", "提交印刷版")
 DEFAULT_CLAIM_TEXTS = ("领取奖励", "领取")
 DEFAULT_REWARD_TEXT = "已获得"
 DEFAULT_DISMISS_TEXT = "点击空白区域关闭"
-DEFAULT_EMPTY_SLOT_TEXTS = ("空栏位", "待填入", "拖入讯息", "点击添加", "空", "+")
+# 实机空栏位显示「＋」（OCR 常读成「十」）加下方装饰性伪拉丁字（YOSH CA / YCS A 等）
+DEFAULT_EMPTY_SLOT_TEXTS = ("空栏位", "待填入", "拖入讯息", "点击添加", "空", "+", "十")
 DEFAULT_FILLED_SLOT_TEXTS = ("已填入", "已放置", "已选")
 DEFAULT_LOCKED_SLOT_TEXTS = ("未解锁", "锁定")
 COMPLETED_TEXTS = (
@@ -57,13 +61,14 @@ IGNORED_MESSAGE_TOKENS = (
     "关闭",
 )
 
-# 默认 4 栏布局与右侧待拖讯息区比例（均可在配置中覆写，未实机取证）
-DEFAULT_MESSAGE_REGION = (0.58, 0.14, 0.96, 0.86)
+# 4 栏与右侧待拖讯息区比例：2026-12-28 实机 1920x1080「发报」页（空栏位「＋」框与右侧
+# 「待选讯息」卡片列）；拖拽/交付本身尚未实机验证，仍可在配置中覆写。
+DEFAULT_MESSAGE_REGION = (0.75, 0.09, 0.985, 0.90)
 DEFAULT_COLUMN_RECTS = (
-    (0.08, 0.22, 0.50, 0.35),
-    (0.08, 0.37, 0.50, 0.50),
-    (0.08, 0.52, 0.50, 0.65),
-    (0.08, 0.67, 0.50, 0.80),
+    (0.2865, 0.2315, 0.6250, 0.3981),
+    (0.4844, 0.5000, 0.6250, 0.6574),
+    (0.2917, 0.5000, 0.4219, 0.8611),
+    (0.4844, 0.7593, 0.6250, 0.8704),
 )
 
 
@@ -198,6 +203,11 @@ def _classify_slot_texts(
     norm = normalize_text(joined)
     if not norm:
         return "empty", ""
+    # 2026-12-28 实机：空栏位只有「＋」/「十」和短 ASCII 装饰字（OCR 成 YOSHCA/YCSA 等），
+    # 去掉这些后没有中文字符；已填入的讯息摘要是中文标题，不能误判成空栏。
+    cleaned = re.sub(r"[+＋十A-Za-z0-9\s·.,:：\-]", "", norm)
+    if not cleaned and all(len(normalize_text(t)) <= 10 for t in texts if normalize_text(t)):
+        return "empty", joined
     for kw in labels.slot_locked_texts:
         if normalize_text(kw) and normalize_text(kw) in norm:
             return "locked", joined
@@ -347,8 +357,28 @@ def parse_telegraph_view(
     ]
     raw_messages.sort(key=lambda b: (_box_center(b)[1], _box_center(b)[0]))
 
+    # 2026-12-28 实机：右侧每张讯息卡是「标题 + 1~2 行摘要」，OCR 拆成多个框；距上一行底边
+    # ≤28px 且水平重叠的后续框归入同一张卡，只保留标题框作拖拽锚点（否则一张卡会被数成多条）。
+    anchors = []
+    last_bottom = None
+    anchor_cx = anchor_w = 0.0
+    for box in raw_messages:
+        cx, cy = _box_center(box)
+        top = float(box.y)
+        if anchors and last_bottom is not None:
+            same_card = (
+                -6 <= top - last_bottom <= 28
+                and abs(cx - anchor_cx) <= max(float(box.width), anchor_w) * 0.6
+            )
+            if same_card:
+                last_bottom = float(box.y) + float(box.height)
+                continue
+        anchors.append(box)
+        last_bottom = float(box.y) + float(box.height)
+        anchor_cx, anchor_w = cx, float(box.width)
+
     messages = []
-    for idx, box in enumerate(raw_messages):
+    for idx, box in enumerate(anchors):
         text = _box_text(box)
         cx, cy = _box_center(box)
         key = f"{normalize_text(text)}@{round(cx)},{round(cy)}"

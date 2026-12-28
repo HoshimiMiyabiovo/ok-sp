@@ -6,7 +6,6 @@
   「历练成功」回执核验、失败不重试不瞎点、退出历练回主世界、副本进度/倒计时只读解析。
 """
 
-import os
 import sys
 import unittest
 from pathlib import Path
@@ -639,7 +638,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
         marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
         task = FakeClaimTask(frames=[
             (glow_frame(cx=1134, cy=445), []),
-            (None, []),
+            (glow_frame(cx=960, cy=445), []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
@@ -657,8 +656,8 @@ class TrainingClaimFlowTest(unittest.TestCase):
         marker_drifted = B(CLAIM_MARKER_FEATURE, 1100, 301, 39, 27)
         task = FakeClaimTask(frames=[
             (glow_frame(), []),
-            (None, []),
-            (None, []),
+            (glow_frame(cx=1120, cy=445), []),
+            (glow_frame(cx=960, cy=445), []),
             (None, prompt_boxes()),
             (DIALOG_IMAGE, dialog_boxes()),
             (None, success_boxes(30)),
@@ -708,6 +707,7 @@ class TrainingClaimFlowTest(unittest.TestCase):
             run_claim(task, 1)
         self.assertEqual(task.shots, ["training_claim_prompt_not_found"])
         self.assertIn("src=template", str(ctx.exception))
+        self.assertIn("本次实际获取来源：template", str(ctx.exception))
         # 没有任何 W 盲走，只有恢复时的 S 后退
         self.assertFalse(any(key == "w" for key, _ in task.steps))
 
@@ -1055,17 +1055,209 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertFalse(any("没有沙漏白光" in line for line in task.logs))
         self.assertFalse(any("候选未通过获取一致性校验" in line for line in task.logs))
 
-    def test_far_glow_acquired_when_marker_missing(self):
-        # 2026-12-27 19:36 实机：远距书页徽记模板未命中但沙漏白光可见（1650,327 约 157x74 / area≈3197）
-        # → 远距白光候选（连续两帧一致）采信为 glow_far，不再整圈空转失败
+    def test_far_glow_rejected_without_marker_anchor(self):
+        # 2026-12-28：纯白斑即使形状/位置/连续两帧都满足也不许置 acquired（13:21/14:24 两次被白斑骗）
         frame = glow_frame(cx=1650, cy=327, bw=100, bh=48)
         task = FakeClaimTask(frames=[(frame, []), (frame, [])])
         task.marker_frames = [[], []]
         task._foreground_frame()
         info = task._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info["state"], "none")
+        self.assertTrue(any("远距白光候选正上方没有书页模板锚点" in line for line in task.logs))
+
+    def test_far_glow_acquired_with_marker_anchor_above(self):
+        # 19:36 实机几何：书页图标 (1490,286) 在白斑 (1650,327) 上方偏左 7.3%w，低/常规阈值锚点通过
+        frame = glow_frame(cx=1650, cy=327, bw=100, bh=48)
+        anchor = B(CLAIM_MARKER_FEATURE, 1490, 286, 39, 27)
+        task = FakeClaimTask(frames=[(frame, []), (frame, [])])
+        task.marker_frames = [[anchor], [anchor]]
+        task._foreground_frame()
+        info = task._read_claim_world_info(need_distance=False, acquire=True)
         self.assertEqual(info["state"], "marker")
         self.assertEqual(info["source"], "glow_far")
         self.assertIsNotNone(info["glow"])
+
+    def test_far_glow_rejects_anchor_below_or_far_side(self):
+        # 书页在白斑下方或横向离太远（14:25 任务书页偏 44%w 且在白条下方）不算锚点
+        frame = glow_frame(cx=1552, cy=332, bw=157, bh=74)
+        for anchor in (B(CLAIM_MARKER_FEATURE, 687, 419, 39, 27),   # 14:25 任务书页：下方+偏 846px
+                       B(CLAIM_MARKER_FEATURE, 1100, 244, 39, 27)):  # 正上方但横偏 432px=22.5%w
+            task = FakeClaimTask(frames=[(frame, []), (frame, [])])
+            task.marker_frames = [[anchor], [anchor]]
+            task._foreground_frame()
+            info = task._read_claim_world_info(need_distance=False, acquire=True)
+            self.assertEqual(info["state"], "none", anchor)
+
+    def test_1425_fixture_tracking_rejects_quest_marker_with_sunlit_strip(self):
+        # 2026-12-28 14:25 实机失败帧：任务书页 (687,419) 模板 0.975 + 地面白条 351x33/3009px
+        # 偏中线 251px（容差约 140px）→ 追踪阶段也不得采信为沙漏，且返回 acquire_invalid。
+        frame = cv2.imread(str(ROOT / "ok_templates" / "training_claim_false_1425.png"))
+        self.assertIsNotNone(frame)
+        marker = B(CLAIM_MARKER_FEATURE, 687, 419, 39, 27)
+        task = FakeClaimTask(frames=[(frame, [])])
+        task.marker_frames = [[marker]]
+        info = task._read_claim_world_info(need_distance=False)
+        self.assertEqual(info["state"], "none")
+        self.assertTrue(info.get("acquire_invalid"))
+        self.assertIsNone(info["glow"])
+        self.assertTrue(any("候选未通过获取一致性校验" in line for line in task.logs))
+        # 获取阶段同帧同样不能采信
+        task2 = FakeClaimTask(frames=[(frame, [])])
+        task2.marker_frames = [[marker]]
+        info2 = task2._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info2["state"], "none")
+
+    def test_1322_fixture_relaxed_glow_acquires_strong_marker(self):
+        # 2026-12-28 13:22 实机失败帧真回放：书页 (1048,458) 模板 0.958，下方真实 OCR 框
+        # 「17m」@ (1042,492,47,20)（底边 515），下方 10px 是 92x47/1565px/宽高比 1.96 的亮斑。
+        # 旧白光下限 1658px/96px 差 93px/4px 漏掉；新「高置信+距离文字」放宽规则在 acquire 阶段采信。
+        frame = cv2.imread(str(ROOT / "ok_templates" / "training_claim_false_1322.png"))
+        self.assertIsNotNone(frame)
+        marker = Box(1048, 458, 39, 27, 0.958, CLAIM_MARKER_FEATURE)
+        label = B("17m", 1042, 492, 47, 20)
+        task = FakeClaimTask(frames=[(frame, [label])])
+        task.marker_frames = [[marker]]
+        task._foreground_frame()
+        self.assertIsNone(task._find_claim_glow(frame, marker_box=marker))  # 旧门槛确实漏检
+        task._frame_index = -1
+        info = task._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info["state"], "marker")
+        self.assertEqual(info["source"], "template")
+        self.assertEqual(info["dist_m"], 17)
+        self.assertAlmostEqual(info["glow"]["area"], 1565, delta=30)
+        self.assertTrue(any("放宽白光尺寸采信" in line for line in task.logs))
+
+    def test_relaxed_glow_requires_conf_label_and_proximity(self):
+        # 放宽反例：模板分 <0.85、无距离文字、或亮斑离文字底边太远，一律不放宽
+        clean = cv2.imread(str(ROOT / "ok_templates" / "training_claim_false_1322.png"))
+        clean[505:640, 980:1150] = 0
+        cv2.rectangle(clean, (1020, 525), (1112, 572), (255, 255, 255), -1)
+        low_conf = Box(1048, 458, 39, 27, 0.80, CLAIM_MARKER_FEATURE)
+        high_conf = Box(1048, 458, 39, 27, 0.95, CLAIM_MARKER_FEATURE)
+        label = B("17m", 1042, 492, 47, 20)
+        t1 = FakeClaimTask(frames=[(clean, [label])])
+        t1.marker_frames = [[low_conf]]
+        self.assertEqual(t1._read_claim_world_info(acquire=True)["state"], "none")
+        t2 = FakeClaimTask(frames=[(clean, [])])
+        t2.marker_frames = [[high_conf]]
+        self.assertEqual(t2._read_claim_world_info(acquire=True)["state"], "none")
+        far_glow = clean.copy()
+        far_glow[505:640, 980:1150] = 0
+        cv2.rectangle(far_glow, (1020, 575), (1112, 622), (255, 255, 255), -1)
+        t3 = FakeClaimTask(frames=[(far_glow, [label])])
+        t3.marker_frames = [[high_conf]]
+        self.assertEqual(t3._read_claim_world_info(acquire=True)["state"], "none")
+
+    def test_1425_fixture_still_rejected_with_real_label_box(self):
+        # 14:25 原图 + 真实 18m 框 (686,453,42,21)：下方白光 top=644 离文字底边 474 有 170px，放宽也不救它
+        frame = cv2.imread(str(ROOT / "ok_templates" / "training_claim_false_1425.png"))
+        marker = Box(687, 419, 39, 27, 0.975, CLAIM_MARKER_FEATURE)
+        label = B("18m", 686, 453, 42, 21)
+        task = FakeClaimTask(frames=[(frame, [label]), (frame, [label])])
+        task.marker_frames = [[marker], [marker]]
+        info = task._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info["state"], "none")
+        info_t = task._read_claim_world_info(need_distance=True, acquire=False)
+        self.assertEqual(info_t["state"], "none")
+        self.assertTrue(info_t.get("acquire_invalid"))
+
+    def test_tracking_prefers_independent_glow_over_fake_marker(self):
+        # P0-2：同时有假书页和真实独立白光时跟白光，不报 acquire_invalid
+        frame = glow_frame(cx=960, cy=445, bw=280, bh=118)
+        fake_marker = B(CLAIM_MARKER_FEATURE, 600, 400, 39, 27)
+        task = FakeClaimTask(frames=[(frame, []), (frame, [])])
+        task.marker_frames = [[fake_marker], [fake_marker]]
+        info = task._read_claim_world_info(need_distance=False, acquire=False)
+        self.assertEqual(info["state"], "marker")
+        self.assertEqual(info["source"], "glow")
+        self.assertFalse(info.get("acquire_invalid"))
+
+    def test_independent_glow_rejects_stretched_ground_strip(self):
+        # 独立白光宽高比上限 3.0：14:25 地面长条（351x33=10.64）不被当沙漏
+        frame = glow_frame(cx=957, cy=658, bw=351, bh=33)
+        task = FakeClaimTask(frames=[(frame, [])])
+        info = task._read_claim_world_info(need_distance=False, acquire=False)
+        self.assertEqual(info["state"], "none")
+
+    def test_locate_loop_single_frame_invalid_does_not_reset(self):
+        # 跑完整 _locate_claim_prompt 闭环：acquire 后仅 1 帧追踪无效，下一帧恢复 → 不清 acquired
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        marker_fake = B(CLAIM_MARKER_FEATURE, 600, 400, 39, 27)
+        task = FakeClaimTask(config={"Claim Locate Timeout": 60}, frames=[
+            (glow_frame(), []),                 # 0 真沙漏 acquire
+            (black_frame(), [B("17m", 600, 445, 40, 16)]),  # 1 单帧无效（无白光，仅假书页+假距离）
+            (glow_frame(cx=970, cy=445), []),   # 2 恢复有效
+            (None, prompt_boxes()),             # 3 看到提示
+        ])
+        task.marker_frames = [[marker_ok], [marker_fake], [marker_ok], []]
+        with mock.patch("tasks.training_claim.time.time", FakeClock().time):
+            box = task._locate_claim_prompt(1)
+        self.assertIsNotNone(box)
+        self.assertFalse(any("清除已获取状态" in line for line in task.logs))
+        self.assertEqual(task.turns, [])
+
+    def test_tracking_invalid_consecutive_two_frames_resets_once_and_finds_prompt(self):
+        # 连续 2 帧 acquire_invalid 才清 acquired，回到严格获取后重新找到真沙漏
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        marker_fake = B(CLAIM_MARKER_FEATURE, 600, 400, 39, 27)
+        bad_frame = black_frame()
+        bad_ocr = [B("17m", 600, 445, 40, 16)]
+        task = FakeClaimTask(config={"Claim Locate Timeout": 60}, frames=[
+            (glow_frame(), []),
+            (bad_frame, bad_ocr),
+            (bad_frame, bad_ocr),
+            (glow_frame(), []),
+            (None, prompt_boxes()),
+        ])
+        task.marker_frames = [[marker_ok], [marker_fake], [marker_fake], [marker_ok], []]
+        with mock.patch("tasks.training_claim.time.time", FakeClock().time):
+            box = task._locate_claim_prompt(1)
+        self.assertIsNotNone(box)
+        reset_logs = [line for line in task.logs if "清除已获取状态并回到严格获取" in line]
+        self.assertEqual(len(reset_logs), 1)
+        self.assertIn("第 1/3 次", reset_logs[0])
+
+    def test_locate_loop_repeated_invalid_resets_bounded_and_terminates(self):
+        # 闭环防死循环：反复「获取成功 → 连续 2 帧假书页失效」数百轮，
+        # 清 acquired 最多 3 次，扫描/降级/超时预算不被清零，必然有界失败退出。
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 301, 39, 27)
+        marker_fake = B(CLAIM_MARKER_FEATURE, 600, 400, 39, 27)
+        bad_frame = black_frame()
+        bad_ocr = [B("17m", 600, 445, 40, 16)]
+        cycle_frames = [(glow_frame(), []), (bad_frame, bad_ocr), (bad_frame, bad_ocr), (bad_frame, [])]
+        cycle_markers = [[marker_ok], [marker_fake], [marker_fake], []]
+        task = FakeClaimTask(
+            config={"Claim Locate Timeout": 600, "Claim Scan Max Turns": 6},
+            frames=[cycle_frames[i % 4] for i in range(400)],
+        )
+        task.marker_frames = [cycle_markers[i % 4] for i in range(400)]
+        with mock.patch("tasks.training_claim.time.time", FakeClock().time):
+            with self.assertRaises(TaskDisabledException) as ctx:
+                task._locate_claim_prompt(1)
+        self.assertEqual(task.shots, ["training_claim_prompt_not_found"])
+        self.assertIn("追踪失效重置 3 次", str(ctx.exception))
+        reset_logs = [line for line in task.logs if "清除已获取状态并回到严格获取" in line]
+        self.assertEqual(len(reset_logs), 3)
+        # 总转向步数受有界扫描+降级上限约束，不会原地无限空转到 600s
+        self.assertLess(len(task.turns), 60)
+
+    def test_far_glow_anchor_x_window_narrowed_and_two_frame_consistent(self):
+        # 锚点横向容差收窄到 ±12%：偏 14%w（旧 ±18% 能过）拒绝；
+        # 两帧锚点位置跳变 >2% 屏宽（左 7%w ↔ 右 7%w）也拒绝。
+        frame = glow_frame(cx=1500, cy=327, bw=100, bh=48)
+        # 偏 14%w = 269px
+        anchor_far = B(CLAIM_MARKER_FEATURE, 1500 - 269 - 20, 270, 39, 27)
+        t1 = FakeClaimTask(frames=[(frame, []), (frame, [])])
+        t1.marker_frames = [[anchor_far], [anchor_far]]
+        t1._foreground_frame()
+        self.assertEqual(t1._read_claim_world_info(acquire=True)["state"], "none")
+        # 两帧锚点一左一右（相差约 14%w > 2%w）
+        a_left = B(CLAIM_MARKER_FEATURE, 1500 - 130 - 20, 270, 39, 27)
+        a_right = B(CLAIM_MARKER_FEATURE, 1500 + 130 - 20, 270, 39, 27)
+        t2 = FakeClaimTask(frames=[(frame, []), (frame, [])])
+        t2.marker_frames = [[a_left], [a_right]]
+        # 不预调 _foreground_frame()：_read_claim_world_info 内部会推进到帧 0，sleep 后推进到帧 1
+        self.assertEqual(t2._read_claim_world_info(acquire=True)["state"], "none")
 
     def test_far_glow_rejects_large_false_blobs(self):
         # 17:48 失败帧里的假白斑（area 7169–20547 / aspect 1.50 或 3.54）不满足远距约束
@@ -1143,11 +1335,13 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertEqual(info["state"], "marker")
         self.assertEqual(info["source"], "template")
         self.assertIsNone(info["dist_m"])
-        self.assertEqual(len(calls), 1)  # 仅跑交互提示小区域 OCR，未跑距离区 OCR
+        # 交互提示 ROI 1 次 + 一致性校验读徽记下方距离 1 次（2026-12-28 起追踪阶段复用一致性）
+        self.assertEqual(len(calls), 2)
 
         info2 = task._read_claim_world_info(need_distance=True)
         self.assertEqual(info2["state"], "marker")
-        self.assertEqual(len(calls), 3)  # 新增一次紧贴徽记下方小裁剪区 OCR
+        # 再 +提示 ROI 1 +一致性距离 1 +need_distance 兜底 1 = 5
+        self.assertEqual(len(calls), 5)
 
 
 if __name__ == "__main__":

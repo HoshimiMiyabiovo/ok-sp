@@ -41,6 +41,13 @@ GAME_CAPTURE_CONFIG = {
 # 「复苏」一次性取证同样用 20 步平滑 + 悬停 0.35s + 按住 0.15s，框中心 960,989@1080p）。
 GAME_DIALOG_HOLD_SEC = 0.15
 
+# 2026-12-28 实机（白银之城 ESC 菜单第二页箭头、事务所门口「对话」提示）：这类屏幕提示/翻页
+# 按钮用框架 PostMessage click 与不按 Alt 的 Pynput 点击都不生效，必须按住 Alt（显示光标）
+# 后用 Pynput 平滑慢点才触发；先按 Alt 约 0.35s 再点，点完 0.15s 松开。
+CURSOR_CLICK_KEY = "alt"
+CURSOR_CLICK_PRE_SEC = 0.35
+CURSOR_CLICK_POST_SEC = 0.15
+
 # 切前台重试上限（秒）。2026-12-25 实机：启动器隐藏窗口占着前台时 ok 的
 # bring_to_front 被 Windows 拒绝，而 Pynput 非前台时 TaskExecutor.sleep 只空转不计时，
 # next_frame() 会永久阻塞（当天卡 26 分钟）。所以取帧前必须强切成功，重试到上限仍失败
@@ -348,6 +355,31 @@ class GameTaskBase(BaseTask):
             return True
         return self.click(center_x, center_y, down_time=hold, after_sleep=1)
 
+    def cursor_click_box(self, box, hold=GAME_DIALOG_HOLD_SEC, click_function=None):
+        """按住 Alt 显示光标后用 Pynput 平滑点击屏幕提示/翻页按钮（2026-12-28 实机口径）。
+
+        与 slow_click_box 一样先过 _ensure_foreground/_authorize_input；Alt 一定在 finally 松开。
+        非 Pynput（单测桩/未切交互）退回框架 click，不绕过交互层。
+        """
+        self._ensure_foreground()
+        self._authorize_input()
+        center_x = int(box.x + box.width / 2)
+        center_y = int(box.y + box.height / 2)
+        interaction = getattr(self.executor, "interaction", None)
+        capture = getattr(interaction, "capture", None)
+        get_abs = getattr(capture, "get_abs_cords", None)
+        if isinstance(interaction, PynputInteraction) and callable(get_abs):
+            abs_x, abs_y = get_abs(center_x, center_y)
+            self.send_key_down(CURSOR_CLICK_KEY)
+            try:
+                time.sleep(CURSOR_CLICK_PRE_SEC)
+                (click_function or pynput_slow_click)(int(abs_x), int(abs_y), hold=hold)
+                time.sleep(CURSOR_CLICK_POST_SEC)
+            finally:
+                self.send_key_up(CURSOR_CLICK_KEY)
+            return True
+        return self.click(center_x, center_y, down_time=hold, after_sleep=1)
+
     def send_key(self, key, down_time=0.02, interval=-1, after_sleep=0):
         self._authorize_input()
         return super().send_key(key, down_time=down_time, interval=interval, after_sleep=after_sleep)
@@ -501,8 +533,8 @@ class GameTaskBase(BaseTask):
                         if root_hit != hwnd:
                             self.log_info(
                                 f"转镜头{label}坐标 {pt} 处存在其他窗口(hwnd={hit})，可能遮挡输入")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.log_debug(f"转镜头{label}遮挡检查失败（忽略）: {exc}")
             try:
                 win32api.SetCursorPos(anchor_screen)
             except Exception as exc:
