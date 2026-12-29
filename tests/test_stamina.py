@@ -275,10 +275,11 @@ class WaitAtEntranceTest(unittest.TestCase):
     def test_map_page_clicks_quick_move_then_arrives(self):
         task = FakeStamina()
         quick = make_box(QUICK_MOVE_TEXT, 1579, 974, 94, 28)
-        arrivals = {"n": 0}
+        arrivals = {"n": 0, "flags": []}
 
-        def at_entrance():
+        def at_entrance(quick_move_clicked=False):
             arrivals["n"] += 1
+            arrivals["flags"].append(quick_move_clicked)
             return arrivals["n"] >= 2
 
         with mock.patch.object(task, "_foreground_frame"), \
@@ -289,6 +290,7 @@ class WaitAtEntranceTest(unittest.TestCase):
             self.assertTrue(task._wait_at_entrance(timeout=5))
         click.assert_called_once()
         self.assertIs(click.call_args[0][0], quick)
+        self.assertEqual(arrivals["flags"], [True, True])
 
     def test_timeout_returns_false(self):
         task = FakeStamina()
@@ -296,6 +298,46 @@ class WaitAtEntranceTest(unittest.TestCase):
                 mock.patch.object(task, "_find_boxes", return_value=[]), \
                 mock.patch.object(task, "_at_entrance", return_value=False):
             self.assertFalse(task._wait_at_entrance(timeout=0))
+
+
+class AtEntranceTest(unittest.TestCase):
+    def test_quick_move_arrival_accepts_main_world_without_map_text(self):
+        # 2026-12-29 实机：快速移动后地图页关闭，主世界传送点不显示副本名/分类名
+        task = FakeStamina()
+        with mock.patch.object(task, "_is_main_world", return_value=True), \
+                mock.patch.object(task, "_find_boxes", return_value=[]):
+            self.assertTrue(task._at_entrance(quick_move_clicked=True))
+            self.assertFalse(task._at_entrance())
+
+    def test_quick_move_button_still_visible_is_not_arrival(self):
+        task = FakeStamina()
+        quick = make_box(QUICK_MOVE_TEXT, 1579, 974, 94, 28)
+
+        def find_boxes(text):
+            return [quick] if text == QUICK_MOVE_TEXT else []
+
+        with mock.patch.object(task, "_is_main_world", return_value=True), \
+                mock.patch.object(task, "_find_boxes", side_effect=find_boxes):
+            self.assertFalse(task._at_entrance(quick_move_clicked=True))
+
+    def test_map_page_closes_after_quick_move_arrives_without_dungeon_name(self):
+        task = FakeStamina()
+        quick = make_box(QUICK_MOVE_TEXT, 1579, 974, 94, 28)
+        calls = {"n": 0}
+
+        def find_boxes(text):
+            if text == QUICK_MOVE_TEXT:
+                calls["n"] += 1
+                return [quick] if calls["n"] == 1 else []
+            return []
+
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_main_world", return_value=True), \
+                mock.patch.object(task, "_find_boxes", side_effect=find_boxes), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "click") as click:
+            self.assertEqual(task._wait_at_entrance_status(timeout=5), "arrived")
+        click.assert_called_once()
 
 
 class EnterDungeonTest(unittest.TestCase):

@@ -602,8 +602,15 @@ class GameTaskBase(BaseTask):
             journal.assert_clear()
         except PendingOperationError as exc:
             path = getattr(journal, "path", "configs/daily-pending.json")
-            raise TaskDisabledException(
-                f"{exc} 请人工核对游戏内到账后删除 {path} 再运行。") from exc
+            message = f"{exc} 请人工核对游戏内到账后删除 {path} 再运行。"
+            # ok-script 的 TaskExecutor 只打印 "TaskDisabledException, continue" 不写异常 message，
+            # 上层（GameAuto 模块 runner）只能拿中止行前的日志当失败原因；先落日志再抛，避免原因
+            # 被前一行界面日志（2026-12-29 11:31 实机：LauncherTask 被误报成「标题页已消失，游戏进入加载」）顶替。
+            try:
+                self.log_info(f"待核验记录阻止操作: {message}")
+            except Exception:
+                pass
+            raise TaskDisabledException(message) from exc
 
     def _begin_claim(self, module_id, action_id, expected_page, target_key, expected_effect):
         plan = ActionPlan(

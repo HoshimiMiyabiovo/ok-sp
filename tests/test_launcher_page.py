@@ -58,6 +58,7 @@ import shutil
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,7 +70,7 @@ import numpy as np
 from ok.test.TaskTestCase import TaskTestCase
 
 from config import config
-from tasks import map_travel_rules, training_rules
+from tasks import map_travel_rules, partner_gift_rules, training_rules
 from tasks.combat.auto_combat import AutoCombatTask
 from tasks.combat.base_task import COMBAT_HUD_E_KEY_FEATURE, DEFAULT_COMBAT_FEATURE_NAMES
 from tasks.combat.character import CharType
@@ -124,6 +125,9 @@ MAIN_WORLD_FEATURES = {
 # 「公司分部 / 探索度 2.73%」；点击活动图标后右侧面板出现「电激实验 … 快速移动」。
 MAP_FAST_TRAVEL_OPEN_FIXTURE = Path(ROOT) / "ok_templates" / "map_fast_travel_open_1229.png"
 MAP_FAST_TRAVEL_PANEL_FIXTURE = Path(ROOT) / "ok_templates" / "map_fast_travel_panel_1229.png"
+# 2026-12-30 提权实机（1920x1080，WGC）：同谋赠礼「赠送礼物」页（紫框猫玩偶带左上红心×1、
+# 金框水晶球无红心×1；今日可接受 3/3 (+0)、今日可赠送 12、默契 111/500）；左下 UID/延迟已涂黑。
+PARTNER_GIFT_FIXTURE = Path(ROOT) / "ok_templates" / "partner_gift_page.png"
 # 2026-12-15 实机 ESC 菜单（1919x1079，头像/昵称与 UID/延迟已涂黑）：菜单页不算主世界
 ESC_MENU_FIXTURE = Path(ROOT) / "ok_templates" / "esc_menu.png"
 # 2026-12-15 实机待办事项（1919x1079，UID/延迟已涂黑）：日常页面也不算主世界
@@ -469,7 +473,7 @@ class LauncherHomePageTest(TaskTestCase):
         self.assertTrue(view.on_map)
         self.assertIsNone(view.fast_travel_box)
         self.assertEqual(map_travel_rules.decide_fast_travel(view).action, "idle")
-        # 活动详情面板：右侧「快速移动」可识别、可决策为点击（本轮实机未点击，未验证传送结果）。
+        # 活动详情面板：右侧「快速移动」可识别、可决策为点击；2026-12-30 实机已确认点击后传送回主世界。
         self.set_image(str(MAP_FAST_TRAVEL_PANEL_FIXTURE))
         boxes = self.task.ocr(log=False)
         view = map_travel_rules.parse_map_panel(boxes, (1920, 1080))
@@ -483,6 +487,35 @@ class LauncherHomePageTest(TaskTestCase):
         center_y = box.y + box.height / 2
         self.assertTrue(1576 <= center_x <= 1676, f"快速移动 x={center_x}")
         self.assertTrue(971 <= center_y <= 1005, f"快速移动 y={center_y}")
+
+    def test_partner_gift_page_fixture_ocr_and_live_slots(self):
+        # 2026-12-30 提权实机赠送礼物页：OCR 可读、无 UID、3/3 次数不被 111/500 默契干扰。
+        self.set_image(str(PARTNER_GIFT_FIXTURE))
+        boxes = self.task.ocr(log=False) or []
+        names = [box.name for box in boxes]
+        joined = "".join(names)
+        self.assertIn("赠送礼物", joined)
+        self.assertIn("请选择要赠送的礼物", joined)
+        self.assertIn("今日可赠送", joined)
+        self.assertIn("可接受", joined)
+        self.assertIn("默契等级", joined)
+        self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+        self.assertEqual(partner_gift_rules.parse_daily_gift_quota(names), (3, 3))
+        frame = cv2.imread(str(PARTNER_GIFT_FIXTURE))
+        self.assertIsNotNone(frame)
+        height, width = frame.shape[:2]
+        slots = []
+        for idx, (x, y, w, h) in enumerate(partner_gift_rules.LIVE_GIFT_SLOT_RATIOS):
+            slots.append(SimpleNamespace(
+                name=f"slot_{idx + 1}", x=x * width, y=y * height,
+                width=w * width, height=h * height,
+            ))
+        self.assertTrue(partner_gift_rules.detect_red_heart(frame, slots[0])[0])
+        self.assertFalse(partner_gift_rules.detect_red_heart(frame, slots[1])[0])
+        self.assertEqual(partner_gift_rules.detect_gift_rarity(frame, slots[0])[0],
+                         partner_gift_rules.RARITY_PURPLE)
+        self.assertEqual(partner_gift_rules.detect_gift_rarity(frame, slots[1])[0],
+                         partner_gift_rules.RARITY_GOLD)
 
     def test_other_pages_are_not_launcher_home_or_title_screen(self):
         for fixture in (ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE, DAILY_TRAINING_FIXTURE,

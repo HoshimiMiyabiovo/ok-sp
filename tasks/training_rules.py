@@ -171,8 +171,21 @@ def is_training_success_page(texts, success_text="历练成功", exit_text="退�
             and any(exit_text in text for text in texts))
 
 
-def verify_claim_receipt(success, result_cost, expected_cost, stamina_before):
-    """核验领奖回执：结算页出现 + 消耗数值等于所选选项 + 领奖前精力足够。返回 (ok, reason)。"""
+def count_double_badges(texts):
+    """统计结算页「获得」区的「双倍」角标数（2026-12-29 实机 x2 结算页 3~4 个；x1 结算无）。"""
+    return sum(1 for text in _texts(texts) if "双倍" in text)
+
+
+def verify_claim_receipt(success, result_cost, expected_cost, stamina_before,
+                         double_badges=0, base_cost=None):
+    """核验领奖回执：结算页出现 + 消耗数值等于所选选项 + 领奖前精力足够。返回 (ok, reason)。
+
+    2026-12-29 实机 x2（消耗 x60）：结算页「消耗」仍显示基础档 30（游戏文案），但「获得」区
+    出现「双倍」角标（11:19 结算页 3 个、12:15 实机结算页 4 个；x1 结算无此角标）、场景精力
+    实扣 60（11:19 轮 240→约 210/185 含自然恢复；12:15 轮弹窗 189/240 → 下一轮场景 129/240）。
+    仅当所选档位 = 基础档×2、结算页读到基础档消耗且出现「双倍」角标时，按 x2 回执采信；
+    其余不一致一律失败（不重复领取）。
+    """
     if not success:
         return False, "未识别到「历练成功」结算页"
     if result_cost is None:
@@ -180,12 +193,18 @@ def verify_claim_receipt(success, result_cost, expected_cost, stamina_before):
     if not stamina_before or len(stamina_before) != 2:
         return False, "领奖弹窗未读到精力读数"
     current, maximum = stamina_before
-    if current < result_cost:
-        return False, f"领奖前精力不足（{current}/{maximum} < {result_cost}）"
     if expected_cost is None:
         return False, "未确定所选选项的消耗数值"
+    if current < expected_cost:
+        return False, f"领奖前精力不足（{current}/{maximum} < {expected_cost}）"
     if result_cost != expected_cost:
-        return False, f"结算页「消耗：{result_cost}」与所选选项消耗 {expected_cost} 不一致"
+        doubled_ok = (
+            base_cost is not None
+            and int(expected_cost) == int(base_cost) * 2
+            and int(result_cost) == int(base_cost)
+            and int(double_badges or 0) > 0)
+        if not doubled_ok:
+            return False, f"结算页「消耗：{result_cost}」与所选选项消耗 {expected_cost} 不一致"
     return True, ""
 
 

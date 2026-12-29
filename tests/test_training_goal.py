@@ -326,6 +326,93 @@ class GoalFarmingFlowTest(unittest.TestCase):
         self.assertEqual(result["targets"], ["燃烧实验"])
         enter.assert_called_once()
 
+    def test_goal_list_scrolls_to_reveal_folded_dungeon_rows(self):
+        """2026-12-29 实机：厄什栗页顶部只剩两条不耗体力途径，可刷副本条折叠在下方需滚动。"""
+        top_boxes = [
+            B("于采集区获取", 600, 433, 162, 34),
+            B("前往", 1486, 425, 74, 46),
+            B("大世界击败【狼人】类敌人后获取", 602, 580, 290, 26),
+            B("前往", 1488, 570, 72, 43),
+        ]
+        folded_boxes = [
+            B("大世界击败【狼人】类敌人后获取", 604, 343, 286, 34),
+            B("前往", 1488, 339, 72, 44),
+            B("凶手的执意", 598, 540, 136, 34),
+            B("30", 1340, 544, 66, 30),
+            B("前往", 1486, 536, 74, 46),
+            B("告别与焚毁", 598, 683, 142, 40),
+            B("60", 1338, 682, 68, 41),
+            B("前往", 1486, 681, 74, 46),
+        ]
+        top_ov = tg.parse_goal_overview(top_boxes, (1920, 1080))
+        self.assertEqual(top_ov.state, "ready")
+        self.assertTrue(all(item.non_stamina for item in top_ov.actionable))
+        folded_ov = tg.parse_goal_overview(folded_boxes, (1920, 1080))
+        self.assertTrue(folded_ov.actionable[0].non_stamina)
+        self.assertEqual([item.dungeon for item in folded_ov.actionable if not item.non_stamina],
+                         ["凶手的执意", "告别与焚毁"])
+        self.assertFalse(folded_ov.actionable[1].weekly)
+        self.assertTrue(folded_ov.actionable[2].weekly)
+
+        task = FakeGoalTrainingTask({
+            "Training Follow Goal": True,
+            "Training Max Runs": 1,
+            "Training Stamina Budget": 60,
+            "Training Multiplier": "auto",
+        })
+
+        def fake_claim(run_index, repeat=False):
+            ledger = task._training_ledger
+            ledger["spent"] += 60
+            ledger["rounds_claimed"] += 1
+            ledger["expected_stamina"] -= 60
+            return {"run": run_index, "cost": 60, "dungeon": ledger["dungeon"]}
+
+        with mock.patch.object(task, "_open_training_tab"), \
+                mock.patch.object(task, "_read_training_scene_stamina", return_value=(186, 240)), \
+                mock.patch.object(task, "_select_goal_tab", return_value=top_ov), \
+                mock.patch.object(task, "_scroll_goal_list") as scroll, \
+                mock.patch.object(task, "_read_goal_overview", return_value=folded_ov), \
+                mock.patch.object(task, "_open_goal_entry") as open_entry, \
+                mock.patch.object(task, "_approach_open_prompt"), \
+                mock.patch.object(task, "_press_open_prompt"), \
+                mock.patch.object(task, "_resolve_dungeon_from_dialog",
+                                  return_value=("手法积累", "凶手的执意")), \
+                mock.patch.object(task, "_enter_dungeon") as enter, \
+                mock.patch.object(task, "_wait_training_dungeon_finished", return_value="cleared"), \
+                mock.patch.object(task, "_claim_training_reward", side_effect=fake_claim), \
+                mock.patch.object(task, "_training_return_to_main_world"):
+            result = task.run_training_session()
+        scroll.assert_called_once()
+        self.assertEqual(result["rounds"], 1)
+        self.assertEqual(result["targets"], ["凶手的执意"])
+        self.assertEqual(open_entry.call_args.args[0].dungeon, "凶手的执意")
+        enter.assert_called_once()
+
+    def test_goal_list_scroll_stops_unchanged_without_selectable_entry(self):
+        """滚到底内容不再变化即停；只剩不耗体力途径时不进副本并如实给出跳过原因。"""
+        top_ov = tg.parse_goal_overview([
+            B("于采集区获取", 600, 433, 162, 34),
+            B("前往", 1486, 425, 74, 46),
+            B("大世界击败【狼人】类敌人后获取", 602, 580, 290, 26),
+            B("前往", 1488, 570, 72, 43),
+        ], (1920, 1080))
+        task = FakeGoalTrainingTask({"Training Follow Goal": True})
+        with mock.patch.object(task, "_open_training_tab"), \
+                mock.patch.object(task, "_read_training_scene_stamina", return_value=(186, 240)), \
+                mock.patch.object(task, "_select_goal_tab", return_value=top_ov), \
+                mock.patch.object(task, "_scroll_goal_list") as scroll, \
+                mock.patch.object(task, "_read_goal_overview", return_value=top_ov), \
+                mock.patch.object(task, "_enter_dungeon") as enter, \
+                mock.patch.object(task, "_training_return_to_main_world") as back_home:
+            result = task.run_training_session()
+        self.assertEqual(scroll.call_count, 1)
+        enter.assert_not_called()
+        back_home.assert_called_once()
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["rounds"], 0)
+        self.assertIn("跳过不消耗体力", result["reason"])
+
     def test_invalid_multirun_zero_budget_and_unreadable_and_mismatch_fail(self):
         invalid_task = FakeGoalTrainingTask({
             "Training Follow Goal": True,
@@ -479,10 +566,36 @@ class GoalFarmingFlowTest(unittest.TestCase):
         with mock.patch.object(task, "_foreground_frame", side_effect=advance_step), \
                 mock.patch.object(task, "_is_dungeon_dialog", return_value=False), \
                 mock.patch.object(task, "_find_boxes", side_effect=fake_find_boxes), \
-                mock.patch.object(task, "_at_entrance", side_effect=lambda: step["n"] >= 3):
+                mock.patch.object(task, "_at_entrance",
+                                  side_effect=lambda quick_move_clicked=False: step["n"] >= 3):
             result = task._open_goal_entry(entry)
         self.assertEqual(result, "entrance")
         self.assertEqual(len(task.clicks), 3)
+
+    def test_goal_entry_quick_move_arrival_accepts_main_world_without_map_text(self):
+        # 2026-12-29 实机（第 5 轮）：快速移动后主世界不显示副本/分类名，旧判定在沙漏 4m 前报未到达
+        task = FakeGoalTrainingTask()
+        entry = _entry(1, "潜质探索", "燃烧实验")
+        quick = B("快速移动", 1500, 960, 110, 34)
+        state = {"clicked": False}
+
+        def find_boxes(text):
+            if text == "快速移动":
+                return [] if state["clicked"] else [quick]
+            return []
+
+        def click_box(box, **kwargs):
+            state["clicked"] = True
+
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_dungeon_dialog", return_value=False), \
+                mock.patch.object(task, "_is_main_world", return_value=True), \
+                mock.patch.object(task, "_find_boxes", side_effect=find_boxes), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "click", side_effect=click_box):
+            result = task._wait_goal_entry_arrival(entry, timeout=5)
+        self.assertEqual(result, "entrance")
+        self.assertTrue(state["clicked"])
 
     def test_non_stamina_source_is_filtered_and_locked_goal_skips_to_next(self):
         boxes = [

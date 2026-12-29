@@ -3,9 +3,12 @@
 本模块仅依赖标准库、numpy 与 cv2，不依赖 ok-script 运行时，供 `tasks/partner_gift.py`
 与离线单测共用。
 
-证据状态：本仓库尚无同谋赠礼页实机截图与专用多时装模板（仅复用已入库的 8 个战斗队伍
-头像模板名作为默认映射，2026-12-26 轮盘取证后含灰姑娘/库拉蒂），全部页面入口/按钮文案/
-网格比例均为可配置默认值，待实机取证校准。
+证据状态：2026-12-30 提权实机（1920x1080，WGC）跑通了同谋入口→侧写页→赠礼→确认→事务所门口
+→Alt+慢点「对话」→会话面板「赠送礼物」→赠送礼物页→选礼→「赠送」→回执的单次赠送闭环
+（今日可接受 3/3→2/3、今日可赠送 12→11、默契 111/500→311/500、红心礼物格消失）。
+实机红心在礼物格**左上角**、品质条仍在礼物格底部（旧默认取右上角 ROI 会漏检红心）；
+礼物格按 1080p 实测比例固定在 `LIVE_GIFT_SLOT_RATIOS`。多时装头像、已邀请来访分支、
+满好感与非 1080p 仍未实机验证，任务保持默认关闭。
 """
 
 from __future__ import annotations
@@ -58,6 +61,20 @@ PARTNER_PORTRAIT_SPECS: tuple[PortraitSpec, ...] = (
     PortraitSpec("库拉蒂", "default", "char_gratia"),
     PortraitSpec("库拉蒂", "skin_1", "partner_gratia_skin_1"),
 )
+
+# 2026-12-30 提权实机（1920x1080）赠送礼物页左下两格礼物：
+# 格 1 (72,851,79,83)、格 2 (166,852,79,80)；送出后剩余礼物左移填到第 1 格。
+# 比例顺序为 (x, y, width, height)，供 `Gift Slot Boxes` 默认值按实测比例换算。
+LIVE_GIFT_SLOT_RATIOS: tuple[tuple[float, float, float, float], ...] = (
+    (0.0375, 0.78796, 0.04115, 0.07685),
+    (0.08646, 0.78889, 0.04115, 0.07407),
+)
+# 侧写页「赠礼」按钮（OCR 框 (782,226)-(874,260)）中心比例；实机 OCR 常把「赠礼」读成
+# 「恭赠礼」或漏读，任务侧仅在识别到侧写页锚点（侧写/默契等级）时按此点兜底点击。
+LIVE_GIFT_TAB_POINT: tuple[float, float] = (0.43125, 0.225)
+# 2026-12-30 实机：红心在礼物图标左上角（旧默认取右上 55%-100% 区域会恒 False）；
+# 左上 45%x45% 在实机帧上 slot1 红心占比 0.244、slot2 0.0。
+GIFT_HEART_ROI: tuple[float, float, float, float] = (0.0, 0.0, 0.45, 0.45)
 
 # 消费红线禁词：命中时绝对禁止点击
 FORBIDDEN_PURCHASE_KEYWORDS: tuple[str, ...] = (
@@ -223,11 +240,14 @@ def detect_red_heart(
     frame: Optional[np.ndarray],
     gift_box,
     *,
-    roi: tuple[float, float, float, float] = (0.55, 0.0, 1.0, 0.45),
+    roi: tuple[float, float, float, float] = GIFT_HEART_ROI,
     min_red_ratio: float = 0.04,
     max_red_ratio: float = 0.65,
 ) -> tuple[bool, float]:
-    """在礼物格角标区域检测红心喜爱标记（设上下界防纯红底误报）。"""
+    """在礼物格角标区域检测红心喜爱标记（设上下界防纯红底误报）。
+
+    2026-12-30 实机：红心在礼物图标**左上角**；默认取格子左上 45%x45%。
+    """
     crop = _crop_relative_roi(frame, gift_box, roi)
     if crop is None or crop.size == 0:
         return False, 0.0

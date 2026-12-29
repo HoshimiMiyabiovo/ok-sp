@@ -63,6 +63,10 @@ KIND_IDLE = "idle"
 RESULT_COMPLETED = "completed"
 RESULT_DISABLED = "disabled"
 RESULT_STOPPED = "stopped"
+# 不是失败：没有登录/月卡/异常页面、也没有未核验的领取，只是还没确认到主世界（慢加载 / 主世界 HUD 未命中）。
+# 2026-12-29 起交回 LauncherTask._enter_game 的 300s 主世界确认；真没进去仍由 _raise_enter_game_failed
+# 截图 + 全量 OCR 报错，不再在这里把整次启动判死。
+RESULT_TIMEOUT = "timeout"
 
 MONTHLY_LABELS = {KIND_MONTHLY: "点击领取", KIND_MONTHLY_CLOSE: "点击空白区域关闭"}
 
@@ -132,7 +136,7 @@ class EntryAction:
 
 @dataclass(frozen=True)
 class EntryFlowResult:
-    """run_entry_flow 的返回值（timeout/识别失败走 _fail_with_evidence 抛错）。"""
+    """run_entry_flow 的返回值（识别失败走 _fail_with_evidence 抛错；纯等主世界超时返回 RESULT_TIMEOUT）。"""
 
     status: str
     reason: str = ""
@@ -399,7 +403,7 @@ ENTRY_DEFAULT_CONFIG = {
 ENTRY_CONFIG_DESCRIPTIONS = {
     ENTRY_CONFIG_LOGIN_KEY: "是否自动点击登录页的「一键登录」（默认关闭；只在连续两帧确认已保存脱敏手机号 + 一键登录 + 登录其他账号后点一次，绝不输入账号密码）",
     ENTRY_CONFIG_MONTHLY_KEY: "是否自动领取登录小月卡（默认关闭；关闭时遇到小月卡页会停止并提示手动处理）",
-    "Entry Timeout Seconds": "整个一键登录/小月卡流程的总超时秒数（默认 120；超时截图 + 全量 OCR 后报错）",
+    "Entry Timeout Seconds": "整个一键登录/小月卡流程的总超时秒数（默认 120；纯等主世界超时只记告警并交回 300s 主世界确认，其余仍截图 + 全量 OCR 报错）",
     "Entry Poll Seconds": "识别轮询间隔秒数（默认 0.30；最小 0.05）",
     "Entry Click Settle Seconds": "点击登录/月卡按钮后的等待秒数（默认 0.5）",
     "Entry Click Box Size": "按比例构造点击框的边长（默认 0.008；点击框以 OCR 文字中心为中心）",
@@ -418,6 +422,8 @@ class EntryFlowMixin:
         - 两个开关（启用一键登录 / 自动领取小月卡）都未开 → 直接返回 disabled，不 attach；
         - 存在 ActionJournal pending → 在任何输入前抛 TaskDisabledException；
         - 超时 / 月卡补点后仍停留 / 需要手动等待超时 → 截图 + 全量 OCR 后抛 TaskDisabledException；
+          例外：没有未核验的领取、没有需要人工处理的页面、上一帧是 idle（纯等主世界）时超时返回
+          RESULT_TIMEOUT，由启动链交回 300s 主世界确认；
         - 关闭自动领取小月卡时遇到月卡页 → 返回 stopped（不点击），由调用方停止并提示。
         """
 
@@ -448,16 +454,25 @@ class EntryFlowMixin:
         world_since = None
         last_manual_code = ""
         last_manual_reason = ""
+        last_cue_kind = KIND_IDLE
         while True:
             now = clock()
             if now >= deadline:
-                if owed_token is not None:
+                detail = ("；%s" % last_manual_reason) if last_manual_reason else ""
+                reason = "一键登录/小月卡流程超时（%.1fs）%s" % (timeout_seconds, detail)
+                owed = owed_token is not None
+                if owed:
                     self._mark_claim_uncertain(owed_token, "等待小月卡奖励页回执超时")
                     owed_token = None
-                detail = ("；%s" % last_manual_reason) if last_manual_reason else ""
-                self._fail_with_evidence(
-                    "一键登录/小月卡流程超时（%.1fs）%s" % (timeout_seconds, detail),
-                    "entry_flow_timeout")
+                if not owed and not last_manual_reason and last_cue_kind == KIND_IDLE:
+                    reason += "；没有登录/月卡/异常页面，也没有未核验的领取，交回主世界确认"
+                    self.log_info("[一键登录/小月卡] %s" % reason)
+                    return EntryFlowResult(
+                        status=RESULT_TIMEOUT, reason=reason,
+                        login_clicks=controller.login_clicks,
+                        monthly_claim_clicks=controller.monthly_claim_clicks,
+                        monthly_close_clicks=controller.monthly_close_clicks)
+                self._fail_with_evidence(reason, "entry_flow_timeout")
             self._foreground_frame()
             boxes = self._entry_ocr_boxes()
             size = self._entry_frame_size()
@@ -469,6 +484,7 @@ class EntryFlowMixin:
                     "无法取得画面尺寸，不能换算登录/小月卡识别区域", "entry_frame_size_missing")
             rows = entry_rows_from_boxes(boxes, size[0], size[1])
             cue = classify_entry_rows(rows)
+            last_cue_kind = cue.kind
             action = controller.plan(cue, now)
             if action.kind == "manual":
                 if action.code != last_manual_code:
@@ -620,7 +636,7 @@ class EntryFlowTask(EntryFlowMixin, GameTaskBase):
     def run(self):
         result = self.run_entry_flow()
         self.log_info("[一键登录/小月卡] 结果: %s %s" % (result.status, result.reason))
-        if result.status == RESULT_STOPPED:
+        # 调试壳后面没有主世界确认：RESULT_TIMEOUT 对启动链只是降级等待，这里如实报出来
+        if result.status in (RESULT_STOPPED, RESULT_TIMEOUT):
             raise TaskDisabledException(result.reason)
         return result
-

@@ -31,10 +31,10 @@ def _make_gift_frame(*, heart_ratio=0.0, bar_bgr=None, all_red=False):
         frame[300:400, 200:300] = (0, 0, 240)
         return frame
     if heart_ratio > 0:
-        # 角标 roi: x=[255..300], y=[300..345] -> 45x45
+        # 2026-12-30 实机红心在礼物图标左上角；角标 roi: x=[200..245], y=[300..345] -> 45x45
         roi_h, roi_w = 45, 45
         side = max(1, int(round((roi_h * roi_w * heart_ratio) ** 0.5)))
-        frame[305:305 + side, 260:260 + side] = (20, 20, 240)
+        frame[305:305 + side, 205:205 + side] = (20, 20, 240)
     if bar_bgr is not None:
         # 品质条 roi: x=[205..295], y=[380..398]
         frame[380:398, 205:295] = bar_bgr
@@ -203,6 +203,40 @@ class PartnerGiftRulesTest(unittest.TestCase):
         self.assertEqual(
             gr.parse_gift_count_near([B("×4", 204, 302, 96, 96)], target), 4
         )
+
+    def test_live_gift_page_fixture_detects_heart_rarity_and_quota(self):
+        """2026-12-30 实机赠送礼物页：红心在左上、紫/金品质条在底部、3/3 次数读数。"""
+        frame = cv2.imread(str(ROOT / "ok_templates" / "partner_gift_page.png"))
+        self.assertIsNotNone(frame)
+        height, width = frame.shape[:2]
+        slots = []
+        for idx, (x, y, w, h) in enumerate(gr.LIVE_GIFT_SLOT_RATIOS):
+            slots.append(SimpleNamespace(
+                name=f"gift_slot_{idx + 1}", x=x * width, y=y * height,
+                width=w * width, height=h * height,
+            ))
+        self.assertTrue(gr.detect_red_heart(frame, slots[0])[0], "紫色猫玩偶应有左上红心")
+        self.assertFalse(gr.detect_red_heart(frame, slots[1])[0], "水晶球无红心")
+        self.assertEqual(gr.detect_gift_rarity(frame, slots[0])[0], gr.RARITY_PURPLE)
+        self.assertEqual(gr.detect_gift_rarity(frame, slots[1])[0], gr.RARITY_GOLD)
+        live_texts = [
+            "赠送礼物", "默契等级", "馨西亚二世", "2", "111/500",
+            "馨西亚二世今日可接受", "3/3 (+0)", "今日可赠送：12", "请选择要赠送的礼物",
+        ]
+        self.assertEqual(gr.parse_daily_gift_quota(live_texts), (3, 3))
+        after_texts = [
+            "赠送礼物", "默契等级", "馨西亚二世", "2", "311/500",
+            "馨西亚二世今日可接受", "2/3 (+0)", "今日可赠送：11", "请选择要赠送的礼物",
+        ]
+        self.assertEqual(gr.parse_daily_gift_quota(after_texts), (2, 3))
+
+    def test_runtime_gift_conversion_injects_live_calibrated_defaults(self):
+        from tasks.ui_config import partner_gift_config_to_runtime
+
+        runtime = partner_gift_config_to_runtime({"启用同谋赠礼": True})
+        self.assertEqual(runtime["Gift Tab Point"], "%.5f,%.5f" % gr.LIVE_GIFT_TAB_POINT)
+        self.assertEqual(len(runtime["Gift Slot Boxes"]), 2)
+        self.assertEqual(runtime["Gift Slot Boxes"][0].split(",")[:2], ["0.03750", "0.78796"])
 
 
 class RecordingJournal:
@@ -427,6 +461,31 @@ class PartnerGiftFlowTest(unittest.TestCase):
         self.assertIn("count", confirms[0])
         self.assertIn("5→4", confirms[0])
 
+    def test_live_post_send_quota_receipt(self):
+        """2026-12-30 实机赠送后 OCR：今日可接受 3/3→2/3，无「已获得」浮层、无好感提示。"""
+        task = FakeGiftTask({"Run Partner Gift": True, "Gift Receipt Timeout": 2.0})
+        task._ocr_seq = [[
+            B("赠送礼物", 100, 60), B("默契等级", 1600, 100), B("馨西亚二世", 1500, 170),
+            B("2", 1700, 180), B("311/500", 1650, 260), B("馨西亚二世今日可接受", 1450, 700),
+            B("2/3 (+0)", 1580, 750), B("今日可赠送：11", 1550, 810),
+            B("请选择要赠送的礼物", 1650, 980),
+        ]]
+        kind, detail = task._gift_wait_receipt((3, 3), None)
+        self.assertEqual(kind, "quota")
+        self.assertIn("3→2", detail)
+
+    def test_string_slot_specs_build_boxes_and_resolve_candidates(self):
+        task = FakeGiftTask({
+            "Run Partner Gift": True,
+            "Gift Slot Boxes": ["0.10417,0.27778,0.05208,0.09259"],
+        })
+        frame = _make_gift_frame(heart_ratio=0.18, bar_bgr=_bgr_from_hsv(142, 180, 200))
+        candidates = task._gift_scan_candidates(frame, [])
+        self.assertEqual(len(candidates), 1)
+        self.assertTrue(candidates[0].is_favorite)
+        self.assertEqual(candidates[0].rarity, gr.RARITY_PURPLE)
+        self.assertEqual((candidates[0].box.x, candidates[0].box.y), (200, 300))
+
     def test_unknown_identity_fails_closed_without_gifting(self):
         slot = B("星辰怀表", 200, 300, 100, 100)
         task = FakeGiftTask({
@@ -509,6 +568,33 @@ class PartnerGiftLiveEntryTest(unittest.TestCase):
                 task._gift_open_tab()
         self.assertIn("gift_talk_prompt_missing", task.shots)
         cursor_click.assert_not_called()
+
+    def test_missing_tab_text_falls_back_only_on_profile_markers(self):
+        task = FakeGiftTask({})
+        confirm = B("确认", 1102, 621, 58, 36)
+        talk = B("对话", 1052, 581, 52, 35)
+        give_entry = B("赠送礼物", 1444, 584, 94, 27)
+        profile = [B("侧写", 40, 60), B("默契等级", 1600, 100), B("馨西亚二世", 1500, 170)]
+        dialog = [B("馨西亚二世暂未被邀请来访，是否前往事务所门口向馨西亚二世赠", 610, 500, 698, 26)]
+
+        def fake_wait_text(text, timeout=None):
+            return {"确认": confirm, "对话": talk, "赠送礼物": give_entry}.get(text)
+
+        with mock.patch.object(task, "_find_boxes", return_value=[]), \
+                mock.patch.object(task, "ocr", side_effect=[profile, dialog, dialog]), \
+                mock.patch.object(task, "_wait_text_box", side_effect=fake_wait_text), \
+                mock.patch.object(task, "cursor_click_box"), \
+                mock.patch.object(task, "_gift_wait_any_textbox", return_value=B("请选择要赠送的礼物", 1656, 979)):
+            self.assertTrue(task._gift_open_tab())
+        self.assertEqual(task.clicks[0], "gift_tab_fallback")
+        self.assertEqual(task.clicks[1], "确认")
+
+        no_marker = FakeGiftTask({})
+        with mock.patch.object(no_marker, "_find_boxes", return_value=[]), \
+                mock.patch.object(no_marker, "ocr", return_value=[B("城中大事", 100, 100)]), \
+                mock.patch("tasks.partner_gift.time.time", side_effect=[0.0, 1.0, 3.0]):
+            self.assertFalse(no_marker._gift_open_tab())
+        self.assertEqual(no_marker.clicks, [])
 
     def test_real_gift_page_ocr_parses_quota_and_affinity(self):
         # 2026-12-28 实机赠送礼物页 OCR 原样（去 UID/延迟）

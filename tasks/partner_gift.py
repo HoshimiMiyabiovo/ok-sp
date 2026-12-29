@@ -1,4 +1,4 @@
-"""白银之城「同谋赠礼 / 每日送礼」子流程与任务壳（offline/planned，默认关闭，入口链路已实机取证）。
+"""白银之城「同谋赠礼 / 每日送礼」子流程与任务壳（默认关闭；2026-12-30 单次赠送闭环已实机验证）。
 
 流程（参考 ok-spa / Xicheng-Z/ok-sp / MaaSilverPalace：识别角色名、多时装头像、红心喜爱与金/紫品质条；
 **2026-12-28 实机取证（1920x1080）**：ESC 菜单「同谋」→ 角色侧写页（馨西亚二世；右上默契等级 2
@@ -7,7 +7,13 @@
 「对话」提示（OCR 框约 (1052,581,52,35)）→ 会话面板出现「赠送礼物」/「离开」→ 点「赠送礼物」
 → 赠送礼物页（左上标题「赠送礼物」、右上默契等级/55/500、右下「…今日可接受 3/3 (+0)」「今日可
 赠送：12」、底部「请选择要赠送的礼物」、左下仅 2 个礼物格：紫色猫玩偶带红心×1、金色水晶球无红
-心×1）。礼物格选择→「赠送」按钮→回执仍未实机验证，未校准前不猜不点；严禁点击购买/商行/交易
+心×1）。
+**2026-12-30 实机（1920x1080，WGC）**：完整跑通单次赠送——侧写页「赠礼」按钮 OCR 可能读成
+「恭赠礼」/漏读（实机点 (828,243)），确认框 → 事务所门口 → Alt+慢点「对话」→ 会话面板「赠送礼物」
+→ 赠送礼物页 → 点第 1 格（详情「自律机械猫咪玩偶 / +200 / 1/1 / 清空选择 / 赠送」）→ 点「赠送」
+**无二次确认**，约 3s 后回到赠礼页：猫玩偶消失、水晶球左移；今日可接受 3/3→2/3、今日可赠送
+12→11、默契 111/500→311/500（+200），无「已获得」浮层。礼物格按实测比例 `LIVE_GIFT_SLOT_RATIOS`、红心在左上角；
+已邀请来访分支、其他角色、满好感与非 1080p 未验证；未校准前不猜不点；严禁点击购买/商行/交易
 行/古董币等付费入口，`启用同谋赠礼` / `Run Partner Gift` 默认 False，关闭时不发送任何输入**）：
 1. 主世界 → ESC → 进入「同谋」页 → 「赠礼」→ 确认前往事务所门口 → Alt+点「对话」→「赠送礼物」；
 2. 逐个处理配置的目标角色（或可见角色，上限 `单次最多处理角色数`）：
@@ -50,6 +56,10 @@ DEFAULT_OVERLAY_TIMEOUT = 5.0
 
 GIFT_ENTRY_TEXTS = ("同谋", "好感")
 GIFT_TAB_TEXTS = ("赠礼", "送礼", "礼物", "喜好")
+# 2026-12-30 实机：侧写页标题/默契等级可作为页面锚点；「赠礼」文字漏读时只在这些锚点命中后
+# 才按校准点 (0.43125, 0.225) 兜底点击。
+GIFT_PROFILE_MARKER_TEXTS = ("侧写", "默契等级")
+GIFT_TAB_WAIT_SEC = 2.5
 GIFT_GIVE_BUTTON_TEXTS = ("赠送", "赠礼", "送礼", "确认赠送")
 GIFT_RECEIPT_TEXTS = ("好感提升", "亲密提升", "赠礼成功", "已获得")
 GIFT_DISMISS_TEXT = "点击空白区域关闭"
@@ -59,7 +69,7 @@ GIFT_UNINVITED_DIALOG_MARKER = "暂未被邀请来访"
 GIFT_TALK_PROMPT_TEXT = "对话"
 GIFT_GIVE_ENTRY_TEXT = "赠送礼物"
 GIFT_PAGE_MARKER_TEXTS = ("请选择要赠送的礼物", "今日可赠送", "今日可接受")
-GIFT_CONFIRM_WAIT_SEC = 3.0
+GIFT_CONFIRM_WAIT_SEC = 5.0
 GIFT_SCENE_TALK_WAIT_SEC = 30.0
 GIFT_PANEL_WAIT_SEC = 12.0
 GIFT_PAGE_WAIT_SEC = 15.0
@@ -75,7 +85,8 @@ GIFT_UI_DEFAULT_CONFIG = {
 }
 
 GIFT_UI_CONFIG_DESCRIPTION = {
-    "启用同谋赠礼": "是否自动向同谋赠送礼物；严禁付费购买，尚未实机校准，默认关闭",
+    "启用同谋赠礼": "是否自动向同谋赠送礼物；2026-12-30 实机只验证了馨西亚二世未邀请来访的单次赠礼，"
+                   "其他角色/已邀请分支/非 1080p 未验证，默认关闭；严禁付费购买",
     "目标角色": "逗号分隔的目标角色名（如「灰姑娘,劳伦」），留空则按当前可见角色处理",
     "礼物筛选策略": "选择只赠送带红心喜爱的礼物，还是优先红心喜爱",
     "品质偏好": "选择礼物品质优先级；默认优先紫色并保留珍贵金色礼物",
@@ -101,7 +112,12 @@ GIFT_UI_CONFIG_TYPE = {
 class PartnerGiftFlowMixin:
     """同谋赠礼子流程（识别角色与多时装头像 → 红心/品质筛选 → 赠礼核验 → 回主世界）。"""
 
-    evidence = EvidenceLevel.PLANNED
+    evidence = EvidenceLevel.LIVE_PARTIAL
+    evidence_note = (
+        "2026-12-30 实机（1920x1080）跑通同谋→侧写页→赠礼→事务所门口→Alt+慢点对话→会话面板→"
+        "赠送礼物页→选第1格猫玩偶→赠送→回执（今日可接受 3/3→2/3、今日可赠送 12→11、默契 111/500→311/500、"
+        "礼物格消失、无「已获得」浮层）；其他角色/已邀请来访分支/满好感/非1080p 未验证，默认关闭"
+    )
 
     # ---------------- 配置读取 ----------------
 
@@ -239,20 +255,66 @@ class PartnerGiftFlowMixin:
                 return None
             self._safe_sleep(0.5)
 
+    def _gift_tab_fallback_box(self):
+        """侧写页「赠礼」按钮兜底框：比例来自 2026-12-30 实机 (828,243)@1920x1080。"""
+        x, y = gift_rules.LIVE_GIFT_TAB_POINT
+        raw = str((getattr(self, "config", None) or {}).get("Gift Tab Point") or "").strip()
+        if raw:
+            try:
+                parts = [p.strip() for p in raw.replace("，", ",").split(",")]
+                if len(parts) == 2:
+                    x, y = float(parts[0]), float(parts[1])
+            except (TypeError, ValueError):
+                pass
+        half_w, half_h = 0.024, 0.016
+        return self.box_of_screen(
+            x - half_w, y - half_h, width=half_w * 2, height=half_h * 2,
+            name="gift_tab_fallback",
+        )
+
+    def _gift_wait_tab_box(self):
+        """找侧写页「赠礼」按钮：精确/包含匹配轮询；只识别到页面锚点时按实机点兜底。"""
+        tab_box = None
+        profile_marker = False
+        deadline = time.time() + GIFT_TAB_WAIT_SEC
+        while True:
+            self._foreground_frame()
+            boxes = list(self.ocr(log=False) or [])
+            texts = [gift_rules.normalize_text(getattr(b, "name", "")) for b in boxes]
+            profile_marker = any(
+                marker in text for text in texts for marker in GIFT_PROFILE_MARKER_TEXTS
+            )
+            for tab in GIFT_TAB_TEXTS:
+                try:
+                    hits = self._find_boxes(tab)
+                except Exception:
+                    hits = []
+                if hits:
+                    tab_box = hits[0]
+                    break
+            if tab_box is None:
+                # 实机 OCR 常把「赠礼」读成「恭赠礼」或漏读，按包含匹配再看一遍
+                for box, text in zip(boxes, texts):
+                    if any(gift_rules.normalize_text(tab) in text for tab in GIFT_TAB_TEXTS):
+                        tab_box = box
+                        break
+            if tab_box is not None or profile_marker or time.time() >= deadline:
+                break
+            self._safe_sleep(0.4)
+        if tab_box is None and profile_marker:
+            self.log_info("同谋赠礼：未识别到「赠礼」文字，按侧写页校准点点击")
+            tab_box = self._gift_tab_fallback_box()
+        return tab_box
+
     def _gift_open_tab(self):
-        """从同谋侧写页走到「赠送礼物」页并确认到达（2026-12-28 实机路径）。
+        """从同谋侧写页走到「赠送礼物」页并确认到达（2026-12-28/30 实机路径）。
 
         路径：点「赠礼」→ 未邀请确认框「确认」→ 等加载到事务所门口 → 按住 Alt 点「对话」
         提示 → 会话面板点「赠送礼物」→ 等「请选择要赠送的礼物/今日可赠送/今日可接受」。
+        「赠礼」按钮 OCR 不稳时只在识别到侧写页锚点（侧写/默契等级）后按实机点兜底；
         任何一步没出现预期文案都 fail-closed 返回 False（不猜路径、不盲点）。
         """
-        self._foreground_frame()
-        tab_box = None
-        for tab in GIFT_TAB_TEXTS:
-            hits = self._find_boxes(tab)
-            if hits:
-                tab_box = hits[0]
-                break
+        tab_box = self._gift_wait_tab_box()
         if tab_box is None:
             self.log_info("同谋赠礼：当前页未识别到「赠礼」入口，跳过")
             return False
@@ -296,12 +358,44 @@ class PartnerGiftFlowMixin:
                 "同谋赠礼：点击「赠送礼物」后未确认进入赠送礼物页",
                 "gift_page_failed",
             )
+        self._safe_sleep(0.5)
         self.log_info("同谋赠礼：已进入赠送礼物页")
         return True
 
+    def _gift_resolve_slot_boxes(self, specs):
+        """把 `Gift Slot Boxes` 解析成 Box：Box 对象、dict、4 元组或归一化字符串 `x,y,w,h`。"""
+        boxes = []
+        for idx, spec in enumerate(specs or ()):
+            try:
+                if hasattr(spec, "width") and hasattr(spec, "x"):
+                    boxes.append(spec)
+                    continue
+                if isinstance(spec, dict):
+                    x, y = float(spec.get("x")), float(spec.get("y"))
+                    w, h = float(spec.get("width")), float(spec.get("height"))
+                elif isinstance(spec, str):
+                    parts = [p.strip() for p in spec.replace("，", ",").split(",")]
+                    if len(parts) != 4:
+                        continue
+                    x, y, w, h = (float(p) for p in parts)
+                elif isinstance(spec, (tuple, list)) and len(spec) == 4:
+                    x, y, w, h = (float(p) for p in spec)
+                else:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if not (0.0 <= x < 1.0 and 0.0 <= y < 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+                continue
+            boxes.append(self.box_of_screen(
+                x, y, width=w, height=h, name=f"gift_slot_{idx + 1}",
+            ))
+        return boxes
+
     def _gift_scan_candidates(self, frame, ocr_boxes):
         """从当前礼物页提取候选格子（支持配置网格框或基于 OCR 数量框构造）。"""
-        grid_boxes = (getattr(self, "config", None) or {}).get("Gift Slot Boxes") or ()
+        grid_boxes = self._gift_resolve_slot_boxes(
+            (getattr(self, "config", None) or {}).get("Gift Slot Boxes") or ()
+        )
         candidates = []
         if grid_boxes:
             for idx, box in enumerate(grid_boxes):
@@ -556,7 +650,8 @@ class PartnerGiftFlowMixin:
 class PartnerGiftTask(PartnerGiftFlowMixin, GameTaskBase):
     """同谋赠礼独立调试壳（任务页隐藏；默认关闭）。"""
 
-    evidence = EvidenceLevel.PLANNED
+    evidence = EvidenceLevel.LIVE_PARTIAL
+    evidence_note = PartnerGiftFlowMixin.evidence_note
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

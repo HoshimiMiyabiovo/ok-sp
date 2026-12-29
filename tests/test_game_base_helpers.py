@@ -157,5 +157,28 @@ class CursorClickBoxTest(unittest.TestCase):
         task.send_key_down.assert_not_called()
 
 
+class ClaimJournalGuardLogTest(unittest.TestCase):
+    def test_pending_journal_logs_reason_before_raising(self):
+        # 2026-12-29 11:31 实机：LauncherTask 撞上 daily-pending.json 只抛异常、不落日志，
+        # runner 取上一行界面日志误报成「标题页已消失，游戏进入加载」；先在日志里写明原因。
+        from tasks.framework.journal import PendingOperationError
+
+        class PendingJournal:
+            path = "configs/daily-pending.json"
+
+            def assert_clear(self):
+                raise PendingOperationError("存在未核验记录 stamina:claim_training_reward")
+
+        task = WaitTask([True], [])
+        task._claim_journal_override = PendingJournal()
+        with self.assertRaises(TaskDisabledException) as ctx:
+            task._assert_claim_journal_clear()
+        self.assertIn("daily-pending.json", str(ctx.exception))
+        self.assertIn("人工核对", str(ctx.exception))
+        self.assertEqual(len(task.logs), 1)
+        self.assertIn("待核验记录阻止操作", task.logs[0])
+        self.assertIn("daily-pending.json", task.logs[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

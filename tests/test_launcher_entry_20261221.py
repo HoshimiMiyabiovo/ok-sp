@@ -50,6 +50,14 @@ class LauncherEntryFlowTest(unittest.TestCase):
                 task._handle_entry_flow()
         self.assertIn("小月卡", str(ctx.exception))
 
+    def test_timeout_result_does_not_raise_and_logs_warning(self):
+        task = FakeLauncher({"自动领取小月卡": True})
+        result = SimpleNamespace(status="timeout", reason="没有登录/月卡/异常页面，也没有未核验的领取",
+                                 login_clicks=0, monthly_claim_clicks=0, monthly_close_clicks=0)
+        with mock.patch.object(LauncherTask, "run_entry_flow", create=True, return_value=result):
+            task._handle_entry_flow()
+        self.assertTrue(any("不改判失败：继续等主世界确认" in line for line in task.logs))
+
     def test_preview_privacy_processor_installed_in_config(self):
         import config as config_module
         processor = config_module.config.get("screenshot_processor")

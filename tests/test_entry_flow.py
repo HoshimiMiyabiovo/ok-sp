@@ -2,7 +2,7 @@
 
 覆盖：纯识别区域与风险词、两帧稳定、一键登录只点一次、验证码/协议停下等待手动、
 小月卡领取与关闭各最多点一次 + 补点一次、关闭自动领取时停止提示、ActionJournal 账本、
-timeout 失败取证与超时/宽限期逻辑。全部离线，不连真实窗口，不发真实输入。
+timeout 失败取证与超时/宽限期逻辑、纯等主世界超时降级（RESULT_TIMEOUT）。全部离线，不连真实窗口，不发真实输入。
 """
 
 import os
@@ -20,7 +20,7 @@ from tasks.entry_flow import (
     ENTRY_CONFIG_LOGIN_KEY, ENTRY_CONFIG_MONTHLY_KEY, EntryCue, EntryFlowController,
     EntryFlowTask, EntryRegions, KIND_AUTH, KIND_IDLE, KIND_LOGIN_UNCONFIRMED, KIND_MONTHLY,
     KIND_MONTHLY_CLOSE, KIND_REVIEW, KIND_SAVED_LOGIN, RESULT_COMPLETED, RESULT_DISABLED,
-    RESULT_STOPPED, classify_entry_rows, entry_rows_from_boxes,
+    RESULT_STOPPED, RESULT_TIMEOUT, classify_entry_rows, entry_rows_from_boxes,
 )
 from tasks.framework.evidence import EvidenceLevel
 from tasks.framework.journal import PendingOperationError
@@ -467,6 +467,7 @@ class EntryFlowTaskDefaultsTest(unittest.TestCase):
                     "Monthly Give Up Seconds", "World Grace Seconds"):
             self.assertIn(key, task.default_config)
             self.assertIn(key, task.config_description)
+        self.assertIn("纯等主世界超时", task.config_description["Entry Timeout Seconds"])
 
 
 class EntryFlowRunnerTest(unittest.TestCase):
@@ -597,6 +598,62 @@ class EntryFlowRunnerTest(unittest.TestCase):
         self.assertTrue(any("不重复点击" in line for line in task.logs))
         joined = chr(10).join(task.logs)
         self.assertNotIn(FAKE_PHONE, joined)
+
+    def test_idle_timeout_returns_timeout_without_failure_evidence(self):
+        journal = FakeJournal()
+        task = FakeEntryTask(
+            config={ENTRY_CONFIG_LOGIN_KEY: True, "Entry Timeout Seconds": 2.0,
+                    "Entry Poll Seconds": 0.5},
+            frames=[[]],
+            journal=journal,
+        )
+        result = run_with_admin(task, FakeClock())
+        self.assertEqual(result.status, RESULT_TIMEOUT)
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.failures, [], "纯等主世界超时不再截图 + 全量 OCR 判失败")
+        self.assertEqual(journal.calls, [], "没有领取动作，不写账本")
+        self.assertIn("交回主世界确认", result.reason)
+        self.assertTrue(any("交回主世界确认" in line for line in task.logs))
+
+    def test_monthly_claimed_and_closed_then_idle_timeout_degrades_cleanly(self):
+        journal = FakeJournal()
+        task = FakeEntryTask(
+            config={ENTRY_CONFIG_LOGIN_KEY: False, ENTRY_CONFIG_MONTHLY_KEY: True,
+                    "Entry Timeout Seconds": 3.0, "Entry Poll Seconds": 0.5,
+                    "World Grace Seconds": 1.0},
+            frames=[monthly_boxes(), monthly_boxes(), close_boxes(), close_boxes(), []],
+            journal=journal,
+        )
+        result = run_with_admin(task, FakeClock())
+        self.assertEqual(result.status, RESULT_TIMEOUT)
+        self.assertEqual(result.monthly_claim_clicks, 1)
+        self.assertEqual(result.monthly_close_clicks, 1)
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "confirm"])
+        self.assertFalse(journal.has_pending(), "奖励页回执已确认，超时不再留 pending")
+        self.assertEqual(task.failures, [])
+
+    def test_timeout_with_unverified_claim_still_fails_and_keeps_pending(self):
+        journal = FakeJournal()
+        task = FakeEntryTask(
+            config={ENTRY_CONFIG_LOGIN_KEY: False, ENTRY_CONFIG_MONTHLY_KEY: True,
+                    "Entry Timeout Seconds": 2.0, "Entry Poll Seconds": 0.5},
+            frames=[monthly_boxes(), monthly_boxes(), []],
+            journal=journal,
+        )
+        with self.assertRaises(TaskDisabledException):
+            run_with_admin(task, FakeClock())
+        self.assertEqual(task.failures[-1][1], "entry_flow_timeout")
+        self.assertEqual([call[0] for call in journal.calls], ["begin", "uncertain"])
+        self.assertTrue(journal.has_pending(), "月卡点了没回执仍判失败并保留 pending")
+
+    def test_debug_shell_run_raises_timeout(self):
+        task = FakeEntryTask()
+        with mock.patch.object(task, "run_entry_flow", return_value=SimpleNamespace(
+                status=RESULT_TIMEOUT, reason="纯等主世界超时", login_clicks=0,
+                monthly_claim_clicks=0, monthly_close_clicks=0)):
+            with self.assertRaises(TaskDisabledException) as ctx:
+                task.run()
+        self.assertIn("纯等主世界超时", str(ctx.exception))
 
     def test_late_monthly_popup_during_world_grace_is_handled(self):
         state = {"login_clicked": False, "close_clicked": False}

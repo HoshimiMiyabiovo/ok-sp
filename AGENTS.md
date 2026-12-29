@@ -475,7 +475,7 @@
   步，找沙漏上方 `training_claim_marker` 书页徽记（源图 `training_claim_world.png` bbox (934,290,39,27)）
   或画面中央「Nm」距离文字（6m/3m）→ 把徽记对到画面中间 → W 小步靠近（`Approach Step Seconds`/`Max Approach Steps`，
   走过头再 S 小步）直到出现「F 领取奖励」；只看到「F 开启历练」= 本轮未通关，失败取证；
-  转满一圈/45s 超时仍无提示也失败取证 → 按 F → 弹窗 OCR 必须同时命中「可消耗精力」「请确认是否领取」
+  转满一圈/定位超时（`Claim Locate Timeout`，默认 120s；2026-12-29 由 60s 上调）仍无提示也失败取证 → 按 F → 弹窗 OCR 必须同时命中「可消耗精力」「请确认是否领取」
   「放弃奖励」、底部「领取奖励」、两档选项（x1 30 / x2 60）与右上精力（120/240）→ 按
   `Claim Reward Multiplier`（默认 1=30，2=60）用蓝底占比 `option_highlight_scores`（选中 0.925/未选中 0.003，
   阈值 0.30+领先 0.20）核对选中档位，选错先点目标档位后复核，判不出/复核失败直接失败、绝不点确认 →
@@ -485,7 +485,7 @@
   **不点「放弃奖励」/「再来一次」**（未授权/未取证）。副本内 `_update_dungeon_progress()` 只读 OCR
   「击败所有敌人：N/10」与倒计时（02:27.35→秒）写日志/进入失败取证。
   离线测试 `tests/test_training_claim.py`（规则/流程/账本/失败分支）+ `tests/test_launcher_page.py` 识别回归。
-  **实机尚未验收**：相对鼠标位移（SendInput）能否转镜头、步长、弹窗/选中态 OCR、点击后精力 120→90。
+  **实机验收进展**：相对鼠标位移转镜头/步长、弹窗/选中态 OCR、x1 30 与 x2 60（双倍角标回执）领奖均已实机通过（见 2026-12-26 / 2026-12-29 节）。
 - **2026-12-27 沙漏白光校验 + 转身找回（14:38/14:55 实机两次 `training_claim_prompt_not_found` 复盘）**：
   ① 书页徽记模板 0.912 会命中背景/任务同类书页图标（14:38 帧图标正下方**没有白光、没有距离**，
   角色被带去 NPC 堆）；现在模板命中必须同时在徽记正下方找到沙漏白色光晕（HSV 亮白低饱和 V≥235/S≤45、
@@ -843,7 +843,8 @@
   页面跳过行录）；启动阶段 `entry_flow.py` 以 `EntryFlowMixin` 接入 `LauncherTask._handle_entry_flow`，
   `启用一键登录`/`自动领取小月卡` 都关时不进入流程（保持旧启动链），开启后标题页之后/主世界确认之前
   处理登录页唯一脱敏手机号+一键登录、小月卡「点击领取」+「点击空白区域关闭」；验证码/输账号/协议只等待
-  手动不点击。
+  手动不点击；`Entry Timeout Seconds` 超时时，只有无未核验领取、无登录/月卡/异常页面、上一帧 idle 的纯等主世界
+  超时返回 `RESULT_TIMEOUT` 交回启动链的 300s 主世界确认，其余仍截图 + 全量 OCR 报错。
 - **历练增强**：`training_dungeons.py` 补全 5 分类（行装整顿：狼王的狩猎/督察的管制/乱党的骚动/滚石的
   炮火）；`training_plan.py` 纯逻辑：`Training Category/Dungeon/Difficulty(auto|1-6)/Select Difficulty/
   Multiplier(single|double|auto)/Max Runs/Stamina Budget/Reserve Stamina/Queue`，预算含首场（单场可 0）、
@@ -998,9 +999,14 @@
   `_gift_open_tab` 改为走完整实机链路并在缺任一预期文案时 fail-closed 返回 False；`_run_partner_gift`
   未进入赠礼页时跳过不猜；`parse_daily_gift_quota` 跳过默契/好感/进度行与分母 >20（实机同屏
   `55/500` 与 `3/3` 会先误命默契进度，已回归）。
-- 仍未实机：礼物格选中态/「赠送」按钮/回执（次数、数量、好感、浮层）、禁买入口真实表现、已邀请
-  来访时无确认框的分支（当前 fail-closed 跳过）、`Gift Slot Boxes` 与红心/品质检测在真实页面的
-  命中（实机红心在图标左上、品质是紫/金边框，现有 detect 假设需核对）、满好感状态、skin_1 槽位。
+- 仍未实机：已邀请来访时无确认框的分支（当前 fail-closed 跳过）、其他角色/多时装头像（skin_1 占位）、
+  满好感状态、非默认礼物筛选策略与多份连送、当日次数用尽/全部送完后的收尾、`目标角色` 多角色循环、
+  非 1080p、真实任务内 ActionJournal 的写入/确认（本轮探针直接走页面，代码路径已按相同步骤固化）。
+  **2026-12-30 已实机补齐单次赠送闭环**（见下方「2026-12-30 提权实机」节）：礼物格选中态、
+  「赠送」无二次确认、回执（今日可接受 `3/3→2/3`、今日可赠送 `12→11`、默契 `111/500→311/500`、
+  红心礼物格消失、无「已获得」浮层）；红心在礼物图标**左上角**、品质条在底部，两格礼物比例已固化
+  为 `LIVE_GIFT_SLOT_RATIOS`；侧写页「赠礼」按钮 OCR 不稳，实机点 (828,243)，代码加了只认
+  「侧写/默契等级」页面锚点的兜底点。evidence 上调 `LIVE_PARTIAL`、默认仍关闭。
 
 **测试**：`tests/test_telegraph.py`（实机 OCR 原样回归 2 卡/4 空栏/insufficient_messages/ESC 第二页
 on_page=False + 翻页路径）、`tests/test_partner_gift.py`（实机入口链路/无确认框不盲点/缺对话提示
@@ -1017,8 +1023,89 @@ on_page=False + 翻页路径）、`tests/test_partner_gift.py`（实机入口链
   跳过（「于采集区获取」此前已由「采集」跳过）；`Training Goal Skip Non Stamina` 默认 True 时生效。
 - 回归：`tests/test_training_goal.py` 新增 `test_world_boss_and_region_goal_cards_are_non_stamina`
   （截图同款 3 条卡片解析 / 只选「燃烧实验」/ 仅剩大世界条时返回跳过原因而非选中）。
-- 本机 `configs/StaminaTask.json`「历练分类」=`培养目标`、「培养目标材料范围」=`全部材料`（2026-12-28 已切回，未实机跑过一轮）。
+- 本机 `configs/StaminaTask.json`「历练分类」=`培养目标`、「培养目标材料范围」=`全部材料`（2026-12-28 切回；
+  2026-12-29 实机 5 轮期间曾临时切「日常筹备」，收尾已按备份恢复为「培养目标」，见 2026-12-29 节）。
 - 尚未实机验证：真实「培养目标」总览页上未解锁/未知来源条目的跳过表现。
+
+## 2026-12-29 提权实机（一条龙 5 轮）：x2 领奖回执 / 培养目标滚动 / 沙漏超时 / 传送点判定
+
+11:19 战败复盘后按使用者要求提权实机（`LauncherTask` 冷启动 + `OneDragonTask` 5 轮，12:11–12:41），
+逐轮证据在 `docs/validation.md` 历练行；本机临时配置已恢复（`configs/StaminaTask.json` 历练分类=培养目标），
+之后不再实机复跑，以下改动均离线回归通过、待下次实机确认。
+
+- **x2 领奖回执（已实机跑通，`tasks/training_rules.py` / `tasks/training_claim.py`）**：12:15 第 1 轮弹窗
+  189/240 默认选中 x1 → 改点 x2「消耗x60获取2倍奖励」→ 蓝底选中态复核通过 → 结算页「历练成功」显示
+  「消耗：30」但「获得」区出现 4 个「双倍」角标（11:19 那轮 3 个）；下一轮场景精力 129/240，实扣 60。
+  `verify_claim_receipt` 在「所选档位 = 基础档×2 + 结算页读到基础档消耗 + 至少 1 个双倍角标」时按 x2
+  采信并记 60 精力，其余不一致仍 mark_uncertain + 失败、不重复点击；`count_double_badges` 统计角标数。
+  回归 `tests/test_training_claim.py`（新增 2 项 + 4 角标判定）。
+- **培养目标清单滚动（已实机生效，`tasks/stamina.py`）**：资源清单顶部常驻不耗体力途径（于采集区获取 /
+  大世界击败…），可刷副本条目会折叠到下方；当前视野「无符合条件的可刷条目」时在清单区域向下滚轮
+  （`GOAL_SCROLL_MAX_STEPS=6`，内容签名不再变化即停），实机 12:13/12:15 两轮都选到「凶手的执意」
+  （手法积累）并进入领奖。补了滚动/选中的日志。回归 `tests/test_training_goal.py`（新增 2 项）。
+- **沙漏定位超时 60→120s（`tasks/training_claim.py`）**：12:38 第 1 轮 60s 到点时刚把 10m 沙漏候选
+  对到 `err=-78px`（容差内）就被判超时；恢复 3 次失效重置 + 整圈重扫已吃掉约 50s。`Claim Locate Timeout`
+  默认改 120（配置说明同步）。注意该轮最终仍 `training_claim_prompt_not_found`：主城任务书页图标
+  （与徽记同模板）仍会干扰初始获取，120s 只给对齐/逼近留余量，不是消除误匹配。
+- **快速移动到达判定竞态（`tasks/stamina.py`，第 5 轮 `stamina_arrive_failed` 修复）**：12:41 点「快速移动」后
+  角色已到副本传送点（沙漏在 4m 前），但旧 `_at_entrance` 只在主世界画面找副本名/分类名，只能靠地图页
+  未关闭时残留文字碰巧命中（同日第 4 轮 pass、第 5 轮 fail）。`_at_entrance` 新增 `quick_move_clicked`：
+  快速移动已点 + 主世界 HUD 已出现 + 「快速移动」按钮消失即判到达，随后仍由走近沙漏识别「开启历练」把关；
+  `_wait_at_entrance_status` / `_wait_goal_entry_arrival` / `_wait_weekly_entry` 同步传参。回归
+  `tests/test_stamina.py`（+3 项）与 `tests/test_training_goal.py`（+1 项）。
+- **待核验账本拦截原因落日志（`tasks/game_base.py`）**：11:31 第 2 次运行 `LauncherTask` 在入口被 11:19
+  留下的 `configs/daily-pending.json` 拦住；ok-script 只打印 `TaskDisabledException, continue` 不带异常
+  message，GameAuto 模块 runner 取上一行界面日志误报成「标题页已消失，游戏进入加载」。现在
+  `_assert_claim_journal_clear` 抛错前先 `log_info("待核验记录阻止操作: …")`，runner 可取到真实原因。
+  回归 `tests/test_game_base_helpers.py`（+1 项）。该账本经人工核对（场景精力 210，确认 x2 实扣 60）后
+  已备份到 `.temp/backup_20261229/daily-pending.json.manual_verified` 并删除。
+- **未实证、不猜**：第 2–4 轮回主世界后均找不到沙漏（12:17 幽灵化画面、12:32 屋顶 `翻找`、12:38 广场
+  沙漏候选），日志里 `击败所有敌人` 停在 0/1 或 7/10、倒计时仍剩 2:04–2:38，疑似未通关/战败后直接被送回
+  主世界且无可识别的「战斗失败」页（OCR 无「战斗失败 / 复苏」），但缺失败画面取证，不新增失败页文案；
+  仍按 fail-safe 在沙漏定位阶段失败且不发领奖输入。右键「观察」模式与战斗右键化解的边界也未验收。
+
+## 2026-12-30 凌晨提权实机（收尾）：冷启动补验 / 地图快速移动 / 同谋赠礼单次闭环
+
+使用者要求继续验证「尚未实机」清单，验证到同谋赠礼后改为**停止实机、固化代码**。
+开局发现 23:13 的游戏进程无可见窗口（网络在 23:27 已退出、CPU 仍空转，按残留处理）；结束 4 个
+`SilverPalace*` 进程后，00:27–00:30 由 `AutoStartGameTask` → `LauncherTask` 冷启动 149s 回到主世界；
+随后只做了地图快速移动与同谋赠礼两项实机，其余功能本轮未动、不再实机验证。临时实机工具/截图在
+`.temp/live`（不入库），逐轮证据进 `docs/validation.md` 对应行。
+
+- **冷启动补验**：启动器 → 客户端 → 标题页 → 主世界全程 149s（预钩子 00:27:42→00:29:58 进入主世界，
+  排队的 `LauncherTask` 再接管确认）；entry flow「登录点击 0 次、月卡领取 0 次、奖励页关闭 0 次」
+  正常完成（本次未触发 `RESULT_TIMEOUT` 降级分支），主世界三特征全命中。12-29 的 HUD 模板重切 +
+  12-30 00:10 的入口超时降级均离线回归通过；`RESULT_TIMEOUT` 分支仍只有离线测试。
+- **地图快速移动（`tasks/map_fast_travel.py`）**：M 开大地图（临河区 / 探索度 5.35%）、按住 ESC 0.08s
+  关回主世界；可点的是地图图标、地标文字不可点：
+  - 蓝色菱形「思维图钉」(1041,592) → 面板「思维图钉 / 爵区莫戈街临河区 / 快速移动」→ 点「快速移动」
+    → 回主世界（任务距离 856m→34m）；地图体力 133/240→134/240（自然恢复），**不扣精力**；
+  - 深色菱形活动图标 (1156,134) → 「英雄的道路 / 消耗精力：30 / 快速移动」→ 点「快速移动」→
+    回主世界「英雄的道路 / 手法积累」入口；地图体力 134/240→135/240，**快速移动不扣 30 精力**
+    （该数值是活动进入消耗，不是传送费）；
+  - 点蓝色菱形 (388,254) 会把地图视图切到临河区，不是打开传送面板。
+  `MapFastTravelTask` 仍只负责「面板已出现时自动点快速移动」，本轮由探针点击按钮（OCR 面板解析、
+  决策与点击同一路径）；`fast_travel_to_waypoint` 按名称匹配地标文字实机无效，自动选图标未做；
+  evidence→`LIVE_PARTIAL`，默认关闭。
+- **同谋赠礼（`tasks/partner_gift.py` / `partner_gift_rules.py`）**：单次赠送闭环跑通——同谋 →
+  侧写页（「赠礼」OCR 不稳，实机点 (828,243)）→ 确认框 → 事务所门口（加载约 7-8s）→
+  Alt+慢点「对话」(1078,598) → 会话面板「赠送礼物」(1491,598) → 赠礼页 → 点第 1 格
+  （自律机械猫咪玩偶 +200 / 1/1 / 清空选择 / 赠送）→ 点「赠送」**无二次确认** → 约 3s 回到赠礼页：
+  猫玩偶消失、水晶球左移；今日可接受 3/3→2/3、今日可赠送 12→11、默契 111/500→311/500（+200），
+  无「已获得」浮层；ESC 回事务所门口。固化：
+  - `GIFT_HEART_ROI` 默认改左上 45%×45%（实机红心在左上，旧右上 ROI 恒 False）；
+  - `LIVE_GIFT_SLOT_RATIOS` 两格礼物比例 (72,851,79,83)/(166,852,79,80) 经
+    `partner_gift_config_to_runtime` 注入 `Gift Slot Boxes`（运行期支持归一化字符串 `x,y,w,h`）；
+  - 侧写页「赠礼」按钮：精确/包含 OCR 轮询，漏读时只在识别到「侧写/默契等级」锚点后按校准点
+    `LIVE_GIFT_TAB_POINT=(0.43125,0.225)` 兜底；确认框等待 3→5s；
+  - 夹具 `ok_templates/partner_gift_page.png`（UID/延迟已涂黑），`tests/test_partner_gift.py`
+    （真实页红心/品质/3/3 读数、字符串格子、回执 2/3、tab 兜底）与 `tests/test_launcher_page.py`
+    （真实 OCR + 无 UID）回归；evidence→`LIVE_PARTIAL`，默认仍关闭。
+  未实机：已邀请来访分支、其他角色/多时装头像、满好感、非默认策略/多份连送、非 1080p、真实任务内
+  ActionJournal 闭环（代码按同一路径固化，离线覆盖）。
+- **未实机不猜**：地图自动选图标、`fast_travel_to_waypoint(target_name)`、赠礼已邀请分支/多角色，
+  以及清单里其余功能（阶段计划、发报、咖啡、红藤、派遣、补活跃、悬赏、旅馆、骑术、剧情、线索、
+  视觉导航）本轮未做；按 `docs/validation.md` 原口径保持默认关闭/PLANNED/OFFLINE。
 
 ## 变更记录
 ## 2026-12-29 提权实机（只读）：大地图快速传送 + 主世界 HUD 模板修复
@@ -1032,6 +1119,15 @@ on_page=False + 翻页路径）、`tests/test_partner_gift.py`（实机入口链
   `main_world_key_alt` bbox (1814,94,50,23) 并重新 `generate_templates`；实机帧 `ok_templates/main_world_beige_1229.png`
   三特征 1.000，旧主世界帧 1.000，标题/ESC/待办/大地图等负样本 <0.56。注意 `tests/test_launcher_page.py` 的
   `MAIN_WORLD_FEATURES` 已同步新 bbox；以后改模板必须同步该字典。**修复后未再跑冷启动实机**。
+  （2026-12-30 已补验冷启动通过，见下方「2026-12-30 提权实机」节。）
+- **入口流程纯等主世界超时降级（`tasks/entry_flow.py` / `tasks/launcher.py`）**：新增 `RESULT_TIMEOUT`；
+  `run_entry_flow` 超时时，若没有未核验的领取（`owed_token is None`）、没有登录/月卡/异常页面要人工处理
+  （`last_manual_reason == ""`）且上一帧 cue 为 idle，则不再 `_fail_with_evidence`，只记日志返回 `RESULT_TIMEOUT`；
+  `LauncherTask._handle_entry_flow` 记告警后交回 `_enter_game` 的 300s 主世界确认（真没进去仍由
+  `_raise_enter_game_failed` 截图 + 全量 OCR 报错）。月卡点了没回执、月卡页卡住、登录页点完不动、需人工处理页
+  超时继续失败取证；`EntryFlowTask` 调试壳仍对 `RESULT_TIMEOUT` 抛错。这样加载慢/主世界 HUD 未命中只是慢，
+  不再在 entry flow 把整次启动判死。根因（H 模板含背景 0.67）见上条。回归 `tests/test_entry_flow.py`（+4 项）与
+  `tests/test_launcher_entry_20261221.py`（+1 项）。
 - **M 大地图（`map_fast_travel.py` / `map_travel_rules.py`）**：
   - 主世界按 `m` 打开大地图，ESC 关闭回主世界；地图左上角是「<区域名> / 探索度 N%」，**没有「地图」标题**。
     已加 `MAP_EXPLORE_TEXTS = ("探索度",)`：左上角（`cy <= 0.18h`、`cx <= 0.30w`）且含 `%` 也算大地图界面
@@ -1042,8 +1138,10 @@ on_page=False + 翻页路径）、`tests/test_partner_gift.py`（实机入口链
   - 实机夹具 `ok_templates/map_fast_travel_open_1229.png`（无面板，探索度 2.73%）/ `map_fast_travel_panel_1229.png`
     （电激实验面板）均已涂黑左下 UID/延迟，并在 `tests/test_launcher_page.py` 真 OCR 回归；
     `tests/test_map_fast_travel.py` 加实机 OCR 规则/任务测试（共 12 项）。
-  - **本轮未点击「快速移动」**：传送结果与「消耗精力：30」是否由快速移动扣除都未实机确认；`MapFastTravelTask`
-    仍默认关闭、evidence 保持 `OFFLINE_VERIFIED`。下次实机先确认「快速移动」不扣精力，再验收点击→传送→回主世界。
+  - **2026-12-30 已补验「快速移动」**：思维图钉与「英雄的道路」两条快速移动均实机跑通
+    （点击 → 传送回主世界；地图体力 133→134 / 134→135 仅自然恢复），**快速移动不扣精力**；
+    「消耗精力：30」是活动进入消耗而非传送费；`MapFastTravelTask.evidence` 上调 `LIVE_PARTIAL`、
+    默认仍关闭（详见下方「2026-12-30 提权实机」节）。
 - **自动收集线索（`clues_flow.py`）**：本轮未实机覆盖，仍无实机模板/夹具；实机主世界 HUD 右下角可见鼠标左键「抓取」/
   右键「观察」，右键可能进入观察/线索收集界面（待下轮只读确认入口与「寻找线索/结束观察」真实文案/区域）。
 - **7 个页面骨架任务**：未改动，仍 `PLANNED`/`visible=False`/默认关闭（`tests/test_flow_skeletons.py` 锁定）；

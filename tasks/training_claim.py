@@ -168,7 +168,10 @@ CLAIM_INVALID_CONFIRM_FRAMES = 2         # 连续 N 帧追踪候选无效才清 
 CLAIM_MAX_TURN_AROUNDS = 2           # 走路中白光+徽记消失（疑似走过、在背后）时最多转身找回次数
 DEFAULT_CLAIM_MAX_WALK_STEPS = 24   # 闭环逼近单轮最大 W 步数（不低于 Max Approach Steps）
 DEFAULT_CLAIM_MULTIPLIER = 1
-DEFAULT_CLAIM_LOCATE_TIMEOUT = 60
+# 2026-12-29 实机 5 轮：回到主世界后先撞上假书页/背景白光候选，3 次追踪失效重置 + 重扫已耗 ~50s；
+# 12:38 那轮 60s 到点时刚把沙漏候选（10m, err=-78px）收进容差就被判超时；12:41 同一位置确认沙漏
+# 在 4m 处（传送到位但被旧到达判定挡住）。放宽到 120s，给对齐/逼近留出余量。
+DEFAULT_CLAIM_LOCATE_TIMEOUT = 120
 DEFAULT_CLAIM_SCAN_TURN_PIXELS = 1800
 DEFAULT_CLAIM_SCAN_MAX_TURNS = 36
 DEFAULT_CLAIM_TURN_SETTLE_SEC = 0.25
@@ -202,7 +205,7 @@ TRAINING_CLAIM_CONFIG_DESCRIPTION = {
         "通关后回沙漏「领取奖励」选哪档精力：1=消耗 x30 领奖励（默认，实机弹窗默认选中）；"
         "2=消耗 x60 领 2 倍奖励。选错档位会先点目标档位并复核选中态，判不出选中态/复核失败"
         "直接失败取证，不在未确认档位时点「领取奖励」"),
-    "Claim Locate Timeout": "回到主世界后寻找沙漏「领取奖励」提示的总超时秒数（默认 60）",
+    "Claim Locate Timeout": "回到主世界后寻找沙漏「领取奖励」提示的总超时秒数（默认 120）",
     "Claim Scan Turn Pixels": (
         "寻找沙漏时每次横向转镜头的鼠标相对单位数（默认 1800；按半窗宽拆段、每段前归中/锚定并经 "
         "mouse_event 相对位移与输入守卫发送，实机灵敏度差异可按此键微调）"),
@@ -1561,14 +1564,25 @@ class TrainingClaimFlowMixin:
         self.log_info(
             f"点击「{prompt_text}」确认领奖（x{multiplier}，消耗 x{cost} 精力，"
             f"当前精力 {current}/{maximum}）: {button}")
+        single_cost = next(
+            (int(item["cost"]) for item in view["options"] if int(item["multiplier"]) == 1), None)
+        if multiplier == 2 and single_cost is not None:
+            # 2026-12-29 实机 x2：结算页「消耗」仍显示基础档 30（游戏文案），但「获得」区出现
+            # 「双倍」角标、场景精力实扣 60；x2 回执接受这两种证据（见 training_rules）。
+            expected_effect = (
+                f"点击后出现「{success_text}」结算页且「消耗：{cost}」"
+                f"（或显示基础档「消耗：{single_cost}」且「获得」区出现「双倍」角标）"
+                f"（领奖前精力 {current}/{maximum}）")
+        else:
+            expected_effect = (
+                f"点击后出现「{success_text}」结算页且「消耗：{cost}」"
+                f"（领奖前精力 {current}/{maximum}）")
         token = self._begin_claim(
             module_id="stamina",
             action_id="claim_training_reward",
             expected_page=prompt_text,
             target_key=f"{self._box_text(button)}@{round(button.x)},{round(button.y)}",
-            expected_effect=(
-                f"点击后出现「{success_text}」结算页且「消耗：{cost}」"
-                f"（领奖前精力 {current}/{maximum}）"),
+            expected_effect=expected_effect,
         )
         try:
             self.click(button, after_sleep=1.5)
@@ -1579,13 +1593,14 @@ class TrainingClaimFlowMixin:
 
     # ---------------- 回执核验 / 退出历练 ----------------
 
-    def _wait_training_success(self, token, cost, stamina, run_index):
+    def _wait_training_success(self, token, cost, stamina, run_index, base_cost=None):
         prompt_text = self._claim_prompt_text()
         success_text = self._training_success_text()
         exit_text = self._exit_training_text()
         deadline = time.time() + max(1, self._ui_timeout())
         success = False
         result_cost = None
+        double_badges = 0
         while True:
             self._foreground_frame()
             texts = [self._box_text(box) for box in (self.ocr(log=False) or [])]
@@ -1593,11 +1608,14 @@ class TrainingClaimFlowMixin:
                 success = True
                 result_cost = training_rules.parse_cost(texts)
                 if result_cost is not None:
+                    double_badges = training_rules.count_double_badges(texts)
                     break
             if time.time() >= deadline:
                 break
             self._safe_sleep(CLAIM_POLL_SEC)
-        ok, reason = training_rules.verify_claim_receipt(success, result_cost, cost, stamina)
+        ok, reason = training_rules.verify_claim_receipt(
+            success, result_cost, cost, stamina,
+            double_badges=double_badges, base_cost=base_cost)
         if not ok:
             self._mark_claim_uncertain(
                 token,
@@ -1607,12 +1625,19 @@ class TrainingClaimFlowMixin:
                 f"第 {run_index} 轮点击「{prompt_text}」后回执未通过：{reason}；"
                 "已保留待核验记录，不重复点击领取",
                 "training_claim_unverified")
-        evidence = (
-            f"出现「{success_text}」结算页且识别到「消耗：{result_cost}」"
-            f"=所选 x{cost}；领奖前精力 {stamina[0]}/{stamina[1]}")
+        if result_cost == cost:
+            evidence = (
+                f"出现「{success_text}」结算页且识别到「消耗：{result_cost}」"
+                f"=所选 x{cost}；领奖前精力 {stamina[0]}/{stamina[1]}")
+        else:
+            # 2026-12-29 实机 x2：结算页「消耗」显示基础档 30（游戏文案），以获得区「双倍」角标佐证
+            evidence = (
+                f"出现「{success_text}」结算页且识别到「消耗：{result_cost}」"
+                f"（x2 结算页显示基础档消耗，所选档位 x{cost}）+「双倍」角标 {double_badges} 个；"
+                f"领奖前精力 {stamina[0]}/{stamina[1]}")
         self._confirm_claim(token, evidence)
         self.log_info(f"第 {run_index} 轮领奖成功并核验：{evidence}")
-        return result_cost
+        return int(cost)
 
     def _exit_training_success(self, run_index):
         success_text = self._training_success_text()
@@ -1669,8 +1694,11 @@ class TrainingClaimFlowMixin:
         ledger = self._init_training_ledger()
         prompt_box = self._locate_claim_prompt(run_index)
         view = self._press_claim_prompt(prompt_box)
+        single_cost = next(
+            (int(item["cost"]) for item in view["options"] if int(item["multiplier"]) == 1), None)
         token, multiplier, cost, stamina = self._confirm_claim_dialog(view, ledger=ledger)
-        result_cost = self._wait_training_success(token, cost, stamina, run_index)
+        result_cost = self._wait_training_success(
+            token, cost, stamina, run_index, base_cost=single_cost)
         # 领奖成功并核验后才记账；ActionJournal 已 confirm，预算/场次/下一场预期余额随之更新。
         ledger["spent"] = int(ledger.get("spent", 0)) + int(result_cost)
         ledger["rounds_claimed"] = int(ledger.get("rounds_claimed", 0)) + 1

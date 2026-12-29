@@ -415,6 +415,11 @@ def partner_gift_config_to_runtime(config: dict | None) -> dict:
     src = dict(config or {})
     policy_raw = cfg_str(src, "礼物筛选策略", "Gift Policy", "favorite_only")
     rarity_raw = cfg_str(src, "品质偏好", "Gift Rarity Mode", "purple_keep_gold")
+    # 2026-12-30 实机校准：侧写页「赠礼」按钮兜底点 + 赠送礼物页左下两格礼物比例；
+    # 旧 `configs/*.json` 没有这两个键时直接用校准值，运行期 `Gift Slot Boxes` 支持
+    # 归一化字符串 `x,y,w,h`（见 tasks/partner_gift.py::_gift_resolve_slot_boxes）。
+    from tasks import partner_gift_rules as gift_rules
+
     return {
         "Run Partner Gift": cfg_bool(src, "启用同谋赠礼", "Run Partner Gift", False),
         "Gift Target Partners": cfg_str(src, "目标角色", "Gift Target Partners", ""),
@@ -423,6 +428,10 @@ def partner_gift_config_to_runtime(config: dict | None) -> dict:
         "Gift Max Per Partner": max(1, min(5, cfg_int(src, "每人每日赠送次数", "Gift Max Per Partner", 3))),
         "Gift Skip Max Affinity": cfg_bool(src, "跳过满好感角色", "Gift Skip Max Affinity", True),
         "Gift Max Partners": max(1, min(10, cfg_int(src, "单次最多处理角色数", "Gift Max Partners", 3))),
+        "Gift Tab Point": "%.5f,%.5f" % gift_rules.LIVE_GIFT_TAB_POINT,
+        "Gift Slot Boxes": [
+            "%.5f,%.5f,%.5f,%.5f" % ratio for ratio in gift_rules.LIVE_GIFT_SLOT_RATIOS
+        ],
     }
 
 

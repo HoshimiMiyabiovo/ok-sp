@@ -94,6 +94,25 @@ def success_boxes(cost=30):
     ]
 
 
+def success_boxes_x2_1229():
+    """2026-12-29 11:19:39 实机 x2 结算页 OCR 原样（消耗仍显示基础档 30，获得区 3 个「双倍」角标）。"""
+    return [
+        B(TRAINING_SUCCESS_TEXT, 889, 214, 135, 52),
+        B("获得", 936, 272, 49, 28),
+        B("双倍", 604, 292, 42, 22),
+        B("双倍", 768, 292, 42, 22),
+        B("双倍", 930, 292, 42, 22),
+        B("3000", 768, 376, 47, 24),
+        B("150", 930, 376, 35, 24),
+        B("3", 604, 376, 15, 24),
+        B("3000", 768, 376, 47, 24),
+        B("150", 930, 376, 35, 24),
+        B("消耗：30", 1149, 920, 130, 34),
+        B(EXIT_TRAINING_TEXT, 656, 972, 98, 34),
+        B("再来一次", 1165, 972, 96, 34),
+    ]
+
+
 def swapped_dialog_image():
     """把弹窗截图两行选项底色对调（模拟默认选中 x2/60 的弹窗）。"""
     frame = DIALOG_IMAGE.copy()
@@ -342,6 +361,22 @@ class TrainingRulesTest(unittest.TestCase):
         self.assertFalse(training_rules.verify_claim_receipt(True, 30, 30, (20, 240))[0])
         self.assertFalse(training_rules.verify_claim_receipt(True, 30, 30, None)[0])
         self.assertFalse(training_rules.verify_claim_receipt(True, 30, None, (120, 240))[0])
+        # 2026-12-29 实机 x2：结算页「消耗：30」= 基础档 + 获得区「双倍」角标 → 按 x2（60）采信
+        self.assertTrue(training_rules.verify_claim_receipt(
+            True, 30, 60, (240, 240), double_badges=3, base_cost=30)[0])
+        # 2026-12-29 12:15 实机：弹窗 189/240 选 x2 → 结算页「消耗：30」+ 4 个「双倍」角标 → 下轮场景精力 129/240
+        self.assertTrue(training_rules.verify_claim_receipt(
+            True, 30, 60, (189, 240), double_badges=4, base_cost=30)[0])
+        self.assertFalse(training_rules.verify_claim_receipt(
+            True, 30, 60, (240, 240), double_badges=0, base_cost=30)[0])
+        self.assertFalse(training_rules.verify_claim_receipt(
+            True, 30, 60, (240, 240), double_badges=3, base_cost=None)[0])
+        self.assertFalse(training_rules.verify_claim_receipt(
+            True, 30, 60, (40, 240), double_badges=3, base_cost=30)[0])
+        self.assertTrue(training_rules.verify_claim_receipt(
+            True, 30, 30, (240, 240), double_badges=3, base_cost=30)[0])
+        self.assertEqual(training_rules.count_double_badges(["获得", "双倍", "双倍", "双倍", "消耗：30"]), 3)
+        self.assertEqual(training_rules.count_double_badges(["历练成功", "消耗：30"]), 0)
 
     def test_success_page_detection(self):
         self.assertTrue(training_rules.is_training_success_page(["历练成功", "退出历练"]))
@@ -405,6 +440,44 @@ class TrainingClaimFlowTest(unittest.TestCase):
         self.assertEqual(task.clicks[1], (CLAIM_PROMPT_TEXT, 1130, 762))
         self.assertIn("消耗：60", task._claim_journal_override.plans[0].expected_effect)
         self.assertTrue(task.has_log("改点目标档位 x2"))
+
+    def test_x2_badge_receipt_accepts_base_cost_display(self):
+        """2026-12-29 实机：选 x2（60）后结算页「消耗：30」+ 3 个「双倍」角标 → 按 x2 采信并记 60。"""
+        task = FakeClaimTask({"Claim Reward Multiplier": 2}, frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes("240/240")),
+            (swapped_dialog_image(), dialog_boxes("240/240")),
+            (None, success_boxes_x2_1229()),
+            (None, success_boxes_x2_1229()),
+        ])
+        claim = run_claim(task, 1)
+        self.assertEqual(claim, {
+            "run": 1, "multiplier": 2, "cost": 60,
+            "stamina_before": 240, "stamina_max": 240,
+        })
+        journal = task._claim_journal_override
+        self.assertEqual(journal.confirm_calls, 1)
+        self.assertIsNone(journal.pending)
+        self.assertIn("双倍", journal.evidence[0])
+        self.assertIn("消耗：30", journal.evidence[0])
+        self.assertIn("双倍", journal.plans[0].expected_effect)
+        self.assertEqual(task._training_ledger["spent"], 60)
+        self.assertEqual(task._training_ledger["expected_stamina"], 180)
+        self.assertTrue(task.has_log("领奖成功并核验"))
+        self.assertTrue(task.has_log("已退出历练并确认回到主世界"))
+
+    def test_x2_base_cost_display_without_badge_still_fails(self):
+        task = FakeClaimTask({"Claim Reward Multiplier": 2}, frames=[
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes("240/240")),
+            (swapped_dialog_image(), dialog_boxes("240/240")),
+            (None, success_boxes(30)),
+        ])
+        with self.assertRaises(TaskDisabledException) as ctx:
+            run_claim(task, 1)
+        self.assertIn("回执未通过", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_unverified"])
+        self.assertIsNotNone(task._claim_journal_override.pending)
 
     def test_unknown_selection_fails_without_clicking_claim(self):
         black = np.zeros_like(DIALOG_IMAGE)

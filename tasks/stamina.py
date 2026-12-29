@@ -47,6 +47,14 @@ LOCKED_WAYPOINT_TEXTS = ("追踪", "未解锁", "暂未解锁")
 OPEN_PROMPT_TEXT = "开启历练"
 MAX_GOAL_SKIPS = 16
 GOAL_SKIP_LIMIT_TEXT = "跳过不可用培养目标次数达到上限"
+# 2026-12-29 实机：培养目标「培养还需获取资源」是可滚动清单。顶部常驻不耗体力途径
+# （于采集区获取 / 大世界击败【狼人】类敌人后获取），可刷副本条在最上方条目消失后会
+# 折叠到下方（实机：凶手的执意 30 / 告别与焚毁 60）；当前视野选不到时向下滚轮继续找。
+GOAL_SCROLL_X_RATIO = 0.62
+GOAL_SCROLL_Y_RATIO = 0.55
+GOAL_SCROLL_WHEEL = -6
+GOAL_SCROLL_MAX_STEPS = 6
+GOAL_SCROLL_SETTLE_SEC = 0.8
 
 
 class LockedWaypointError(Exception):
@@ -499,7 +507,7 @@ class StaminaFlowMixin:
                 locked_hits = 0
                 deadline = time.time() + self._ui_timeout()
                 continue
-            if self._at_entrance():
+            if self._at_entrance(quick_move_clicked=quick_move_clicked):
                 return "entrance"
             if not quick_move_clicked and not quick_buttons and self._is_waypoint_locked():
                 locked_hits += 1
@@ -526,6 +534,68 @@ class StaminaFlowMixin:
                     "stamina_goal_arrive_failed")
             self._safe_sleep(0.8)
 
+    def _goal_scroll_point(self):
+        size = self._goal_frame_size()
+        width, height = size if size else (1920, 1080)
+        return int(width * GOAL_SCROLL_X_RATIO), int(height * GOAL_SCROLL_Y_RATIO)
+
+    def _scroll_goal_list(self, wheel=GOAL_SCROLL_WHEEL):
+        """在培养目标资源清单区域滚轮（负数向下），让折叠在下方的可刷条目进入视野。"""
+        x, y = self._goal_scroll_point()
+        self._ensure_foreground()
+        self.scroll(x, y, int(wheel))
+        self._safe_sleep(GOAL_SCROLL_SETTLE_SEC)
+
+    @staticmethod
+    def _goal_overview_signature(overview):
+        if overview is None:
+            return ()
+        entries = getattr(overview, "entries", ()) or ()
+        return tuple(
+            (round(float(entry.go_box.x)), round(float(entry.go_box.y)),
+             entry.label, entry.category, entry.dungeon, entry.owned, entry.needed)
+            for entry in entries
+        )
+
+    def _find_goal_entry_by_scrolling(self, select_entry, overview, reason):
+        """当前视野选不到可刷条目时向下滚动培养目标清单继续选（有界，内容不再变化即停）。
+
+        返回 ``(entry, overview, reason)``；找到时 entry 为当前滚到视野内、可直接点
+        「前往」的条目。找不到时 entry=None，reason 为各滚动位置「无符合条件的可刷条目」
+        去重合并。
+        """
+        reasons = [reason] if reason else []
+        last_overview = overview
+        last_ready_overview = overview if getattr(overview, "state", "") == "ready" else None
+        last_signature = self._goal_overview_signature(overview)
+        self.log_info(
+            f"培养目标：当前视野无可刷条目（{reason}），向下滚动清单查找（最多 {GOAL_SCROLL_MAX_STEPS} 步）")
+        for _ in range(GOAL_SCROLL_MAX_STEPS):
+            self._scroll_goal_list()
+            self._foreground_frame()
+            current = self._read_goal_overview()
+            if current.state == "unreadable":
+                continue
+            signature = self._goal_overview_signature(current)
+            if signature == last_signature:
+                self.log_info("培养目标：清单滚动后内容不再变化，停止查找")
+                break
+            last_signature = signature
+            last_overview = current
+            if current.state != "ready":
+                continue
+            last_ready_overview = current
+            entry, step_reason = select_entry(current)
+            if entry is not None:
+                self.log_info(
+                    f"培养目标：滚动到可刷条目「{entry.label}」"
+                    f"（推断={entry.category or '未知'}/{entry.dungeon or '未知'}）")
+                return entry, current, ""
+            if step_reason and step_reason not in reasons:
+                reasons.append(step_reason)
+        final_overview = last_ready_overview or last_overview
+        return None, final_overview, "；".join(r for r in reasons if r)
+
     def _open_goal_entry_with_skips(self, select_entry, excluded_keys, skip_state, after_open_tab=None):
         """从培养目标总览选并打开一个可用条目；未解锁传送点自动排除并回主世界重选。
 
@@ -544,6 +614,12 @@ class StaminaFlowMixin:
             if overview.state in ("empty", "completed", "unreadable"):
                 return None, overview, overview.reason
             entry, reason = select_entry(overview)
+            if (entry is None and overview.state == "ready"
+                    and str(reason).startswith("培养目标无符合条件的可刷条目")):
+                # 只有「当前视野没有可刷条目」才滚动找折叠在下方的条目；预算/精力不足等
+                # 选到了但领不起的停止不滚（避免在停止判定上多打滚轮输入）。
+                entry, overview, reason = self._find_goal_entry_by_scrolling(
+                    select_entry, overview, reason)
             if entry is None:
                 return None, overview, reason
             try:
@@ -694,7 +770,7 @@ class StaminaFlowMixin:
                         return False
                 else:
                     locked_hits = 0
-            if self._at_entrance():
+            if self._at_entrance(quick_move_clicked=quick_move_clicked):
                 self._last_entrance_status = "arrived"
                 return True
             if time.time() >= deadline:
@@ -732,7 +808,7 @@ class StaminaFlowMixin:
                         return "locked"
                 else:
                     locked_hits = 0
-            if self._at_entrance():
+            if self._at_entrance(quick_move_clicked=quick_move_clicked):
                 self._last_entrance_status = "arrived"
                 return "arrived"
             if time.time() >= deadline:
@@ -743,9 +819,15 @@ class StaminaFlowMixin:
     def _wait_at_entrance(self, timeout=None):
         return self._wait_at_entrance_status(timeout=timeout) == "arrived"
 
-    def _at_entrance(self):
+    def _at_entrance(self, quick_move_clicked=False):
         if not self._is_main_world():
             return False
+        if quick_move_clicked and not self._find_boxes(QUICK_MOVE_TEXT):
+            # 2026-12-29 实机：点「快速移动」后地图页关闭，主世界传送点画面（沙漏旁）不显示
+            # 副本名/分类名，旧判定只能靠地图页残留文字碰巧命中（同日第 4 轮 pass、第 5 轮
+            # fail：传送后沙漏就在 4m 前却报未到达）。快速移动已点、主世界 HUD 已出现且
+            # 「快速移动」按钮消失即视为已到传送点，随后由「开启历练」提示继续把关。
+            return True
         if (getattr(self, "_training_goal_dynamic_target", False)
                 and not getattr(self, "_active_training_dungeon", None)):
             if self._find_boxes(OPEN_PROMPT_TEXT):

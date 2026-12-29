@@ -44,6 +44,7 @@ from tasks.entry_flow import (
     RESULT_COMPLETED,
     RESULT_DISABLED,
     RESULT_STOPPED,
+    RESULT_TIMEOUT,
     EntryFlowMixin,
 )
 from tasks.game_base import (
@@ -593,6 +594,7 @@ class LauncherTask(EntryFlowMixin, GameTaskBase):
         两个开关（启用一键登录 / 自动领取小月卡）都关闭时 run_entry_flow 立即返回
         disabled，不改启动链路行为；需要验证码/输入账号/协议时保持识别并等待手动处理，
         超时由 EntryFlowMixin 截图 + 全量 OCR 失败取证。
+        只有「纯等主世界」超时（RESULT_TIMEOUT）不判失败，交给 _enter_game 的 300s 主世界确认。
         """
         if not (self._cfg_bool(ENTRY_CONFIG_LOGIN_KEY, False)
                 or self._cfg_bool(ENTRY_CONFIG_MONTHLY_KEY, False)):
@@ -604,6 +606,11 @@ class LauncherTask(EntryFlowMixin, GameTaskBase):
         if result.status == RESULT_STOPPED:
             raise TaskDisabledException(
                 "一键登录/小月卡：%s" % (result.reason or "自动领取小月卡关闭，请手动处理后重试"))
+        if result.status == RESULT_TIMEOUT:
+            self.log_info(
+                "一键登录/小月卡流程超时，但没有待人工处理的页面、也没有未核验的领取，"
+                "不改判失败：继续等主世界确认（%s）" % (result.reason or "无页面可处理"))
+            return
         if result.status == RESULT_COMPLETED:
             self.log_info(
                 "一键登录/小月卡完成：登录点击 %d 次、月卡领取点击 %d 次、奖励页关闭 %d 次"
