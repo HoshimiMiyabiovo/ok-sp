@@ -1021,5 +1021,33 @@ on_page=False + 翻页路径）、`tests/test_partner_gift.py`（实机入口链
 - 尚未实机验证：真实「培养目标」总览页上未解锁/未知来源条目的跳过表现。
 
 ## 变更记录
+## 2026-12-29 提权实机（只读）：大地图快速传送 + 主世界 HUD 模板修复
+
+当轮目标是自动收集线索 / 地图快速传送 / 7 个页面骨架任务；实机只跑到大地图部分（使用者收工），线索与骨架未动。
+逐轮记录在 `docs/validation.md`。
+
+- **主世界 HUD 模板（已改并经离线回归）**：冷启动 `LauncherTask` 在 `entry_flow_timeout` 失败，失败帧 OCR 已是主世界；
+  原因是 `main_world_key_h` 旧 30×31 模板把背景一起裁进去，米色建筑背景下只有 0.67（<0.70），`_is_main_world`
+  三项不能全命中（entry flow 用同一判定）。按 12-21 口径重切文字本体 `main_world_key_h` bbox (326,44,22,23)、
+  `main_world_key_alt` bbox (1814,94,50,23) 并重新 `generate_templates`；实机帧 `ok_templates/main_world_beige_1229.png`
+  三特征 1.000，旧主世界帧 1.000，标题/ESC/待办/大地图等负样本 <0.56。注意 `tests/test_launcher_page.py` 的
+  `MAIN_WORLD_FEATURES` 已同步新 bbox；以后改模板必须同步该字典。**修复后未再跑冷启动实机**。
+- **M 大地图（`map_fast_travel.py` / `map_travel_rules.py`）**：
+  - 主世界按 `m` 打开大地图，ESC 关闭回主世界；地图左上角是「<区域名> / 探索度 N%」，**没有「地图」标题**。
+    已加 `MAP_EXPLORE_TEXTS = ("探索度",)`：左上角（`cy <= 0.18h`、`cx <= 0.30w`）且含 `%` 也算大地图界面
+    （选中图标后左上角探索度不再 OCR）。
+  - **地标文字不可点选**：点「联合矿物大厦」OCR 文字中心 (1086,482) 无变化；选点必须点地图图标。
+    点活动图标 (1718,142) 打开右侧「电激实验」面板（标题/位置/描述/可获得奖励/消耗精力：30/快速移动 (1576,971,100,34)）。
+    `fast_travel_to_waypoint(target_name)` 按名称点击 OCR 地标的路径实机无效/未通过，仅作离线/文字列表地图模式保留。
+  - 实机夹具 `ok_templates/map_fast_travel_open_1229.png`（无面板，探索度 2.73%）/ `map_fast_travel_panel_1229.png`
+    （电激实验面板）均已涂黑左下 UID/延迟，并在 `tests/test_launcher_page.py` 真 OCR 回归；
+    `tests/test_map_fast_travel.py` 加实机 OCR 规则/任务测试（共 12 项）。
+  - **本轮未点击「快速移动」**：传送结果与「消耗精力：30」是否由快速移动扣除都未实机确认；`MapFastTravelTask`
+    仍默认关闭、evidence 保持 `OFFLINE_VERIFIED`。下次实机先确认「快速移动」不扣精力，再验收点击→传送→回主世界。
+- **自动收集线索（`clues_flow.py`）**：本轮未实机覆盖，仍无实机模板/夹具；实机主世界 HUD 右下角可见鼠标左键「抓取」/
+  右键「观察」，右键可能进入观察/线索收集界面（待下轮只读确认入口与「寻找线索/结束观察」真实文案/区域）。
+- **7 个页面骨架任务**：未改动，仍 `PLANNED`/`visible=False`/默认关闭（`tests/test_flow_skeletons.py` 锁定）；
+  其对应页面已由 estate/signin/roam/detective_pass/coffee_flow/vine_flow 等其他流程实机覆盖，骨架仍未接 `read_view()`。
+
 
 改动行为/约定时在提交信息里写清「做了什么 / 为什么」。

@@ -14,6 +14,9 @@ import re
 from typing import Optional
 
 MAP_TITLE_TEXTS = ("地图",)
+# 2026-12-29 提权实机（按 M 打开大地图）：左上角显示「<区域名> / 探索度 N%」，没有「地图」标题；
+# 选中活动/地点图标后右侧详情面板才有「快速移动」，此时左上角探索度不再 OCR。两处都算大地图界面。
+MAP_EXPLORE_TEXTS = ("探索度",)
 FAST_TRAVEL_TEXT = "快速移动"
 LOCKED_TEXTS = ("追踪", "未解锁", "暂未解锁")
 FORBIDDEN_TEXTS = ("放弃", "退出游戏", "购买", "充值", "消耗道具", "补充精力")
@@ -101,6 +104,13 @@ def parse_map_panel(boxes, frame_size=None) -> MapPanelView:
                     if height <= 0 or (cy <= 0.18 * height and (width <= 0 or cx <= 0.30 * width)):
                         on_map = True
                         title = marker
+                        break
+        if not on_map:
+            for marker in MAP_EXPLORE_TEXTS:
+                if marker in compact and "%" in compact:
+                    if height <= 0 or (cy <= 0.18 * height and (width <= 0 or cx <= 0.30 * width)):
+                        on_map = True
+                        title = compact
                         break
 
         if compact == FAST_TRAVEL_TEXT:

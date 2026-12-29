@@ -69,7 +69,7 @@ import numpy as np
 from ok.test.TaskTestCase import TaskTestCase
 
 from config import config
-from tasks import training_rules
+from tasks import map_travel_rules, training_rules
 from tasks.combat.auto_combat import AutoCombatTask
 from tasks.combat.base_task import COMBAT_HUD_E_KEY_FEATURE, DEFAULT_COMBAT_FEATURE_NAMES
 from tasks.combat.character import CharType
@@ -109,13 +109,21 @@ TITLE_FIXTURE = Path(ROOT) / "ok_templates" / "title_screen.png"
 TITLE_TEXT_RECT = (744, 742, 433, 39)
 # 主世界 HUD 键位提示模板 (x, y, w, h)，与 ok_templates/coco_annotations.json 一致
 MAIN_WORLD_FIXTURE = Path(ROOT) / "ok_templates" / "main_world.png"
+# 2026-12-29 提权实机主世界（1920x1080，米色建筑背景；左下 UID/延迟已涂黑）：旧 30x31 H 模板
+# 把背景一起裁进去，在这帧只有 0.67（<0.70）导致 LauncherTask 冷启动 entry_flow_timeout；
+# 重切 H 文字本体 (326,44,22,23) / Alt 文字本体 (1814,94,50,23) 后自匹配 1.000。
+MAIN_WORLD_BEIGE_FIXTURE = Path(ROOT) / "ok_templates" / "main_world_beige_1229.png"
 MAIN_WORLD_FEATURES = {
-    "main_world_key_h": (322, 40, 30, 31),
-    "main_world_key_alt": (1811, 91, 56, 29),
+    "main_world_key_h": (326, 44, 22, 23),
+    "main_world_key_alt": (1814, 94, 50, 23),
     # 2026-12-20 收紧到 Tab 文字本体：旧 47x27 连半透明键帽底色一起裁，背景明暗不同时
     # 在 training_claim_prompt.png 上掉到 0.689（<0.70）；文字本体三帧独立主世界截图都 >=0.99
     "main_world_key_tab": (1835, 1032, 28, 16),
 }
+# 2026-12-29 提权实机 M 大地图（1920x1080，左下 UID/延迟已涂黑）：无「地图」标题，左上角
+# 「公司分部 / 探索度 2.73%」；点击活动图标后右侧面板出现「电激实验 … 快速移动」。
+MAP_FAST_TRAVEL_OPEN_FIXTURE = Path(ROOT) / "ok_templates" / "map_fast_travel_open_1229.png"
+MAP_FAST_TRAVEL_PANEL_FIXTURE = Path(ROOT) / "ok_templates" / "map_fast_travel_panel_1229.png"
 # 2026-12-15 实机 ESC 菜单（1919x1079，头像/昵称与 UID/延迟已涂黑）：菜单页不算主世界
 ESC_MENU_FIXTURE = Path(ROOT) / "ok_templates" / "esc_menu.png"
 # 2026-12-15 实机待办事项（1919x1079，UID/延迟已涂黑）：日常页面也不算主世界
@@ -428,28 +436,53 @@ class LauncherHomePageTest(TaskTestCase):
         self.assertIsNone(self.task._find_start_box())
 
     def test_main_world_hud_features_match(self):
-        self.set_image(str(MAIN_WORLD_FIXTURE))
         self.assertEqual(self.task._main_world_features(), list(MAIN_WORLD_FEATURES))
-        for name, (x, y, w, h) in MAIN_WORLD_FEATURES.items():
-            with self.subTest(feature=name):
-                box = self.task.find_one(name, threshold=0.70)
-                self.assertIsNotNone(box, f"主世界截图应命中 {name}")
-                self.assertGreaterEqual(box.confidence, 0.9)
-                center_x = box.x + box.width / 2
-                center_y = box.y + box.height / 2
-                self.assertTrue(x <= center_x <= x + w, f"{name} 命中 x={center_x} 不在 [{x}, {x + w}]")
-                self.assertTrue(y <= center_y <= y + h, f"{name} 命中 y={center_y} 不在 [{y}, {y + h}]")
+        for fixture in (MAIN_WORLD_FIXTURE, MAIN_WORLD_BEIGE_FIXTURE):
+            self.set_image(str(fixture))
+            for name, (x, y, w, h) in MAIN_WORLD_FEATURES.items():
+                with self.subTest(fixture=fixture.name, feature=name):
+                    box = self.task.find_one(name, threshold=0.70)
+                    self.assertIsNotNone(box, f"主世界截图应命中 {name}")
+                    self.assertGreaterEqual(box.confidence, 0.9)
+                    center_x = box.x + box.width / 2
+                    center_y = box.y + box.height / 2
+                    self.assertTrue(x <= center_x <= x + w, f"{name} 命中 x={center_x} 不在 [{x}, {x + w}]")
+                    self.assertTrue(y <= center_y <= y + h, f"{name} 命中 y={center_y} 不在 [{y}, {y + h}]")
 
     def test_main_world_features_absent_on_other_pages(self):
         for fixture in (FIXTURE, TITLE_FIXTURE, ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE,
                         DAILY_TRAINING_FIXTURE, TRAINING_POTENTIAL_FIXTURE,
                         TRAINING_TECHNIQUE_FIXTURE, TRAINING_CORE_FIXTURE,
                         TRAINING_MAP_FIXTURE, ESC_MENU_MAIL_FIXTURE, MAIL_PAGE_FIXTURE,
+                        MAP_FAST_TRAVEL_OPEN_FIXTURE, MAP_FAST_TRAVEL_PANEL_FIXTURE,
                         *MALL_FIXTURES):
             self.set_image(str(fixture))
             for name in MAIN_WORLD_FEATURES:
                 with self.subTest(fixture=fixture.name, feature=name):
                     self.assertIsNone(self.task.find_one(name, threshold=0.70))
+
+    def test_map_fast_travel_live_fixtures(self):
+        # 2026-12-29 实机只读：无面板时靠左上角「探索度 N%」认大地图，不点击。
+        self.set_image(str(MAP_FAST_TRAVEL_OPEN_FIXTURE))
+        boxes = self.task.ocr(log=False)
+        view = map_travel_rules.parse_map_panel(boxes, (1920, 1080))
+        self.assertTrue(view.on_map)
+        self.assertIsNone(view.fast_travel_box)
+        self.assertEqual(map_travel_rules.decide_fast_travel(view).action, "idle")
+        # 活动详情面板：右侧「快速移动」可识别、可决策为点击（本轮实机未点击，未验证传送结果）。
+        self.set_image(str(MAP_FAST_TRAVEL_PANEL_FIXTURE))
+        boxes = self.task.ocr(log=False)
+        view = map_travel_rules.parse_map_panel(boxes, (1920, 1080))
+        self.assertTrue(view.on_map)
+        self.assertIsNotNone(view.fast_travel_box)
+        self.assertEqual(view.fast_travel_box.name, "快速移动")
+        decision = map_travel_rules.decide_fast_travel(view)
+        self.assertEqual(decision.action, "click_fast_travel")
+        box = decision.target_box
+        center_x = box.x + box.width / 2
+        center_y = box.y + box.height / 2
+        self.assertTrue(1576 <= center_x <= 1676, f"快速移动 x={center_x}")
+        self.assertTrue(971 <= center_y <= 1005, f"快速移动 y={center_y}")
 
     def test_other_pages_are_not_launcher_home_or_title_screen(self):
         for fixture in (ESC_MENU_FIXTURE, DAILY_TODO_FIXTURE, DAILY_TRAINING_FIXTURE,

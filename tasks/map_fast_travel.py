@@ -9,6 +9,14 @@
    详情面板时自动确认点击并带冷却防连点；遇到禁词或未解锁提示一律拦截不点。
 
 所有输入均经 ``GameTaskBase`` 输入守卫（``click`` / ``send_key``）。
+
+实机只读取证（2026-12-29，提权冷启动，1920×1080）：
+- 按 ``m`` 打开大地图、ESC 关闭回主世界；地图左上角是「<区域名> / 探索度 N%」，没有「地图」标题
+  （``map_travel_rules.MAP_EXPLORE_TEXTS``），选中图标后右侧面板才出现「快速移动」；
+- 点击 OCR 地标文字（如「联合矿物大厦」）不会选中任何东西，可选的是地图图标；点活动图标打开
+  「电激实验」面板（标题/描述/可获得奖励/消耗精力：30/快速移动）。本轮只读未点击「快速移动」，
+  传送结果与是否扣精力未实机确认；``fast_travel_to_waypoint`` 按名称点击地标文本的路径因此未通过
+  实机验证，仅作离线能力/文字列表地图模式保留。
 """
 
 from __future__ import annotations
@@ -113,7 +121,8 @@ class MapFastTravelTask(MapFastTravelMixin, GameTaskBase, TriggerTask):
     module_id = "map_fast_travel"
     title = "地图快速传送"
     evidence = EvidenceLevel.OFFLINE_VERIFIED
-    evidence_note = "纯逻辑与假 OCR 触发测试通过；未实机取证"
+    evidence_note = ("纯逻辑与假 OCR 触发测试通过；2026-12-29 实机只读：M 大地图无「地图」标题、"
+                     "以「探索度 N%」识别，选中图标后右侧面板含「快速移动」；未点击快速移动")
     live_verified = False
     TRIGGER_INTERVAL = TRIGGER_INTERVAL
 

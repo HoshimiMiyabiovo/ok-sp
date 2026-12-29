@@ -141,45 +141,6 @@
   ],
   "annotations": [
     {
-      "id": 1,
-      "image_id": 1,
-      "category_id": 1,
-      "bbox": [
-        322.0,
-        40.0,
-        30.0,
-        31.0
-      ],
-      "area": 930.0,
-      "iscrowd": 0
-    },
-    {
-      "id": 2,
-      "image_id": 1,
-      "category_id": 2,
-      "bbox": [
-        1811.0,
-        91.0,
-        56.0,
-        29.0
-      ],
-      "area": 1624.0,
-      "iscrowd": 0
-    },
-    {
-      "id": 3,
-      "image_id": 1,
-      "category_id": 3,
-      "bbox": [
-        1835.0,
-        1032.0,
-        28.0,
-        16.0
-      ],
-      "area": 448.0,
-      "iscrowd": 0
-    },
-    {
       "id": 4,
       "image_id": 2,
       "category_id": 4,
@@ -580,6 +541,45 @@
         26.0
       ],
       "area": 676.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 37,
+      "image_id": 1,
+      "category_id": 1,
+      "bbox": [
+        326.0,
+        44.0,
+        22.0,
+        23.0
+      ],
+      "area": 506.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 38,
+      "image_id": 1,
+      "category_id": 2,
+      "bbox": [
+        1814.0,
+        94.0,
+        50.0,
+        23.0
+      ],
+      "area": 1150.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 39,
+      "image_id": 1,
+      "category_id": 3,
+      "bbox": [
+        1835.0,
+        1032.0,
+        28.0,
+        16.0
+      ],
+      "area": 448.0,
       "iscrowd": 0
     }
   ],

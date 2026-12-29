@@ -52,6 +52,53 @@ class MapTravelRulesTest(unittest.TestCase):
         self.assertIs(rules.match_waypoint_box([b1, b2], "白日大道教堂北区"), b1)
         self.assertIsNone(rules.match_waypoint_box([b1, b2], "白日大道"))
 
+    def test_live_map_screen_uses_exploration_marker_instead_of_title(self):
+        # 2026-12-29 实机（ok_templates/map_fast_travel_open_1229.png 的 OCR 坐标）：
+        # 左上角是「公司分部 / 探索度 2.73%」，没有「地图」标题。
+        boxes = [
+            B("公司分部", 112, 30, 132, 41),
+            B("探索度 2.73%", 112, 71, 186, 34),
+            B("220/240", 1564, 42, 132, 33),
+            B("联合矿物大厦", 990, 463, 192, 39),
+            B("雀鸟邮政处", 1592, 695, 158, 42),
+            B("次曲商业百货", 558, 818, 190, 37),
+        ]
+        view = rules.parse_map_panel(boxes, (1920, 1080))
+        self.assertTrue(view.on_map)
+        self.assertIsNone(view.fast_travel_box)
+        self.assertIn("探索度", view.title)
+        decision = rules.decide_fast_travel(view)
+        self.assertEqual(decision.action, "idle")
+        self.assertIsNone(decision.target_box)
+
+    def test_exploration_text_must_be_top_left_with_percent(self):
+        outside = [B("探索度 2.73%", 1500, 900, 186, 34)]
+        self.assertFalse(rules.parse_map_panel(outside, (1920, 1080)).on_map)
+        no_percent = [B("探索度", 112, 71, 186, 34)]
+        self.assertFalse(rules.parse_map_panel(no_percent, (1920, 1080)).on_map)
+
+    def test_live_activity_panel_with_stamina_label_shows_fast_travel(self):
+        # 2026-12-29 实机点开活动图标（电激实验）后的面板 OCR（ok_templates/
+        # map_fast_travel_panel_1229.png）：有「消耗精力：30」说明行和「快速移动」按钮。
+        boxes = [
+            B("电激实验", 1414, 42, 132, 39),
+            B("爵区四冠街中心环塔", 1410, 121, 200, 26),
+            B("联合矿物大厦", 990, 463, 192, 39),
+            B("可获得奖励：", 1384, 758, 126, 28),
+            B("消耗精力：30", 1540, 907, 168, 26),
+            B("快速移动", 1576, 971, 100, 34),
+        ]
+        view = rules.parse_map_panel(boxes, (1920, 1080))
+        self.assertTrue(view.on_map)
+        self.assertIsNotNone(view.fast_travel_box)
+        self.assertEqual(view.fast_travel_box.name, "快速移动")
+        self.assertEqual(view.forbidden_hit, "")
+        decision = rules.decide_fast_travel(view)
+        self.assertEqual(decision.action, "click_fast_travel")
+        self.assertIs(decision.target_box, view.fast_travel_box)
+        # 本轮实机只读、未点「快速移动」；是否扣精力没有实机结论，规则按现有口径放行，
+        # 这里是回归锁定，不代表实机已确认。
+
 
 class FakeMapTask(MapFastTravelTask):
     def __init__(self, config=None):
@@ -115,6 +162,28 @@ class MapFastTravelTaskTest(unittest.TestCase):
         d = task.map_travel_step(now=100.0)
         self.assertEqual(d.action, "idle")
         self.assertEqual(task.clicks, [])
+
+    def test_trigger_step_ignores_live_map_screen_without_panel(self):
+        task = FakeMapTask()
+        task._boxes = [
+            B("探索度 2.73%", 112, 71, 186, 34),
+            B("联合矿物大厦", 990, 463, 192, 39),
+            B("雀鸟邮政处", 1592, 695, 158, 42),
+        ]
+        d = task.map_travel_step(now=100.0)
+        self.assertEqual(d.action, "idle")
+        self.assertEqual(task.clicks, [])
+
+    def test_trigger_step_clicks_live_activity_panel_fast_travel(self):
+        task = FakeMapTask()
+        task._boxes = [
+            B("电激实验", 1414, 42, 132, 39),
+            B("消耗精力：30", 1540, 907, 168, 26),
+            B("快速移动", 1576, 971, 100, 34),
+        ]
+        d = task.map_travel_step(now=100.0)
+        self.assertEqual(d.action, "click_fast_travel")
+        self.assertEqual(task.clicks, ["快速移动"])
 
     def test_fast_travel_to_waypoint_full_flow_and_locked(self):
         task = FakeMapTask()

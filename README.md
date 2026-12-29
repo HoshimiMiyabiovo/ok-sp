@@ -231,6 +231,8 @@
 | 皇家骑术竞技赛 | `tasks/race.py` + `race_rules.py` | 任务页手动任务「皇家骑术竞技赛」`启用皇家骑术竞技赛`（需手动到赛前页） | 离线测试 |
 | 自动推进/跳过剧情 | `tasks/quest_flow.py` + `quest_rules.py` | 任务页触发区「自动推进剧情」（默认 `_enabled=False`） | 离线测试 |
 | 自动收集线索 | `tasks/clues_flow.py` + `clues_rules.py` | 任务页触发区「自动收集线索」（默认 `_enabled=False`） | 离线测试 |
+| 自动收集线索 | `tasks/clues_flow.py` + `clues_rules.py` | 任务页触发区「自动收集线索」（默认 `_enabled=False`） | 离线测试；**无实机模板/夹具**；12-29 实机主世界 HUD 右侧见鼠标右键「观察」，推测为观察/线索入口（未验证） |
+| 地图快速传送 | `tasks/map_fast_travel.py` + `map_travel_rules.py` | 任务页触发区「地图快速传送」（默认 `_enabled=False`） | 离线测试；**12-29 提权实机只读**：M 开大地图（无「地图」标题，左上「探索度 N%」）、点活动图标出「快速移动」面板（夹具 `map_fast_travel_open_1229.png` / `map_fast_travel_panel_1229.png`）；未点击「快速移动」，地标文字不可点选 |
 | 异常重试 / 暂停通知 | `tasks/resilience.py`、`tasks/notify.py` | 一条龙每步 `_step_resilient`：5s 重试、连续 5 次失败暂停+通知 | 离线测试 |
 | 诊断包 | `tasks/diagnostics.py`、`tools/export_diagnostics.py` | `.venv\Scripts\python.exe tools\export_diagnostics.py --output <zip>`（脱敏，默认不含截图） | 离线测试 |
 | 预览 UID 遮挡 | `tasks/preview_privacy.py` | `config.py` 安装 `screenshot_processor`：预览/保存截图左下 UID 马赛克 +「UID 已隐藏」 | 真实 `to_pil_image` 离线验证 |
