@@ -166,6 +166,13 @@ CLAIM_FAR_ANCHOR_BELOW_RATIO = 0.05      # 允许锚点中心略低于白斑中�
 CLAIM_MAX_ACQUIRE_RESETS = 3             # 追踪阶段因 acquire_invalid 清 acquired 的最大次数（防循环重置扫描预算）
 CLAIM_INVALID_CONFIRM_FRAMES = 2         # 连续 N 帧追踪候选无效才清 acquired（单帧误识别不打断追踪）
 CLAIM_MAX_TURN_AROUNDS = 2           # 走路中白光+徽记消失（疑似走过、在背后）时最多转身找回次数
+# 2026-12-30 11:05 / 11:25 两次 training_claim_prompt_not_found 的待验证假设：书页徽记模板命中并已对准，
+# 但角色虚化（半透明角色模型压在沙漏上）或距离过远时正下方白光被压暗/过小，被判「没有沙漏白光」后
+# 当作背景图标转走。改为对准徽记后前推 2 步试探（镜头/角色位移后白光可能重新可见），
+# 每轮定位最多试探 2 次（共 ≤4 步 W），仍然只认「模板+白光」或「F 领取奖励」提示，不盲点。
+CLAIM_BLOCKED_PROBE_STEPS = 2
+CLAIM_BLOCKED_PROBE_MAX = 2
+CLAIM_BLOCKED_PROBE_ALIGN_MAX = 6
 DEFAULT_CLAIM_MAX_WALK_STEPS = 24   # 闭环逼近单轮最大 W 步数（不低于 Max Approach Steps）
 DEFAULT_CLAIM_MULTIPLIER = 1
 # 2026-12-29 实机 5 轮：回到主世界后先撞上假书页/背景白光候选，3 次追踪失效重置 + 重扫已耗 ~50s；
@@ -825,6 +832,25 @@ class TrainingClaimFlowMixin:
         marker, _, _ = self._find_claim_marker_detail(frame, boxes)
         return marker
 
+    def _pick_blocked_probe_marker(self, markers, frame):
+        """从「模板命中但正下方白光未识别」的候选里挑最靠近屏心的一枚（同距优先高置信度）。"""
+        candidates = [marker for marker in markers or [] if marker is not None]
+        if not candidates:
+            return None
+        center = None
+        if frame is not None and getattr(frame, "ndim", 0) >= 2:
+            width = int(frame.shape[1])
+            if width > 0:
+                center = width / 2.0
+
+        def sort_key(marker):
+            cx, _ = self._box_center(marker)
+            distance = abs(cx - center) if center is not None else 0.0
+            confidence = float(getattr(marker, "confidence", 0.0) or 0.0)
+            return distance, -confidence
+
+        return min(candidates, key=sort_key)
+
     def _read_claim_world_info(self, need_distance=False, acquire=False):
         """取一帧并做局部 OCR/模板识别，返回 state/box/source/dist_m/glow（glow 可能为 None）。
 
@@ -836,6 +862,8 @@ class TrainingClaimFlowMixin:
         一致性校验」（含高置信+距离文字的放宽白光）或带书页锚点的远距白光；独立白光与自由距离文字
         不打断整圈扫描。获取后（acquire=False，默认）：template 未过时先看独立白光 source=glow（不被
         假书页一票否决）；只有既无 template 又无独立白光、仅存在被拒书页时才返回 acquire_invalid=True。
+        acquire=True 且整圈未采信时，若存在「模板命中但正下方白光未识别」的候选，额外返回
+        blocked_marker（最靠近屏心者），供调用方对准后前推 2 步试探白光是否因遮挡/过小暂时不可见。
         """
         self._foreground_frame()
         px1, py1, px2, py2 = CLAIM_PROMPT_ROI
@@ -850,10 +878,12 @@ class TrainingClaimFlowMixin:
                     "dist_m": None, "glow": None}
         frame = self.frame
         markers = self._find_claim_marker_candidates(frame)
+        blocked_markers = []
         for marker in markers:
             glow = self._find_claim_glow_for_marker(frame, marker)
             if glow is None:
                 self._log_claim_marker_ignored(marker)
+                blocked_markers.append(marker)
                 continue
             ok, reason, dist_m = self._claim_candidate_consistent(frame, marker, glow)
             if not ok:
@@ -869,7 +899,12 @@ class TrainingClaimFlowMixin:
             if far is not None:
                 return {"state": "marker", "box": far["box"], "source": "glow_far",
                         "dist_m": None, "glow": far}
-            return {"state": "none", "box": None, "source": None, "dist_m": None, "glow": None}
+            result = {"state": "none", "box": None, "source": None, "dist_m": None,
+                      "glow": None}
+            blocked = self._pick_blocked_probe_marker(blocked_markers, frame)
+            if blocked is not None:
+                result["blocked_marker"] = blocked
+            return result
         # 追踪阶段（acquire=False）：徽记未通过校验时不做一票否决，先看独立白光是否在场；
         # 真沙漏白光清晰可见时不应被旁边一枚假书页打断（2026-12-28 复盘 P0-2）。
         glow = self._find_claim_glow(frame, marker_box=None)
@@ -1052,6 +1087,8 @@ class TrainingClaimFlowMixin:
         acquire_resets = 0
         degrade_mode = False
         degrade_turns = 0
+        blocked_probe_attempts = 0
+        blocked_probe_align_turns = 0
         self.log_info(
             "沙漏初始获取：只采信「书页徽记模板+正下方白光」且通过一致性校验（中线±%.0f%%屏宽/"
             "有距离文字时白光以文字底边为界、无距离文字时低于徽记≥%.0f%%屏高）的候选；独立白光与"
@@ -1090,6 +1127,45 @@ class TrainingClaimFlowMixin:
             else:
                 invalid_streak = 0
             if not acquired and info["state"] == "none":
+                blocked = info.get("blocked_marker")
+                if (not degrade_mode
+                        and blocked is not None
+                        and blocked_probe_attempts < CLAIM_BLOCKED_PROBE_MAX):
+                    size = self._frame_size()
+                    if size is not None:
+                        width, height = size
+                        marker_cx, marker_cy = self._box_center(blocked)
+                        error = marker_cx - width / 2.0
+                        marker_overhead = marker_cy <= height * CLAIM_OVERHEAD_Y_RATIO
+                        tol = width * (
+                            CLAIM_OVERHEAD_ALIGN_TOL_RATIO if marker_overhead
+                            else CLAIM_ALIGN_TOLERANCE_RATIO)
+                        if abs(error) > tol:
+                            if blocked_probe_align_turns < CLAIM_BLOCKED_PROBE_ALIGN_MAX:
+                                dx = self._compute_align_dx(error, width, turn_px)
+                                self._turn_camera_step(dx)
+                                blocked_probe_align_turns += 1
+                                total_turns += 1
+                                last_scan_dir = 1 if error >= 0 else -1
+                                continue
+                            # 对准上限仍偏：消耗一次试探额度并回到正常扫描，避免原地死转
+                            blocked_probe_align_turns = 0
+                            blocked_probe_attempts += 1
+                            self.log_info(
+                                "书页徽记多次对准后仍偏离屏心（%.0fpx），放弃本次试探并继续扫描：%s"
+                                % (error, blocked))
+                        else:
+                            blocked_probe_align_turns = 0
+                            blocked_probe_attempts += 1
+                            self.log_info(
+                                "书页徽记已对准但正下方白光未识别（疑似角色虚化遮挡/过小）："
+                                f"前推 {CLAIM_BLOCKED_PROBE_STEPS} 步试探"
+                                f"（第 {blocked_probe_attempts}/{CLAIM_BLOCKED_PROBE_MAX} 次），"
+                                f"err={error:+.0f}px")
+                            for _ in range(CLAIM_BLOCKED_PROBE_STEPS):
+                                self._step_key("w", step_sec)
+                                total_walks += 1
+                            continue
                 if not degrade_mode and scan_turns >= max_scan_turns:
                     degrade_mode = True
                     self.log_info(

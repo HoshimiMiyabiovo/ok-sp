@@ -1,10 +1,12 @@
-"""截图目录自动清空阈值补丁（tasks/screenshot_retention.py）的离线测试。
+"""截图目录保留补丁（tasks/screenshot_retention.py）的离线测试。
 
 背景：ok-script 3.0.13 的 `Screenshot._cleanup_folders` 在截图目录超过 300MB 时整目录清空
-（连同失败取证图一起删）。本仓库将其放宽到 800MB，这里用 mock 目录大小/清理动作锁定：
+（连同失败取证图一起删），且 debug + 配置了 screenshots_folder 时会无条件清空。本仓库将其
+放宽到 800MB 并取消 debug 清空分支（2026-12-30 的 output/tools 临时工具 4 次清空了真实
+screenshots/），这里用 mock 目录大小/清理动作锁定：
 - 799MB / 500MB（旧 300MB 阈值之上）只做 7 天清理，不再清空；
 - 801MB 才整目录清空；click_screenshots_folder 同样按 800MB 阈值；
-- debug + 配置了 screenshots_folder 的上游清空分支保持不变（单测靠重定向截图目录隔离）；
+- debug=True（含配置了 screenshots_folder）也不再启动清空，只做 7 天清理；
 - config.py 导入即把补丁挂上，install 幂等、可自定义阈值。
 """
 
@@ -78,12 +80,14 @@ class CleanupThresholdTest(unittest.TestCase):
                                  {CLICK_FOLDER: 801 * MB})
         self.assertEqual(calls, [("clear", CLICK_FOLDER), ("prune", SHOT_FOLDER, 7)])
 
-    def test_debug_configured_still_clears(self):
-        """上游的 debug 清空分支保持原样（单测隔离靠重定向截图目录，而不是这个阈值）。"""
+    def test_debug_configured_no_longer_clears(self):
+        """2026-12-30：debug + 配置了 screenshots_folder 不再启动清空（补丁已去掉该分支）。"""
         calls = self.run_cleanup(DummyScreenshot(debug=True), {SHOT_FOLDER: 1 * MB})
-        self.assertEqual(calls, [("clear", SHOT_FOLDER)])
+        self.assertEqual(calls, [("prune", SHOT_FOLDER, 7)])
         calls = self.run_cleanup(DummyScreenshot(debug=True, configured=False), {SHOT_FOLDER: 1 * MB})
         self.assertEqual(calls, [("prune", SHOT_FOLDER, 7)])
+        calls = self.run_cleanup(DummyScreenshot(debug=True), {SHOT_FOLDER: 801 * MB})
+        self.assertEqual(calls, [("clear", SHOT_FOLDER)])
 
     def test_config_import_wires_800mb_patch(self):
         self.assertEqual(retention.installed_limit_mb(), 800)

@@ -18,7 +18,8 @@ if ROOT not in sys.path:
 from ok import TaskDisabledException
 from tasks.framework.journal import PendingOperationError
 from tasks.mail import (
-    CLAIM_ALL_TEXT, CLAIM_NOTICE_TEXTS, CLAIM_REWARD_CLOSE_HINT, CLAIM_REWARD_TEXT, MAIL_ICON_X,
+    CLAIM_ALL_TEXT, CLAIM_NOTICE_TEXTS, CLAIM_REWARD_CLOSE_HINT, CLAIM_REWARD_TEXT,
+    MAIL_BUTTON_STATE_GRAY, MAIL_BUTTON_STATE_LIT, MAIL_BUTTON_STATE_UNKNOWN, MAIL_ICON_X,
     MAIL_ICON_Y, MAIL_PAGE_MARKER_TEXTS, MAIL_TITLE_TEXT, MAX_MAIL_ATTEMPTS, REWARD_CLOSE_BLANK_X,
     REWARD_CLOSE_BLANK_Y, MailDailyTask,
 )
@@ -219,6 +220,8 @@ class ClaimAllTest(unittest.TestCase):
         task = FakeMail()
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_UNKNOWN, None, "")), \
                 mock.patch.object(task, "_mail_boxes", return_value=[self.button]), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "click") as click, \
@@ -228,6 +231,22 @@ class ClaimAllTest(unittest.TestCase):
         click.assert_called_once()
         self.assertIs(click.call_args[0][0], self.button)
         self.assertTrue(any("notice" in line for line in task.logs))
+
+    def test_default_mode_gray_precheck_skips_without_click_or_journal(self):
+        # 2026-12-30：即使 Verify Mail Button State 默认关，灰置前置判定也会先于点击运行
+        task = FakeMail({})
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_GRAY, self.button, "")) as obs, \
+                mock.patch.object(task, "click") as click, \
+                mock.patch.object(task, "_wait_claim_result") as wait:
+            task._claim_all_mails()
+        obs.assert_called_once()
+        click.assert_not_called()
+        wait.assert_not_called()
+        self.assertIsNone(task._claim_journal_override.pending)
+        self.assertTrue(any("灰置" in line for line in task.logs))
 
     def test_confirmation_dialog_is_clicked(self):
         task = FakeMail({"Claim Wait Seconds": "0.01"})
@@ -244,6 +263,8 @@ class ClaimAllTest(unittest.TestCase):
 
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_UNKNOWN, None, "")), \
                 mock.patch.object(task, "_mail_boxes", side_effect=boxes), \
                 mock.patch.object(task, "_mail_boxes_containing", return_value=[]), \
                 mock.patch.object(task, "_ensure_foreground"), \
@@ -259,6 +280,8 @@ class ClaimAllTest(unittest.TestCase):
         task = FakeMail()
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_UNKNOWN, None, "")), \
                 mock.patch.object(task, "_mail_boxes", return_value=[self.button]), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "click"), \
@@ -273,6 +296,8 @@ class ClaimAllTest(unittest.TestCase):
         task = FakeMail({"Require Claim Confirmation": True})
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_LIT, self.button, "")), \
                 mock.patch.object(task, "_mail_boxes", return_value=[self.button]), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "click"), \
@@ -300,6 +325,8 @@ class ClaimAllTest(unittest.TestCase):
         task = FakeMail()
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_UNKNOWN, None, "")), \
                 mock.patch.object(task, "_mail_boxes", return_value=[self.button]), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "click"), \
@@ -317,6 +344,8 @@ class ClaimAllTest(unittest.TestCase):
         hint = make_box(CLAIM_REWARD_CLOSE_HINT, 868, 977, 182, 28)
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_UNKNOWN, None, "")), \
                 mock.patch.object(task, "_mail_boxes", return_value=[self.button]), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "click") as click, \

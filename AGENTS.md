@@ -559,6 +559,24 @@
     `tests/_tmp_combat_probe.py` 报 E401/E702/W292，未动）。**未实机复跑**：需提权 GameAuto 跑白银之城一条龙确认
     13:22 类远距沙漏能否一路走到「F 领取奖励」。另外把误留在 `tasks/`、`tests/` 下的 `.bak` 副本移入
     `.temp/backup_20261228/`。
+- **2026-12-30 11:05 / 11:25 两次 `training_claim_prompt_not_found`（待实机验证的假设）**：
+  截图文件存在，但未取得可用画面内容与对应时段识别日志，不能确认具体画面；按使用者描述「角色虚化挡住白光」
+  假设：书页徽记模板命中并已对准，但正下方白光被半透明角色压暗/过小，被判「没有沙漏白光」后当背景图标转走。
+  `_read_claim_world_info(acquire=True)` 现在会收集这类「模板命中但白光未识别」候选并返回最靠近屏心的
+  `blocked_marker`；`_locate_claim_prompt` 获取阶段在未进入降级时先对准它（`_compute_align_dx` /
+  `_turn_camera_step`，最多 6 次），对准后前推 `CLAIM_BLOCKED_PROBE_STEPS=2` 步再重新识别，每轮定位最多
+  `CLAIM_BLOCKED_PROBE_MAX=2` 次（共 ≤4 步 W，假书页图标不会无限带偏）；仍然只认「模板+白光」一致候选或
+  「F 领取奖励」提示，不盲按 F/不点击。回归 `tests/test_training_claim.py` 新增 4 项（`blocked_marker`
+  返回、对准后试走 2 步恢复获取、偏屏先对准再试走、假图标试探有界）。**实机复测待做**。
+- **2026-12-30 11:50 / 12:01 两轮（GameAuto 提权自动批次）`training_claim_prompt_not_found` 帧复盘（未改代码）**：
+  11:50:52 由 GameAuto 控制面启动（`SilverPalaceLauncher` → `LauncherTask` → 一条龙），第 1 轮 11:57:00
+  x2 领奖成功（125→65 精力），第 2 轮 11:59:49 回主世界后定位失败（12:00:28）；批次统一重试 12:01–12:07
+  第 1 轮（场景精力 66/240）同样失败。**12:00:27 失败帧**（截图随 20:55 清空事故丢失，据当场人工核对）：
+  真沙漏「书页徽记 ≈(1140,365) + `13m` + 白光旋涡」清晰在屏中偏右，而脚本最后定位停在
+  `src=glow pos=(797,292)`（`glow=10209px`，画面中部白斑，疑似雪山/云/光带）——11:59:57 起 template
+  失配后落到追踪期独立白光 `_find_claim_glow(marker_box=None)`（全画面最大亮斑），在雪白场景选错目标、
+  对准跑偏；**12:07:06 失败帧**则是露台栏杆前、视野内无沙漏标记。待验证方向：追踪期 `source=glow`
+  回落需要更严的位置约束（以上一次徽记/距离文字为锚），本轮未改代码。
 - `OneDragonTask`（一条龙，`tasks/one_dragon.py`，2026-12-18；2026-12-19 追加城市地产与侦探行令；
   2026-12-20 追加通关后回沙漏领奖与启动时商城月度检测）：复用 `MallFlowMixin` / `EstateFlowMixin` /
   `TodoDailyFlowMixin` / `StaminaFlowMixin` / `TrainingClaimFlowMixin` / `MailClaimMixin` /
@@ -715,8 +733,9 @@
 - 截图、OCR 文本、日志可能含 UID/昵称/充值等个人信息：`logs/`、`screenshots/`、`cache/`
   全部不提交（见 `.gitignore`）。
 - **离线单测不得把截图落到真实 `screenshots/`**：ok-script 测试脚手架 `ok.test.init_ok()` 强制
-  `config['debug']=True`，而 `ok/core/screenshot.py::_cleanup_folders` 在「debug 且配置了
-  `screenshots_folder`」时会整目录清空该文件夹（2026-12-27 实机取证图就是这么被单测删光的）。
+  `config['debug']=True`，而上游 `ok/core/screenshot.py::_cleanup_folders` 在「debug 且配置了
+  `screenshots_folder`」时会整目录清空该文件夹（2026-12-27 实机取证图就是这么被单测删光的；
+  该 debug 清空分支已由下面的截图保留补丁取消，但单测仍必须重定向截图目录，避免把测试截图写进真实目录）。
   `TaskTestCase` 子类（现仅 `tests/test_launcher_page.py::LauncherHomePageTest`）必须在
   `setUpClass` 把 `config['screenshots_folder']` 指向 `.temp/oksp_test_screenshots_*` 临时目录、
   `tearDownClass` 清理，并保留守卫测试 `test_screenshots_folder_isolated_from_real_evidence`；
@@ -727,11 +746,15 @@
   `config['config_folder']` 指向 `.temp/oksp_test_configs_*`、`tearDownClass` 清理，守卫测试
   `test_config_folder_isolated_from_real_configs` 锁定；新 `TaskTestCase`/`init_ok` 单测同样照做。
   `.gitignore` 已忽略 `*.bak*`，勿把整文件备份副本留在 `tasks/`、`tests/`。
-- 截图目录容量兜底：上游 `_cleanup_folders` 在目录超 300MB 时整目录清空（实机失败取证图也会连带删）。
-  已由 `tasks/screenshot_retention.py` 换成同构实现放宽到 **800MB**（`SCREENSHOT_LIMIT_MB`，
-  `config.py` 导入即调 `install_screenshot_retention()` 挂到 `Screenshot._cleanup_folders`；
-  其余逐行保持上游语义，含 debug 清空分支），`tests/test_screenshot_retention.py` 锁定
-  500/799MB 只做 7 天清理、801MB 才整目录清空。
+- 截图目录保留兜底：上游 `_cleanup_folders` 在目录超 300MB 时整目录清空（实机失败取证图也会连带删），
+  且「debug 且配置了 `screenshots_folder`」时无条件整目录清空。已由 `tasks/screenshot_retention.py`
+  换成同构实现：阈值放宽到 **800MB**（`SCREENSHOT_LIMIT_MB`）并**取消 debug 启动清空分支**
+  （只在超 800MB 时清空，否则只做 7 天清理）；`config.py` 导入即调 `install_screenshot_retention()`
+  挂到 `Screenshot._cleanup_folders`。**2026-12-30 20:55~20:58 事故**：
+  `output/tools/dump_mail_ocr.py` / `dump_mail_gray_ocr.py`（`TaskTestCase`，`debug=True`，未重定向
+  截图目录）连跑 4 次，4 次 `screenshot:clear` 把真实 `screenshots/` 清空，删掉当天 12:07 的
+  `training_claim_prompt_not_found` 等取证图。改后 debug=True 不再清空，`tests/test_screenshot_retention.py`
+  锁定 500/799MB 与 debug=True 都只做 7 天清理、801MB 才整目录清空。
 - 模板源图放 `ok_templates/` 并写进 `ok_templates/coco_annotations.json`，
   用 `FeatureSet.generate_templates` 导出到 `assets/templates/`；**不要手裁运行时 PNG 代替模板管线**。
 - 游戏截图入库前必须涂掉 UID/昵称/延迟等个人信息（见 `ok_templates/main_world.png` 左下角涂黑区），
@@ -838,7 +861,9 @@
   `active_boost.py`（Run Active Boost：活跃<100 且今日精力消耗<150；峰值咖啡通过
   `set_coffee_runner(callback(task, plan))` 回调，OneDragon 注入 `_run_peak_coffee_for_boost`
   临时覆盖 Coffee Mode/Max Coffee Rounds/Claim Coffee Reward/Budget 后恢复；绿色消耗品走背包底色筛选）。
-  邮件 `mail.py` 新增 `Verify Mail Button State`（默认关；亮/灰/未知多状态，灰置视为已领完，未知/漂移失败）；
+  邮件 `mail.py` 新增 `Verify Mail Button State`（默认关；亮/灰/未知多状态；**2026-12-30 晚起灰置前置判定
+  在 `_claim_all_mails` 中始终生效**：两帧稳定灰置按已领完跳过、不点击不写账本；开启 `Verify Mail Button State`
+  或 `Require Claim Confirmation` 时非灰置须两帧稳定亮起才点、未知/漂移不点击失败取证；两开关都关时沿用旧点击口径）；
   侦探行令 `detective_pass.py` 增加 `Pass Weekly Cap Guard`（默认开，只减少点击：识别本周经验上限→关闭
   页面跳过行录）；启动阶段 `entry_flow.py` 以 `EntryFlowMixin` 接入 `LauncherTask._handle_entry_flow`，
   `启用一键登录`/`自动领取小月卡` 都关时不进入流程（保持旧启动链），开启后标题页之后/主世界确认之前
@@ -1131,6 +1156,18 @@ on_page=False + 翻页路径）、`tests/test_partner_gift.py`（实机入口链
   人工核对后把 pending 文件移入回收站，本轮结束。
 - **未实机**：城市地产里程碑就绪/「可获得奖励」回执（本次 `里程碑就绪=False`）、计划阶段红点、
   `Allow Single Column Extra` 真实 +1 tick、侦探行令严格回执与周经验上限守卫、邮箱一条龙内「已获得」浮层。
+
+- **2026-12-30 晚 邮箱灰置前置判定（离线修复，实机复测待做）**：早间 `Require Claim Confirmation=true`
+  失败取证截图显示「领取全部」灰置（附件已领绿色对勾），而当时 `Verify Mail Button State` 默认关，
+  脚本仍点击灰置按钮 → 等不到「已获得」浮层 → 严格模式写 pending 并误报 `mail_claim_unconfirmed`。
+  脱敏失败截图入库 `ok_templates/daily_mail_gray.png`（保留左下「UID 已隐藏」隐私标注，UID 回归测试白名单）；
+  实测按钮底色采样区 V>=140 占比 0.000（采样区最大 V=119），亮起夹具 `daily_mail.png` 为 0.807，
+  阈值 0.55/0.25 不变。`tasks/mail.py` 的 `_claim_all_mails` 现无条件先做灰置前置判定：连续两帧稳定灰置
+  → 不点击、不写 ActionJournal 直接跳过（严格模式不再误报 `mail_claim_unconfirmed`）；开启
+  `Verify Mail Button State` 或 `Require Claim Confirmation` 时非灰置须两帧稳定亮起才点击，未知/闪烁
+  不点击、`mail_button_state_unknown` 截图+全量 OCR 失败；两开关都关（默认）时亮起/未知沿用旧默认点击
+  口径。回归：`tests/test_mail_states.py`、`tests/test_mail.py`、`tests/test_claim_guard.py` 与
+  `tests/test_launcher_page.py`（真 OCR+真像素+UID 脱敏）。**实机复测待做**。
 
 ## 变更记录
 ## 2026-12-29 提权实机（只读）：大地图快速传送 + 主世界 HUD 模板修复

@@ -221,7 +221,7 @@
 | 同谋赠礼 | `tasks/partner_gift.py` + `partner_gift_rules.py` | 一条龙 `实验性日常项目` → `同谋赠礼` | 离线测试（12-26 补齐 8 名内置角色头像）；**12-28 提权实机只读取证**：ESC「同谋」→ 侧写页「赠礼」→ 未邀请确认框「确认」→ 事务所门口（Alt+慢点「对话」；F 只开互动动作）→ 会话「赠送礼物」→ 赠礼页（今日可接受 `3/3 (+0)` / 今日可赠送 12 / 2 个礼物格）；**2026-12-30 提权实机单次赠送闭环（evidence→`LIVE_PARTIAL`，默认仍关闭）**：侧写页「赠礼」OCR 不稳（实机点 (828,243)）→ 未邀请确认 → 事务所门口 Alt 慢点「对话」→「赠送礼物」→ 点第 1 格猫玩偶（+200 / 1/1）→「赠送」**无二次确认** → 回赠礼页：今日可接受 `3/3→2/3`、今日可赠送 `12→11`、默契 `111/500→311/500`（+200）、礼物格消失、无「已获得」浮层；实机红心在左上、品质条在底部，两格比例固化为 `LIVE_GIFT_SLOT_RATIOS`；夹具 `ok_templates/partner_gift_page.png` + `test_partner_gift`/`test_launcher_page` 回归；剩余：已邀请来访分支、其他角色/多时装、满好感、非默认策略/多份连送、非 1080p、任务内真实 ActionJournal 闭环 |
 | 自动悬赏 | `tasks/bounty.py` + `bounty_rules.py` | 一条龙 `实验性日常项目` → `自动悬赏` | 离线测试 |
 | 补活跃（峰值咖啡/绿色消耗品） | `tasks/active_boost.py` + `boost_rules.py` | 一条龙 `实验性日常项目` → `补活跃` | 离线测试 |
-| 邮件「领取全部」亮灰多状态 | `tasks/mail.py` | 内部键 `Verify Mail Button State`（默认关） | 离线测试 |
+| 邮件「领取全部」亮灰多状态 | `tasks/mail.py` | 内部键 `Verify Mail Button State`（默认关；灰置前置判定始终生效） | 离线 + 实机灰置夹具（`daily_mail_gray.png`）测试 |
 | 侦探行令周经验上限守卫 | `tasks/detective_pass.py` | 内部键 `Pass Weekly Cap Guard`（默认开，仅减少点击） | 离线测试 |
 | 一键登录 / 小月卡 | `tasks/entry_flow.py` 接入 `LauncherTask` | 启动游戏 `启用一键登录` / `自动领取小月卡` | 离线测试 |
 | 历练增强（副本/难度/预算/倍率/预留/清空/续战/队列/周本） | `tasks/training_plan.py`、`training_flow.py`、`stamina.py`、`training_claim.py` | 任务页 `历练清体力`（`StaminaTask`）中文面板，一条龙运行时自动读取 | 普通本开本实机通过；周本/难度/续战/领奖待实机验收 |
@@ -344,7 +344,7 @@ ok-sp/
 ├── tasks/map_travel_rules.py / tasks/map_fast_travel.py   # 大地图「快速移动」判定与自动确认（拦截未解锁/禁词）
 ├── tasks/foreground_guard.py  # force_foreground：常规置顶 → Alt 解锁 → AttachThreadInput → 最小化还原
 ├── tasks/reward_pages.py      # RewardPageMixin：新道具展示页 /「已获得」浮层统一处理
-├── tasks/screenshot_retention.py  # 截图目录 800MB 保留兜底（挂接上游清理）
+├── tasks/screenshot_retention.py  # 截图目录保留兜底（800MB 阈值 + 禁用 debug 启动清空）
 ├── tasks/detective_rules.py   # 侦探行令页签金环/回执判定（tasks/detective_pass.py 使用）
 ├── tasks/vine/                # MIT 移植红藤秘弈计分/决策策略（Gloaming02/silverpalace-auto：cards / informants / advise / score / market / strategy / es_solver）
 ├── third_party/spcoffee/      # MIT 移植咖啡工坊 SIFT 识别核心（Qian0318/sp-auto-coffee）
@@ -515,11 +515,25 @@ ok-sp/
   「领取全部」不会弹浮层：`Claim Wait Seconds`（默认 6s）内识别到「确认/确定」框或
   `CLAIM_NOTICE_TEXTS` 提示记为已确认；都没有时默认只记日志继续（不判成功），把
   `Require Claim Confirmation` 打开则改为失败取证。
+- **2026-12-30 实机灰置态取证与灰置前置判定**：失败取证截图
+  `screenshots/2026-12-30_07-21-28-763_mail_claim_unconfirmed_original.png`（脱敏入库
+  `ok_templates/daily_mail_gray.png`，左下保留「UID 已隐藏」隐私标注）里邮件附件已领（绿色对勾）、
+  左下「领取全部」灰置不可用。实测按钮底色采样区（实机 OCR 框 (332,969,94,28) 外扩）V>=140 亮像素
+  占比 `0.000`、采样区最大 V=119；2026-12-17 亮起夹具 `daily_mail.png` 为 `0.807`。阈值
+  `Mail Button Bright Value=140` / `Mail Button Lit Min Ratio=0.55` / `Mail Button Gray Max Ratio=0.25`
+  维持实测落点、不改阈值凑结果。`_claim_all_mails` 现在**不依赖 `Verify Mail Button State` 是否开启**
+  先做灰置前置判定：连续两帧稳定灰置直接按「已领完」跳过（不点击、不写 ActionJournal，严格回执模式
+  也不再误报 `mail_claim_unconfirmed`）；开启 `Verify Mail Button State` 或 `Require Claim Confirmation`
+  时非灰置须连续两帧稳定亮起才点击，未知/闪烁不点击并 `mail_button_state_unknown` 失败取证；
+  两个开关都关（默认）时亮起/未知沿用原默认点击口径。离线回归 `tests/test_mail_states.py`、
+  `tests/test_mail.py`、`tests/test_claim_guard.py` 与 `tests/test_launcher_page.py`（真 OCR+真像素）；
+  **实机复测待做**。
 - `TodoDailyTask` 的 `Claim Mail`（默认开）决定这一项日常要不要顺带做邮箱领取。
 - `TodoDailyTask` / `MailDailyTask` / `StaminaTask` 已接入 `ActionJournal`（`configs/daily-pending.json`）：
   点击前写 pending，画面确认回执后才清除；回执不明或异常会保留 pending，下一次运行在 attach/输入前
   就被拦住。结果不明时人工核对后删除该文件才能继续。邮箱在默认口径下「点击后未弹结果但仍停在
-  邮件页」按已领完/空邮件放行（领取全部幂等）；开启 `Require Claim Confirmation` 后无回执即失败并保留 pending。
+  邮件页」按已领完/空邮件放行（领取全部幂等）；开启 `Require Claim Confirmation` 后无回执即失败并保留 pending
+  （连续两帧灰置前置判定跳过的已领完状态除外）。
 
 ## 自动战斗框架（2026-12-16，仿 ok-ww，默认关闭）
 

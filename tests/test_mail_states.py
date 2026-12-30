@@ -1,8 +1,10 @@
 """邮箱「领取全部」多状态识别（亮起/灰置/未知）的离线测试。
 
-不连真实窗口：像素分类用合成帧 + 2026-12-17 实机夹具 ok_templates/daily_mail.png（亮起态）验证阈值；
-流程用 mock 替换 OCR/取帧/点击。灰置态在本仓库没有实机截图，按 offline/planned 用合成暗底按钮覆盖。
-默认关闭 Verify Mail Button State 时保持原有 test_mail.py 的旧口径（本文件验证兼容路径）。
+不连真实窗口：像素分类用合成帧 + 两份实机夹具验证阈值：
+- ok_templates/daily_mail.png（2026-12-17，亮起态，V>=140 占比 0.807）；
+- ok_templates/daily_mail_gray.png（2026-12-30，灰置态，V>=140 占比 0.000、采样区最大 V=119）。
+流程用 mock 替换 OCR/取帧/点击。默认关闭 Verify Mail Button State 时灰置前置判定仍生效（灰置跳过），
+亮起/未知沿用 test_mail.py 的旧默认点击口径（本文件同时验证兼容与严格模式路径）。
 """
 
 import os
@@ -29,6 +31,7 @@ from tasks.mail import (
 )
 
 FIXTURE_MAIL = os.path.join(ROOT, "ok_templates", "daily_mail.png")
+FIXTURE_MAIL_GRAY = os.path.join(ROOT, "ok_templates", "daily_mail_gray.png")
 
 
 class FakeExecutor:
@@ -154,6 +157,20 @@ class MailButtonPixelTest(unittest.TestCase):
         self.assertGreaterEqual(ratio, MAIL_BUTTON_LIT_MIN_RATIO)
         self.assertEqual(classify_mail_button_frame(frame, box), MAIL_BUTTON_STATE_LIT)
 
+    def test_real_gray_button_fixture_classifies_gray(self):
+        frame = cv2.imread(FIXTURE_MAIL_GRAY, cv2.IMREAD_COLOR)
+        self.assertIsNotNone(frame, "缺少 daily_mail_gray.png 夹具")
+        # 2026-12-30 实机 OCR 框「领取全部」(332,969,94,28)；同时复核旧框位置，防 OCR 抖动
+        for box in (make_box(CLAIM_ALL_TEXT, 332, 969, 94, 28),
+                    make_box(CLAIM_ALL_TEXT, 330, 966, 98, 34)):
+            with self.subTest(box=(box.x, box.y, box.width, box.height)):
+                ratio = mail_button_bright_ratio(frame, box, bright_value=MAIL_BUTTON_BRIGHT_VALUE)
+                self.assertIsNotNone(ratio)
+                # 实测 V>=140 占比 0.000（采样区最大 V=119 < 阈值 140），远离灰置上限 0.25
+                self.assertLess(ratio, 0.05)
+                self.assertLessEqual(ratio, MAIL_BUTTON_GRAY_MAX_RATIO)
+                self.assertEqual(classify_mail_button_frame(frame, box), MAIL_BUTTON_STATE_GRAY)
+
     def test_synthetic_lit_and_gray_and_unknown(self):
         box = button_box()
         lit = button_frame(bright=True)
@@ -230,6 +247,30 @@ class ObserveStateTest(unittest.TestCase):
         self.assertEqual(state, MAIL_BUTTON_STATE_GRAY)
         self.assertIs(observed, box)
 
+    def test_real_lit_fixture_two_frames_returns_lit(self):
+        frame = cv2.imread(FIXTURE_MAIL, cv2.IMREAD_COLOR)
+        box = button_box()
+        task = FakeMail({"Mail State Verify Timeout": 1.0}, frame=frame)
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_mail_boxes", return_value=[box]), \
+                mock.patch.object(task, "_safe_sleep"):
+            state, observed, detail = task._observe_mail_button_state()
+        self.assertEqual(state, MAIL_BUTTON_STATE_LIT)
+        self.assertIs(observed, box)
+        self.assertEqual(detail, "")
+
+    def test_real_gray_fixture_two_frames_returns_gray(self):
+        frame = cv2.imread(FIXTURE_MAIL_GRAY, cv2.IMREAD_COLOR)
+        box = make_box(CLAIM_ALL_TEXT, 332, 969, 94, 28)
+        task = FakeMail({"Mail State Verify Timeout": 1.0}, frame=frame)
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_mail_boxes", return_value=[box]), \
+                mock.patch.object(task, "_safe_sleep"):
+            state, observed, detail = task._observe_mail_button_state()
+        self.assertEqual(state, MAIL_BUTTON_STATE_GRAY)
+        self.assertIs(observed, box)
+        self.assertEqual(detail, "")
+
     def test_flicker_times_out_unknown(self):
         box = button_box()
         frames = [button_frame(bright=True), button_frame(bright=False),
@@ -278,6 +319,54 @@ class StrictClaimFlowTest(unittest.TestCase):
         self.assertEqual(task._claim_journal_override.calls, [])
         self.assertIsNone(task._claim_journal_override.pending)
         self.assertTrue(task.has_log("灰置"))
+
+    def test_strict_mode_with_verify_off_gray_skips_without_click_or_journal(self):
+        # 2026-12-30 事故配置复现：Require Claim Confirmation=true，Verify Mail Button State 默认关；
+        # 灰置前置判定必须先于点击生效，不再误报 mail_claim_unconfirmed / 写 pending。
+        task = FakeMail({"Require Claim Confirmation": True})
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_GRAY, self.button, "")) as obs, \
+                mock.patch.object(task, "click") as click, \
+                mock.patch.object(task, "_wait_claim_result") as wait:
+            task._claim_all_mails()
+        obs.assert_called_once()
+        click.assert_not_called()
+        wait.assert_not_called()
+        self.assertEqual(task._claim_journal_override.calls, [])
+        self.assertIsNone(task._claim_journal_override.pending)
+        self.assertTrue(task.has_log("灰置"))
+
+    def test_default_gate_off_gray_skips_without_click_or_journal(self):
+        task = FakeMail({})
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_GRAY, self.button, "")), \
+                mock.patch.object(task, "click") as click, \
+                mock.patch.object(task, "_wait_claim_result") as wait:
+            task._claim_all_mails()
+        click.assert_not_called()
+        wait.assert_not_called()
+        self.assertEqual(task._claim_journal_override.calls, [])
+        self.assertIsNone(task._claim_journal_override.pending)
+
+    def test_strict_mode_unknown_state_fails_before_click_without_journal(self):
+        task = FakeMail({"Require Claim Confirmation": True})
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_is_mail_page", return_value=True), \
+                mock.patch.object(task, "_observe_mail_button_state",
+                                  return_value=(MAIL_BUTTON_STATE_UNKNOWN, self.button, "闪烁")), \
+                mock.patch.object(task, "click") as click, \
+                mock.patch.object(task, "screenshot") as shot, \
+                mock.patch.object(task, "ocr", return_value=[]):
+            with self.assertRaises(TaskDisabledException) as ctx:
+                task._claim_all_mails()
+        click.assert_not_called()
+        self.assertEqual(task._claim_journal_override.calls, [])
+        shot.assert_called_once_with("mail_button_state_unknown")
+        self.assertIn("闪烁", str(ctx.exception))
 
     def test_unknown_state_fails_with_evidence_before_click(self):
         task = FakeMail({"Verify Mail Button State": True})
@@ -347,19 +436,20 @@ class StrictClaimFlowTest(unittest.TestCase):
         shot.assert_called_once_with("mail_claim_unconfirmed")
         self.assertIsNotNone(task._claim_journal_override.pending)
 
-    def test_legacy_default_does_not_require_frames(self):
-        # 默认关闭 Verify Mail Button State：保持旧行为，不取帧判定亮/灰
+    def test_default_gate_off_unknown_state_keeps_legacy_click_path(self):
+        # 默认关闭 Verify Mail Button State：灰置前置判定仍会运行，但未知/无帧时沿用旧默认点击口径
         task = FakeMail({})
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_is_mail_page", return_value=True), \
-                mock.patch.object(task, "_mail_boxes", return_value=[self.button]), \
                 mock.patch.object(task, "_observe_mail_button_state",
-                                  side_effect=AssertionError("不应进入严格状态识别")), \
+                                  return_value=(MAIL_BUTTON_STATE_UNKNOWN, None, "无帧")) as obs, \
+                mock.patch.object(task, "_mail_boxes", return_value=[self.button]), \
                 mock.patch.object(task, "_ensure_foreground"), \
                 mock.patch.object(task, "click") as click, \
                 mock.patch.object(task, "_wait_claim_result", return_value="notice"), \
                 mock.patch.object(task, "_wait_mail_page", return_value=True):
             task._claim_all_mails()
+        obs.assert_called_once()
         click.assert_called_once()
         self.assertIs(click.call_args[0][0], self.button)
         self.assertIsNone(task._claim_journal_override.pending)
@@ -380,6 +470,7 @@ class StrictClaimFlowTest(unittest.TestCase):
         with mock.patch.object(BaseTask, "__init__", fake_base_init):
             task = MailDailyTask()
         self.assertFalse(task.default_config["Verify Mail Button State"])
+        self.assertNotIn("offline", task.config_description["Verify Mail Button State"])
         for key in ("Verify Mail Button State", "Mail Button Bright Value",
                     "Mail Button Lit Min Ratio", "Mail Button Gray Max Ratio",
                     "Mail Button Stable Tolerance", "Mail State Verify Timeout",

@@ -1416,6 +1416,79 @@ class TrainingClaimFlowTest(unittest.TestCase):
         # 再 +提示 ROI 1 +一致性距离 1 +need_distance 兜底 1 = 5
         self.assertEqual(len(calls), 5)
 
+    def test_read_world_info_reports_blocked_marker_when_glow_missing(self):
+        # 模板命中但正下方白光未识别（被角色虚化遮挡/过小）时，获取阶段返回 blocked_marker
+        marker = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
+        task = FakeClaimTask(frames=[(black_frame(), [])])
+        task.marker_frames = [[marker]]
+        info = task._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info["state"], "none")
+        self.assertIs(info.get("blocked_marker"), marker)
+        # 白光可见并被采信时不带 blocked_marker
+        task2 = FakeClaimTask(frames=[(glow_frame(), [])])
+        task2.marker_frames = [[marker]]
+        info2 = task2._read_claim_world_info(need_distance=False, acquire=True)
+        self.assertEqual(info2["state"], "marker")
+        self.assertNotIn("blocked_marker", info2)
+
+    def test_blocked_marker_aligned_probes_two_steps_then_acquires(self):
+        # 书页徽记已对准但白光被挡：先 W 2 步试探，白光恢复可见后正常获取并走到提示
+        marker = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
+        task = FakeClaimTask(frames=[
+            (black_frame(), []),
+            (glow_frame(), [B("16m", 940, 320, 40, 16)]),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker], [marker], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [])
+        self.assertEqual([k for k, _ in task.steps], ["w", "w", "w"])
+        self.assertTrue(any("前推 2 步试探（第 1/2 次）" in line for line in task.logs))
+        self.assertTrue(any("沙漏候选获取（source=template" in line for line in task.logs))
+
+    def test_blocked_marker_offcenter_aligns_before_probe_walk(self):
+        # 徽记偏右 +420.5px：先转镜头对准（不走），对准后仍无白光才前推 2 步
+        marker_off = B(CLAIM_MARKER_FEATURE, 1361, 290, 39, 27)
+        marker_ok = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
+        task = FakeClaimTask(frames=[
+            (black_frame(), []),
+            (black_frame(), []),
+            (glow_frame(), [B("16m", 940, 320, 40, 16)]),
+            (None, prompt_boxes()),
+            (DIALOG_IMAGE, dialog_boxes()),
+            (None, success_boxes(30)),
+            (None, success_boxes(30)),
+        ])
+        task.marker_frames = [[marker_off], [marker_ok], [marker_ok], [], [], [], []]
+        claim = run_claim(task, 1)
+        self.assertEqual(claim["cost"], 30)
+        self.assertEqual(task.turns, [(841, 0)])
+        self.assertEqual([k for k, _ in task.steps], ["w", "w", "w"])
+
+    def test_blocked_marker_probe_is_bounded_for_fake_marker(self):
+        # 假书页图标始终没有白光：试探最多 2 次（4 步 W），之后回到正常扫描并有界失败
+        marker = B(CLAIM_MARKER_FEATURE, 940, 290, 39, 27)
+        task = FakeClaimTask(
+            {"Claim Scan Max Turns": 4, "Claim Locate Timeout": 300},
+            frames=[(black_frame(), [])] * 60,
+        )
+        task.marker_frames = [[marker]] * 60
+        with mock.patch("tasks.training_claim.time.time", FakeClock().time):
+            with self.assertRaises(TaskDisabledException) as ctx:
+                task._locate_claim_prompt(1)
+        self.assertIn("仍未识别到", str(ctx.exception))
+        self.assertEqual(task.shots, ["training_claim_prompt_not_found"])
+        self.assertEqual([k for k, _ in task.steps], ["w", "w", "w", "w"])
+        probe_logs = [line for line in task.logs if "前推 2 步试探" in line]
+        self.assertEqual(len(probe_logs), 2)
+        self.assertEqual(len(task.turns), 4 + 12)
+        self.assertEqual(task.clicks, [])
+        self.assertEqual(task.keys, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

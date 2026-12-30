@@ -23,6 +23,8 @@
   模板特征 `combat_player_hp_bar` / `combat_player_hp_diamonds` / `combat_skill_e` /
   `combat_ultimate_q` 的源图（也是入战正样本）
 - ok_templates/daily_mail.png：2026-12-17 实机邮箱页（1919x1079，左下 UID/延迟已涂黑）
+- ok_templates/daily_mail_gray.png：2026-12-30 实机邮箱页失败取证截图（1920x1080，附件已领带绿色对勾、
+  「领取全部」灰置不可用；左下 UID 区带隐私遮挡标注「UID 已隐藏」，左上昵称已涂黑）
 - ok_templates/esc_menu_mail.png：2026-12-17 另一份实机 ESC 菜单（1919x1079，头像/昵称与
   UID/延迟已涂黑），与 esc_menu.png 一起交叉验证右上信封图标的比例位置
 - ok_templates/combat_hud_full_ammo.png：2026-12-17 实机战斗 HUD 满弹药帧（1919x1079，主角（女侦探）
@@ -83,8 +85,10 @@ from tasks.mall import (
     THOUGHT_GRAVEL_TEXT,
 )
 from tasks.mail import (
-    CLAIM_ALL_TEXT, CLAIM_REWARD_CLOSE_HINT, CLAIM_REWARD_TEXT, MAIL_ICON_SIZE, MAIL_ICON_X,
-    MAIL_ICON_Y, MAIL_TITLE_TEXT, REWARD_CLOSE_BLANK_X, REWARD_CLOSE_BLANK_Y, MailDailyTask,
+    CLAIM_ALL_TEXT, CLAIM_REWARD_CLOSE_HINT, CLAIM_REWARD_TEXT, MAIL_BUTTON_GRAY_MAX_RATIO,
+    MAIL_BUTTON_LIT_MIN_RATIO, MAIL_BUTTON_STATE_GRAY, MAIL_BUTTON_STATE_LIT, MAIL_ICON_SIZE,
+    MAIL_ICON_X, MAIL_ICON_Y, MAIL_TITLE_TEXT, REWARD_CLOSE_BLANK_X, REWARD_CLOSE_BLANK_Y,
+    MailDailyTask, classify_mail_button_frame, mail_button_bright_ratio,
 )
 from tasks.stamina import (
     COMBAT_MARKER_TEXT,
@@ -238,6 +242,9 @@ ESC_MENU_MAIL_FIXTURE = Path(ROOT) / "ok_templates" / "esc_menu_mail.png"
 MAIL_REWARD_FIXTURE = Path(ROOT) / "ok_templates" / "daily_mail_reward.png"
 MAIL_REWARD_FIXTURE_WIDTH = 1920
 MAIL_REWARD_FIXTURE_HEIGHT = 1080
+# 2026-12-30 实机邮箱页失败取证（1920x1080，附件已领、左下「领取全部」灰置；左下带「UID 已隐藏」标注）：
+# 按钮底色采样区 V>=140 占比 0.000（亮起夹具 0.807）
+MAIL_GRAY_FIXTURE = Path(ROOT) / "ok_templates" / "daily_mail_gray.png"
 # 邮件页按钮文字框（实机 OCR 量出）：删除已读 (102,966)-(200,1000)、领取全部 (330,966)-(428,1000)
 MAIL_DELETE_READ_RECT = (102, 966, 98, 34)
 MAIL_CLAIM_ALL_RECT = (330, 966, 98, 34)
@@ -959,11 +966,14 @@ class LauncherHomePageTest(TaskTestCase):
                         DAILY_TRAINING_FIXTURE, TRAINING_POTENTIAL_FIXTURE,
                         TRAINING_TECHNIQUE_FIXTURE, TRAINING_CORE_FIXTURE,
                         TRAINING_MAP_FIXTURE, ESC_MENU_MAIL_FIXTURE, MAIL_PAGE_FIXTURE,
-                        MAIL_REWARD_FIXTURE):
+                        MAIL_REWARD_FIXTURE, MAIL_GRAY_FIXTURE):
             self.set_image(str(fixture))
             names = [box.name for box in self.task.ocr()]
+            # ok-script 失败取证截图左下带「UID 已隐藏」隐私遮挡标注（遮挡后画上去的），不算泄露
+            leaked = [name for name in names
+                      if "UID" in (name or "").upper() and "已隐藏" not in (name or "")]
             with self.subTest(fixture=fixture.name):
-                self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
+                self.assertFalse(leaked, names)
 
     def _mail_task(self):
         # 邮箱领取的识别方法挂在 MailDailyTask / MailClaimMixin 上；复用同一个已初始化的测试运行时
@@ -997,6 +1007,36 @@ class LauncherHomePageTest(TaskTestCase):
         self.assertEqual(len(single), 1)
         self.assertGreater(single[0].x, 1200, "单封「领取」在右下角，不能被当左下的「领取全部」")
         self.assertEqual(len(task._mail_boxes(MAIL_TITLE_TEXT)), 1)
+
+    def test_mail_gray_fixture_recognized_and_classified(self):
+        # 2026-12-30 失败取证：真 OCR 仍识别「领取全部」文字框，真像素采样判灰置；亮起夹具判亮起
+        self.set_image(str(MAIL_PAGE_FIXTURE))
+        lit_task = self._mail_task()
+        lit_boxes = lit_task._mail_boxes(CLAIM_ALL_TEXT)
+        self.assertEqual(len(lit_boxes), 1)
+        lit_frame = cv2.imdecode(np.fromfile(str(MAIL_PAGE_FIXTURE), dtype=np.uint8),
+                                 cv2.IMREAD_COLOR)
+        self.assertEqual(classify_mail_button_frame(lit_frame, lit_boxes[0]),
+                         MAIL_BUTTON_STATE_LIT)
+        self.assertGreaterEqual(mail_button_bright_ratio(lit_frame, lit_boxes[0]),
+                                MAIL_BUTTON_LIT_MIN_RATIO)
+        self.set_image(str(MAIL_GRAY_FIXTURE))
+        task = self._mail_task()
+        self.assertTrue(task._is_mail_page())
+        gray_boxes = task._mail_boxes(CLAIM_ALL_TEXT)
+        self.assertEqual(len(gray_boxes), 1)
+        center_x = gray_boxes[0].x + gray_boxes[0].width / 2
+        center_y = gray_boxes[0].y + gray_boxes[0].height / 2
+        x, y, w, h = MAIL_CLAIM_ALL_RECT
+        self.assertTrue(x <= center_x <= x + w, f"领取全部 x={center_x} 不在按钮 [{x}, {x + w}] 内")
+        self.assertTrue(y <= center_y <= y + h, f"领取全部 y={center_y} 不在按钮 [{y}, {y + h}] 内")
+        gray_frame = cv2.imdecode(np.fromfile(str(MAIL_GRAY_FIXTURE), dtype=np.uint8),
+                                  cv2.IMREAD_COLOR)
+        self.assertEqual(classify_mail_button_frame(gray_frame, gray_boxes[0]),
+                         MAIL_BUTTON_STATE_GRAY)
+        gray_ratio = mail_button_bright_ratio(gray_frame, gray_boxes[0])
+        self.assertLess(gray_ratio, 0.05)
+        self.assertLessEqual(gray_ratio, MAIL_BUTTON_GRAY_MAX_RATIO)
 
     def test_esc_menu_recognized_for_mail_icon(self):
         for fixture in (ESC_MENU_FIXTURE, ESC_MENU_MAIL_FIXTURE):

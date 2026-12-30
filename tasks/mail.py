@@ -20,13 +20,16 @@
 识别到「已获得」记 `reward` 并点提示处关掉浮层。仍识别不到结果时按原口径：默认只记日志继续；
 把 `Require Claim Confirmation` 打开就改成必须识别到确认框/结果提示，否则失败取证。
 
-多状态增强（2026-12-20，参考 ok-spa docs/daily 的「邮件一键领取」口径；**本仓库未实机取证
-灰置态**，标记 offline/planned，默认关闭 `Verify Mail Button State` 保持原有默认行为兼容）：
+多状态增强（2026-12-20 初版，参考 ok-spa docs/daily 的「邮件一键领取」口径；2026-12-30 实机灰置态
+取证，脱敏失败截图入库 `ok_templates/daily_mail_gray.png`）：
 - 亮起（可领取）/ 灰置（已领完）/ 未知三态由按钮底色采样区明度占比判定
-  （亮起阈值来自 2026-12-17 夹具 daily_mail.png 实测：按钮底色区 V>=140 占比约 0.77~0.94）；
-- 只有连续两帧同为亮起且位置稳定才写入 ActionJournal 并点击；
-- 连续两帧灰置视为已领完：不点击、不写账本，按幂等口径跳过；
-- 未知/闪烁/位置漂移/矛盾一律不点击，截图 + 全量 OCR 后如实失败；
+  （亮起来自 2026-12-17 夹具 daily_mail.png 实测 V>=140 占比 0.807；灰置来自 2026-12-30 夹具
+  daily_mail_gray.png 实测占比 0.000、采样区最大 V=119；阈值 0.55/0.25 为实测落点，不改来凑结果）；
+- **灰置前置判定始终生效**（不依赖 `Verify Mail Button State`）：点击前连续两帧稳定灰置就按
+  「已领完」跳过——不点击、不写 ActionJournal，严格回执模式也不会误报 `mail_claim_unconfirmed`；
+- 开启 `Verify Mail Button State` 或 `Require Claim Confirmation` 时：只有连续两帧同为亮起且位置稳定
+  才写入 ActionJournal 并点击；未知/闪烁/位置漂移/矛盾一律不点击，截图 + 全量 OCR 后如实失败；
+- 两个开关都关闭（默认）时：亮起或未知/闪烁沿用原来的默认点击口径（幂等放行/严格回执口径不变）；
 - 原有「已获得」浮层关闭与「点击后仍停在邮件页」的幂等口径保持不变。
 """
 
@@ -61,7 +64,7 @@ CLAIM_REWARD_CLOSE_HINT = "点击空白区域关闭"
 REWARD_CLOSE_BLANK_X = 0.50
 REWARD_CLOSE_BLANK_Y = 0.78
 REWARD_CLOSE_BLANK_SIZE = 0.04
-# ---- 「领取全部」多状态识别（未实机验证灰置态：offline/planned）----
+# ---- 「领取全部」多状态识别（亮起 2026-12-17 夹具、灰置 2026-12-30 夹具均已实机取证）----
 MAIL_BUTTON_STATE_LIT = "lit"
 MAIL_BUTTON_STATE_GRAY = "gray"
 MAIL_BUTTON_STATE_UNKNOWN = "unknown"
@@ -188,11 +191,14 @@ MAIL_STATE_DEFAULTS = {
 
 MAIL_STATE_CONFIG_DESCRIPTION = {
     "Verify Mail Button State": (
-        "是否启用「领取全部」多状态识别（默认关闭以保持旧口径；开启后只有亮起且两帧稳定的"
-        "按钮才点击，灰置视为已领完不点击，未知/闪烁则失败取证；灰置态未实机验证 offline/planned）"),
-    "Mail Button Bright Value": "按钮底色亮起判定的 HSV V 阈值（默认 140，来自 daily_mail.png 夹具）",
-    "Mail Button Lit Min Ratio": "按钮底色采样区 V>=阈值 占比 >= 此值判亮起（默认 0.55）",
-    "Mail Button Gray Max Ratio": "采样区亮像素占比 <= 此值判灰置已领完（默认 0.25）",
+        "是否启用「领取全部」亮起/未知门控（默认关闭；灰置前置判定始终生效：两帧稳定灰置按已领完跳过。"
+        "开启后或严格回执模式下只有两帧稳定亮起才点击，未知/闪烁不点击并失败取证）"),
+    "Mail Button Bright Value": (
+        "按钮底色亮起判定的 HSV V 阈值（默认 140；亮起夹具占比 0.807、2026-12-30 灰置夹具最大 V=119）"),
+    "Mail Button Lit Min Ratio": (
+        "按钮底色采样区 V>=阈值 占比 >= 此值判亮起（默认 0.55，亮起夹具实测 0.807）"),
+    "Mail Button Gray Max Ratio": (
+        "采样区亮像素占比 <= 此值判灰置已领完（默认 0.25，2026-12-30 灰置夹具实测 0.000）"),
     "Mail Button Stable Tolerance": "两帧按钮中心允许的最大像素偏移（默认 12px）",
     "Mail State Verify Timeout": "等待两帧稳定按钮状态的秒数（默认 2s）",
     "Mail State Poll Seconds": "两帧按钮状态轮询间隔秒数（默认 0.25s）",
@@ -361,12 +367,16 @@ class MailClaimMixin:
             self._fail_with_evidence(
                 f"准备领取时不在邮件页（「{'」「'.join(MAIL_PAGE_MARKER_TEXTS)}」「{MAIL_TITLE_TEXT}」"
                 "未全部命中）", "mail_claim_not_mail_page")
-        if self._cfg_bool("Verify Mail Button State", False):
-            state, box, detail = self._observe_mail_button_state()
-            if state == MAIL_BUTTON_STATE_GRAY:
-                self.log_info(
-                    "邮件「%s」按钮灰置（已领完）：不点击、不写账本，按幂等口径跳过" % CLAIM_ALL_TEXT)
-                return
+        verify_state = self._cfg_bool("Verify Mail Button State", False)
+        strict_confirm = self._cfg_bool("Require Claim Confirmation", False)
+        # 2026-12-30 实机：灰置态取证后，灰置前置判定不再只挂在 Verify Mail Button State 后面。
+        # 连续两帧稳定灰置 = 已领完：不点击、不写 ActionJournal（严格回执模式也不再误报 mail_claim_unconfirmed）。
+        state, box, detail = self._observe_mail_button_state()
+        if state == MAIL_BUTTON_STATE_GRAY:
+            self.log_info(
+                "邮件「%s」按钮灰置（已领完，两帧稳定）：不点击、不写账本，按幂等口径跳过" % CLAIM_ALL_TEXT)
+            return
+        if verify_state or strict_confirm:
             if state != MAIL_BUTTON_STATE_LIT or box is None:
                 self._fail_with_evidence(
                     "邮件页「%s」按钮状态无法确认（需亮起且两帧稳定；%s），未点击" % (
@@ -374,6 +384,7 @@ class MailClaimMixin:
                     "mail_button_state_unknown")
             boxes = [box]
         else:
+            # 默认口径（Verify/Require 都关）：非灰置沿用旧点击路径，仍然由点击后的幂等/回执口径兜底
             boxes = self._mail_boxes(CLAIM_ALL_TEXT)
         button = max(boxes, key=lambda b: b.y)
         self.log_info(f"点击「{CLAIM_ALL_TEXT}」: {button.name} {button}")
@@ -530,7 +541,7 @@ class MailDailyTask(MailClaimMixin, GameTaskBase):
             "Mail Icon X": MAIL_ICON_X,
             "Mail Icon Y": MAIL_ICON_Y,
         })
-        # 多状态（亮起/灰置/未知）默认关闭：保持既有调用接口与默认行为兼容
+        # 亮起/未知门控默认关闭（保持旧默认接口兼容）；灰置前置判定在 _claim_all_mails 中始终生效
         self.default_config.update(MAIL_STATE_DEFAULTS)
         self.config_description.update(MAIL_STATE_CONFIG_DESCRIPTION)
         # 日常执行统一走「一条龙」的「邮箱领取」开关（兼容旧 Claim Mail）；本类保留为子流程调试壳

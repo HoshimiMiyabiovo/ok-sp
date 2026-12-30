@@ -18,7 +18,10 @@ from ok import TaskDisabledException
 from tasks.daily import CLAIM_TEXT, TodoDailyTask
 from tasks.framework.evidence import ActionPlan
 from tasks.framework.journal import ActionJournal
-from tasks.mail import CLAIM_ALL_TEXT, MailDailyTask
+from tasks.mail import (
+    CLAIM_ALL_TEXT, MAIL_BUTTON_STATE_GRAY, MAIL_BUTTON_STATE_LIT, MAIL_BUTTON_STATE_UNKNOWN,
+    MailDailyTask,
+)
 from tasks.stamina import COMBAT_MARKER_TEXT, ENTER_DUNGEON_TEXT, StaminaTask
 
 
@@ -203,10 +206,16 @@ class StaminaJournalTest(ClaimGuardBase):
 class MailJournalTest(ClaimGuardBase):
     button = make_box(CLAIM_ALL_TEXT, 330, 966, 98, 34)
 
-    def _run_claim(self, task, result, page_ok, extra=None):
+    def _run_claim(self, task, result, page_ok, extra=None, state=None):
+        if state is None:
+            gated = (task._cfg_bool("Require Claim Confirmation", False)
+                     or task._cfg_bool("Verify Mail Button State", False))
+            state = ((MAIL_BUTTON_STATE_LIT, self.button, "") if gated
+                     else (MAIL_BUTTON_STATE_UNKNOWN, None, ""))
         patches = [
             mock.patch.object(task, "_foreground_frame"),
             mock.patch.object(task, "_is_mail_page", return_value=True),
+            mock.patch.object(task, "_observe_mail_button_state", return_value=state),
             mock.patch.object(task, "_mail_boxes", return_value=[self.button]),
             mock.patch.object(task, "_ensure_foreground"),
             mock.patch.object(task, "_wait_claim_result", return_value=result),
@@ -241,6 +250,16 @@ class MailJournalTest(ClaimGuardBase):
                 self._run_claim(task, None, True)
         self.assertTrue(self.journal.has_pending())
         self.assertIn("未识别到确认框", self.read_pending()["uncertain"])
+
+    def test_strict_gray_skips_without_click_or_pending(self):
+        # 2026-12-30：严格回执模式遇到灰置「领取全部」应直接按已领完跳过，不点击、不写账本
+        task = FakeMail(self.journal, {"Require Claim Confirmation": True})
+        with mock.patch.object(task, "click") as click:
+            self._run_claim(task, None, True,
+                            state=(MAIL_BUTTON_STATE_GRAY, self.button, ""))
+        click.assert_not_called()
+        self.assertFalse(self.journal.has_pending())
+        self.assertTrue(any("灰置" in line for line in task.logs))
 
     def test_default_unconfirmed_on_mail_page_clears_with_legacy_note(self):
         task = FakeMail(self.journal)
