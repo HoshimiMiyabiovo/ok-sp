@@ -52,11 +52,18 @@ class Cinderella(BaseChar):
         self.perform_window = self.MAIN_DPS_PERFORM_WINDOW
 
     def quickswap_assist(self) -> bool:
-        """被考狄莱等队友微切入场：处决提示优先按 F，否则点一次非大招脱手短 E 后立刻返回。"""
+        """被考狄莱等队友微切入场：处决提示优先按 F，否则点一次非大招脱手短 E 后立刻返回。
+
+        禁止 0.1s 间隔自动补按与阻塞等 HUD 暗化，避免短 E 起手动画未暗化时连按或拖慢回切窗口。
+        """
         self.check_combat()
         self.try_execute()
         if self.skill_available():
-            return self.click_skill(time_out=min(self.SKILL_TIMEOUT, 0.35))
+            return self.click_skill(
+                time_out=min(self.SKILL_TIMEOUT, 0.35),
+                allow_repress=False,
+                confirm_hud=False,
+            )
         return False
 
     def _run_quenched_cycle(self, start: float):

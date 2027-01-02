@@ -62,6 +62,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -72,10 +73,11 @@ import numpy as np
 from ok.test.TaskTestCase import TaskTestCase
 
 from config import config
-from tasks import map_travel_rules, partner_gift_rules, training_rules
+from tasks import dispatch_rules, map_travel_rules, partner_gift_rules, training_rules
 from tasks.combat.auto_combat import AutoCombatTask
 from tasks.combat.base_task import COMBAT_HUD_E_KEY_FEATURE, DEFAULT_COMBAT_FEATURE_NAMES
 from tasks.combat.character import CharType
+from tasks.dispatch import DISPATCH_ASSIST_ENTRY_FEATURE, DispatchDailyTask
 from tasks.launcher import LauncherTask
 from tasks.estate import EstateDailyTask
 from tasks.signin import SIGNIN_CALIBRATED_DEFAULTS, SignInFlowMixin
@@ -197,9 +199,12 @@ TRAINING_CLAIM_FIXTURES = (
 TRAINING_CLAIM_MARKER_RECT = (934, 290, 39, 27)
 # 2026-12-17 实机 1080p 四人队伍轮盘（侦探（女）/劳伦/阿芙/考狄莱；左下 UID/延迟已涂黑）
 PARTY_HUD_FIXTURE = Path(ROOT) / "ok_templates" / "party_hud.png"
-# 2026-12-19 实机战斗轮盘：1 号侦探、4 号考狄莱力竭（红弧），2 号劳伦当前位，3 号阿芙正常；
-# 顶部「角色已经力竭，无法继续战斗」提示；左下 UID/延迟已涂黑
+# 2026-12-19 实机战斗轮盘：4 号考狄莱力竭（头像灰度 + 红弧），1 号侦探只有红圈（头像彩色），
+# 2 号劳伦当前位，3 号阿芙正常；顶部「角色已经力竭，无法继续战斗」提示；左下 UID/延迟已涂黑
 PARTY_EXHAUSTED_FIXTURE = Path(ROOT) / "ok_templates" / "combat_party_exhausted.png"
+# 2026-12-31 使用者实机截图（1919x1079，左下 UID/延迟已涂黑）：1 号侦探当前位、3 号槽位阵亡
+# （头像灰度 + 右侧红弧、无数字角标）、2/4 号正常；2026-12-31 阵亡判据（灰度 + 红弧）正样本
+PARTY_DOWNED_1231_FIXTURE = Path(ROOT) / "ok_templates" / "combat_party_downed_1231.png"
 # 四个头像模板的源矩形 (x, y, w, h)，与 ok_templates/coco_annotations.json 一致
 PARTY_HUD_CHAR_FEATURES = {
     "char_detective": (166, 772, 60, 60),
@@ -1432,21 +1437,45 @@ class LauncherHomePageTest(TaskTestCase):
         return task
 
     def test_exhausted_party_fixture_badge_and_team_state(self):
-        # 2026-12-21 已摘除力竭判定（_slot_exhausted / _switch_exhausted_toast）：
-        # 本夹具仅回归数字角标模板（1/3 可见，2 号当前位无角标，4 号角标被红弧遮挡）与队伍加载。
-        # 无力竭过滤时，未命中角标的候选为 (1, 3)，按最低角标置信度会落到 3（4 号位）。
+        # 2026-12-31：阵亡判据改为「头像灰度 + 外圈红弧」后，4 号考狄莱判阵亡（无数字角标），
+        # 1 号侦探只有红色描边、头像仍是彩色 → 不算阵亡，角标 1 仍可见；当前位 = 2 号劳伦。
         self.set_image(str(PARTY_EXHAUSTED_FIXTURE))
         task = self._party_task()
         self.assertEqual(
             [task._slot_badge_visible_for(index, task.char_box(index)) for index in range(4)],
             [True, False, True, False],
-            "数字角标模板：1/3 可见；2 号当前位无角标；4 号力竭角标被遮/无角标",
+            "数字角标模板：1/3 可见；2 号当前位无角标；4 号阵亡无角标",
         )
+        self.assertEqual(task.get_downed_slots(), [3])
         in_team, current_index, count = task.get_team_state()
         self.assertTrue(in_team)
-        self.assertEqual(current_index, 3)
+        self.assertEqual(current_index, 1)
         self.assertEqual(count, 4)
         self.assertTrue(task.load_chars())
+
+    def test_downed_1231_fixture_team_state_and_down_detection(self):
+        # 2026-12-31 使用者实机截图：3 号槽位头像变灰 + 右侧红弧、无数字角标 → 判阵亡；
+        # 当前位是 1 号侦探（无角标），不能因为 3 号同样无角标就误判成当前位。
+        self.set_image(str(PARTY_DOWNED_1231_FIXTURE))
+        task = self._party_task()
+        self.assertEqual(task.get_downed_slots(), [2])
+        self.assertTrue(task.is_char_downed(2))
+        self.assertFalse(task.is_char_downed(0))
+        # 1 号当前位无角标、2 号角标可见、3 号阵亡无角标（4 号本帧角标模板仅 0.47 未达阈值，
+        # 无角标候选为 0/3 号；3 号已按阵亡排除，再按角标最低置信度 0.36 对 0.47 判 0 号当前位）
+        self.assertFalse(task._slot_badge_visible_for(0, task.char_box(0)))
+        self.assertTrue(task._slot_badge_visible_for(1, task.char_box(1)))
+        self.assertFalse(task._slot_badge_visible_for(2, task.char_box(2)))
+        in_team, current_index, count = task.get_team_state()
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 0)
+        self.assertEqual(count, 4)
+        self.assertTrue(task.load_chars())
+
+    def test_downed_1231_fixture_has_uid_redacted(self):
+        self.set_image(str(PARTY_DOWNED_1231_FIXTURE))
+        names = [box.name for box in self.task.ocr()]
+        self.assertFalse(any("UID" in (name or "").upper() for name in names), names)
 
     def test_party_badge_digit_templates_and_current_detection(self):
         for fixture, expected_current in (
@@ -2165,3 +2194,167 @@ class LauncherHomePageTest(TaskTestCase):
                 state = task.find_cynthia_dial_state()
                 self.assertFalse(state.present, state)
                 self.assertFalse(state.trigger, state)
+
+    # ---------------- 城市地产派遣（2027-01-01 实机 1080p 夹具回归） ----------------
+
+    def _dispatch_task(self):
+        from ok.test import ok
+        task = DispatchDailyTask(self.task.executor, None)
+        task.feature_set = ok.feature_set
+        task.after_init(executor=ok.task_executor, scene=ok.task_executor.scene)
+        return task
+
+    def test_estate_assist_fixtures_have_uid_redacted(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        for fname in (
+            "estate_assist_city.png",
+            "estate_assist_overview_running.png",
+            "estate_assist_overview_idle.png",
+            "estate_assist_roster_empty.png",
+            "estate_assist_roster_selected.png",
+        ):
+            self.set_image(str(templates_dir / fname))
+            names = [str(box.name or "") for box in (self.task.ocr() or [])]
+            with self.subTest(fixture=fname):
+                self.assertFalse(any("UID" in name.upper() for name in names), names)
+                self.assertFalse(any(re.search(r"(?<!\d)\d{8,}(?!\d)", name) for name in names), names)
+
+    def test_estate_assist_entry_template_matches_city_pages_and_rejects_negatives(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        positives = (
+            ESTATE_READY_FIXTURE,
+            ESTATE_COLLECTIBLE_FIXTURE,
+            ESTATE_COOLDOWN_FIXTURE,
+            templates_dir / "estate_assist_city.png",
+        )
+        for fixture in positives:
+            self.set_image(str(fixture))
+            box = self.task.find_one(
+                DISPATCH_ASSIST_ENTRY_FEATURE,
+                horizontal_variance=0.05,
+                vertical_variance=0.05,
+                threshold=0.80,
+            )
+            with self.subTest(positive=fixture.name):
+                self.assertIsNotNone(box, f"{fixture.name} 应命中 {DISPATCH_ASSIST_ENTRY_FEATURE}")
+                self.assertGreaterEqual(box.confidence, 0.90)
+                h, w = self.task.frame.shape[:2]
+                cx = (box.x + box.width / 2.0) / w
+                cy = (box.y + box.height / 2.0) / h
+                self.assertGreaterEqual(cx, 0.92)
+                self.assertTrue(0.12 <= cy <= 0.20, cy)
+
+        # 退化帧（1280x720 缩放 + 3x3 模糊）回归
+        base = cv2.imread(str(templates_dir / "estate_assist_city.png"))
+        for label, image in (
+            ("1280x720", cv2.resize(base, (1280, 720), interpolation=cv2.INTER_AREA)),
+            ("blur3x3", cv2.GaussianBlur(base, (3, 3), 0)),
+        ):
+            self.task.executor.feature_set.check_size(image)
+            box = self.task.find_one(
+                DISPATCH_ASSIST_ENTRY_FEATURE,
+                horizontal_variance=0.05,
+                vertical_variance=0.05,
+                threshold=0.80,
+                frame=image,
+            )
+            with self.subTest(variant=label):
+                self.assertIsNotNone(box, f"{label} 退化帧应命中 {DISPATCH_ASSIST_ENTRY_FEATURE}")
+
+        # 负样本：总览页、选人页、主世界、菜单、邮件、待办均不误报
+        for neg in (
+            templates_dir / "estate_assist_overview_running.png",
+            templates_dir / "estate_assist_overview_idle.png",
+            templates_dir / "estate_assist_roster_empty.png",
+            templates_dir / "estate_assist_roster_selected.png",
+            MAIN_WORLD_FIXTURE,
+            ESC_MENU_FIXTURE,
+            DAILY_TODO_FIXTURE,
+            MAIL_PAGE_FIXTURE,
+        ):
+            self.set_image(str(neg))
+            with self.subTest(negative=neg.name):
+                self.assertIsNone(
+                    self.task.find_one(
+                        DISPATCH_ASSIST_ENTRY_FEATURE,
+                        horizontal_variance=0.05,
+                        vertical_variance=0.05,
+                        threshold=0.80,
+                    )
+                )
+
+    def test_estate_assist_city_entry_overview_and_roster_real_recognition(self):
+        templates_dir = Path(ROOT) / "ok_templates"
+        task = self._dispatch_task()
+        lbl = task._dispatch_labels()
+
+        # 1. 城市地产页（底部含「购买率：90% 0/1」）：页面分类保持 estate_city，入口锁定右上角
+        self.set_image(str(templates_dir / "estate_assist_city.png"))
+        frame, items = task._dispatch_snapshot()
+        self.assertEqual(dispatch_rules.classify_page(items, lbl), "estate_city")
+        entry = task._dispatch_find_assist_entry_box(frame, items, lbl)
+        self.assertIsNotNone(entry)
+        self.assertGreater(entry.x, 1750)
+        self.assertLess(entry.y, 250)
+        # 无模板时，放大 OCR 也能精准读出右上「1/1」，绝不误点右下角「0/1」
+        with mock.patch.object(task, "_dispatch_find_feature", return_value=None):
+            zoomed_entry = task._dispatch_find_assist_entry_box(frame, items, lbl)
+        self.assertIsNotNone(zoomed_entry)
+        self.assertEqual(zoomed_entry.name, "1/1")
+        self.assertLess(zoomed_entry.y, 300)
+
+        # 2. 协助总览（运行态：已达到协助上限 1/1 + 11:56:08 + 召回）
+        self.set_image(str(templates_dir / "estate_assist_overview_running.png"))
+        frame, items = task._dispatch_snapshot()
+        h, w = frame.shape[:2]
+        self.assertEqual(dispatch_rules.classify_page(items, lbl), "assist_list")
+        ov_running = dispatch_rules.parse_overview_state(items, lbl, width=w, height=h)
+        self.assertEqual(ov_running.limit, (1, 1, True))
+        self.assertEqual(ov_running.assist_buttons, ())
+        self.assertEqual(len(ov_running.recall_boxes), 1)
+        self.assertEqual(len(ov_running.timers), 1)
+
+        # 3. 协助总览（空闲可派遣态：协助上限 0/1 + 滨河公园 + 右侧「协助」按钮）
+        self.set_image(str(templates_dir / "estate_assist_overview_idle.png"))
+        frame, items = task._dispatch_snapshot()
+        h, w = frame.shape[:2]
+        self.assertEqual(dispatch_rules.classify_page(items, lbl), "assist_list")
+        ov_idle = dispatch_rules.parse_overview_state(items, lbl, width=w, height=h)
+        self.assertEqual(ov_idle.limit, (0, 1, False))
+        self.assertEqual(len(ov_idle.assist_buttons), 1)
+        btn, landmark = ov_idle.assist_buttons[0]
+        self.assertEqual(landmark, "滨河公园")
+        self.assertGreater(btn.x, 1500, "必须点右侧行按钮，不能点左上角「协助」页签")
+        self.assertGreater(btn.y, 250)
+
+        # 4. 从 idle 到 running 的回执核验在真实 OCR 下通过
+        self.set_image(str(templates_dir / "estate_assist_overview_running.png"))
+        _, running_items = task._dispatch_snapshot()
+        ok, detail = dispatch_rules.verify_overview_dispatch_receipt(
+            ov_idle, running_items, lbl, target_landmark="滨河公园", width=w, height=h)
+        self.assertTrue(ok, detail)
+
+        # 5. 角色列表未选状态：9 名候选角色全读出，0 槽位已填，「开始协助」灰置
+        self.set_image(str(templates_dir / "estate_assist_roster_empty.png"))
+        f_empty, items_empty = task._dispatch_snapshot()
+        h, w = f_empty.shape[:2]
+        self.assertEqual(dispatch_rules.classify_page(items_empty, lbl), "assist_team")
+        begin_empty, reason_empty = dispatch_rules.confirm_begin_box(items_empty, lbl)
+        self.assertIsNotNone(begin_empty, reason_empty)
+        self.assertEqual(dispatch_rules.classify_begin_button_frame(f_empty, begin_empty), "gray")
+        self.assertEqual(dispatch_rules.count_filled_team_slots(f_empty), 0)
+        cands = dispatch_rules.roster_card_candidates(items_empty, lbl, width=w, height=h)
+        self.assertEqual(len(cands), 9)
+        self.assertEqual([c.label for c in cands[:3]], ["厄什栗", "馨西亚二世", "库拉蒂"])
+
+        # 6. 角色列表已选 2 人状态：2 槽位已填，第 2/3 张卡选中，按钮亮金
+        self.set_image(str(templates_dir / "estate_assist_roster_selected.png"))
+        f_sel, items_sel = task._dispatch_snapshot()
+        self.assertEqual(dispatch_rules.classify_page(items_sel, lbl), "assist_team")
+        begin_sel, reason_sel = dispatch_rules.confirm_begin_box(items_sel, lbl)
+        self.assertIsNotNone(begin_sel, reason_sel)
+        self.assertEqual(dispatch_rules.classify_begin_button_frame(f_sel, begin_sel), "lit")
+        self.assertEqual(dispatch_rules.count_filled_team_slots(f_sel), 2)
+        self.assertFalse(dispatch_rules.card_is_selected(f_sel, cands[0].rect))
+        self.assertTrue(dispatch_rules.card_is_selected(f_sel, cands[1].rect))
+        self.assertTrue(dispatch_rules.card_is_selected(f_sel, cands[2].rect))

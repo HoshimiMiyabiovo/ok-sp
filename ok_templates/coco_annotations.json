@@ -284,45 +284,6 @@
       "iscrowd": 0
     },
     {
-      "id": 15,
-      "image_id": 6,
-      "category_id": 15,
-      "bbox": [
-        40.0,
-        32.0,
-        184.0,
-        64.0
-      ],
-      "area": 11776.0,
-      "iscrowd": 0
-    },
-    {
-      "id": 16,
-      "image_id": 6,
-      "category_id": 16,
-      "bbox": [
-        906.0,
-        126.0,
-        116.0,
-        46.0
-      ],
-      "area": 5336.0,
-      "iscrowd": 0
-    },
-    {
-      "id": 17,
-      "image_id": 6,
-      "category_id": 17,
-      "bbox": [
-        40.0,
-        240.0,
-        114.0,
-        46.0
-      ],
-      "area": 5244.0,
-      "iscrowd": 0
-    },
-    {
       "id": 18,
       "image_id": 7,
       "category_id": 18,
@@ -581,6 +542,58 @@
       ],
       "area": 448.0,
       "iscrowd": 0
+    },
+    {
+      "id": 40,
+      "image_id": 6,
+      "category_id": 15,
+      "bbox": [
+        40.0,
+        32.0,
+        184.0,
+        64.0
+      ],
+      "area": 11776.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 41,
+      "image_id": 6,
+      "category_id": 16,
+      "bbox": [
+        906.0,
+        126.0,
+        116.0,
+        46.0
+      ],
+      "area": 5336.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 42,
+      "image_id": 6,
+      "category_id": 17,
+      "bbox": [
+        40.0,
+        240.0,
+        114.0,
+        46.0
+      ],
+      "area": 5244.0,
+      "iscrowd": 0
+    },
+    {
+      "id": 43,
+      "image_id": 6,
+      "category_id": 35,
+      "bbox": [
+        1812.0,
+        140.0,
+        52.0,
+        54.0
+      ],
+      "area": 2808.0,
+      "iscrowd": 0
     }
   ],
   "categories": [
@@ -752,6 +765,11 @@
     {
       "id": 34,
       "name": "combat_hud_e_key",
+      "supercategory": ""
+    },
+    {
+      "id": 35,
+      "name": "estate_assist_entry",
       "supercategory": ""
     }
   ]

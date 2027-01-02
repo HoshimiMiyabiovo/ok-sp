@@ -218,7 +218,8 @@
   `hotkeys.py`（全局设置页「战斗按键」，兼容旧 `Combat Hotkey`）、`execute_prompt.py`（处决提示圆环校验）、
   `ammo_state.py`（侦探 6 格子弹亮格计数）、`flash_detector.py`（红黄十字闪光检测器）、
   `flash_audio.py`（红黄提示音 WASAPI 进程回环采集 + 模板/频谱检测器 + 监控封装）；
-  `party_state.py`（力竭红弧检测）已于 2026-12-21 从战斗主链路摘除、仅保留历史模块代码。
+  `party_state.py`（阵亡/力竭判定 = 头像灰度 + 外圈红弧，2026-12-31 按新口径重新接入 `BaseCombatTask`：
+  当前位角标消歧、切人/处决让位/切治疗跳过阵亡槽位）。
 - `AutoCombatTask` 默认 `_enabled=False`；显式将 `Combat Features` 设为空串时 `in_combat()` 恒 False，
   键缺省（如精简中文 UI 配置）时回退默认 5 个取证模板（`combat_hud_e_key,combat_player_hp_bar,combat_player_hp_diamonds,combat_skill_e,combat_ultimate_q`，
   `combat_hud_e_key` 源图 `ok_templates/combat_hud_full_ammo.png` bbox (1188,973,26,26)，其余源图 `ok_templates/combat_hud.png`，
@@ -388,6 +389,18 @@
    - **2026-12-21 更新**：`tasks/combat/party_state.py` 的力竭红弧检测已从 `BaseCombatTask` 主链路摘除
      （全仓无运行时调用，仅保留历史模块与 `combat_party_exhausted.png` 夹具）；切人超时后的目标退避屏蔽
      与「角色已经力竭」toast OCR 屏蔽仍保留在 `BaseCombatTask`。
+   - **2026-12-31 新口径（使用者拍板）**：阵亡/力竭判据 = **头像区域饱和度低（呈灰度）+ 外圈有红色弧**
+     同时成立（`party_state.slot_is_downed`；旧 `slot_is_exhausted` 仅红弧几何、保留作历史回归）。
+     头像灰度取槽位框中心内盘（半径 0.26·min(W,H)）剔除红弧后的 RGB 色度均值 <= 10 且无彩色像元
+     （色度 <= 10、亮度 >= 35）占比 >= 0.60。实测：`combat_party_exhausted.png` / `combat_execute_prompt.png`
+     的 1 号侦探只有红弧/红圈、头像彩色（mean_chroma≈27~31 / 无彩色≈0.09~0.11）→ **不算阵亡**（旧红弧判定的误报源），
+     两帧的 4 号考狄莱（≈2.9~3.2 / 0.74~0.77）与 2026-12-31 新夹具 `combat_party_downed_1231.png` 的 3 号槽位
+     （≈6.7 / 0.82）灰度 + 红弧 → 阵亡；全部负例彩色槽位 mean_chroma >= 11.7、无彩色 <= 0.36。
+     `BaseCombatTask` 增加 `get_downed_slots()/is_char_downed()`（配置 `Party Downed Readout` 默认开）：
+     `get_team_state` 选当前位时排除阵亡槽位（阵亡槽位同样没有数字角标，不再被误判成当前位）；切人投票、
+     `switch_to_char`、`find_char`、处决让位、开局起手与切治疗都跳过阵亡槽位；切人失败屏蔽仍按原超时。
+     回归：`tests/test_combat.py::ExhaustedTargetTest`（灰度+红弧正负样本、合成帧、当前位消歧、跳过阵亡目标）
+     与 `tests/test_launcher_page.py`（新夹具真 OCR 无 UID + 真模板 `get_team_state` 当前位）。
 - **2026-12-19 晚实机：处决提示读屏校准**（使用者 20:41 截图 `屏幕截图 2026-12-19 204145.png`）：
   - 新增 `tasks/combat/execute_prompt.py` 的 `execute_prompt_ring_present(frame, box)`；夹具
     `ok_templates/combat_execute_prompt.png`（左下 UID/延迟已涂黑）标注 `combat_execute_prompt`

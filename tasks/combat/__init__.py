@@ -13,7 +13,7 @@
 - ammo_state.py     侦探 6 格子弹亮格计数（只读）
 - flash_detector.py 红/黄光全屏十字闪光检测器（HSV 颜色 + 13px 带覆盖率 + 突增过滤）
 - flash_audio.py    红黄提示音 WASAPI 进程回环采集 + 多音高 NCC 检测 + 后台监控
-- party_state.py    力竭红弧检测（2026-12-21 已从战斗主链路摘除，仅保留模块代码）
+- party_state.py    阵亡/力竭判定：头像灰度 + 外圈红弧（旧纯红弧接口保留作历史回归）
 
 4 人队（TEAM_SIZE=4）；AutoCombatTask 默认 `_enabled=False` 关闭。
 """

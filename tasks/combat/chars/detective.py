@@ -44,11 +44,38 @@ class Detective(BaseChar):
     MAX_CYCLES = 3
     MAIN_DPS_PERFORM_WINDOW = 10.0
     EXTRA_CYCLE_MIN_LEFT = 1.5
+    # 侦探短按 E 没有冷却、只消耗子弹：HUD 图标始终亮起，禁用「E 图标暗化进入 CD」门控与
+    # 0.1s 自动补按，改用子弹消耗核验（见 _capture_action_baseline / _action_confirmed_without_cd），
+    # 防止开启 HUD Skill Readout 后单次 click_skill 连按爆弹并触发普攻打断 E1→E2→E3。
+    AUTO_REPRESS_ACTIONS = frozenset()
+    SKILL_HUD_CD_CONFIRM = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.perform_window = self.MAIN_DPS_PERFORM_WINDOW
         self._ultimate_done = False
+
+    def _capture_action_baseline(self, action: str, frame=None):
+        if action == "skill":
+            getter = getattr(self.task, "get_player_ammo_count", None)
+            if callable(getter):
+                try:
+                    return getter(frame)
+                except TypeError:
+                    return getter()
+        return None
+
+    def _action_confirmed_without_cd(self, action: str, baseline, frame=None) -> bool | None:
+        if action == "skill" and baseline is not None:
+            getter = getattr(self.task, "get_player_ammo_count", None)
+            if callable(getter):
+                try:
+                    after = getter(frame)
+                except TypeError:
+                    after = getter()
+                if after is not None and after < baseline:
+                    return True
+        return None
 
     def _try_charged_skill(self, start: float) -> bool:
         """能量条满时释放强化长按 E「贯穿蓄力射击」，出手成功后立刻接 Q（见 `_try_ultimate`）。

@@ -47,6 +47,8 @@ import time
 from ok import TaskDisabledException
 from ok.util.process import is_admin
 
+from tasks.diagnostics import scrub_sensitive_text
+from tasks.framework.evidence import ModuleStatus
 from tasks.active_boost import ActiveBoostDailyTask, ActiveBoostFlowMixin
 from tasks.bounty import AutoBountyTask, BountyFlowMixin
 from tasks.coffee_flow import CoffeeFlowMixin, CoffeeWorkshopFlowTask
@@ -97,7 +99,6 @@ DUNGEON_POLL_SEC = 0.5
 EXPERIMENTAL_DAILY_OPTIONS = [
     "漫游足迹礼盒",
     "活动签到",
-    "一键派遣",
     "阶段计划",
     "每日发报",
     "同谋赠礼",
@@ -115,6 +116,7 @@ ONEDRAGON_DEFAULT_CONFIG = {
     "待办事项": True,
     "邮箱领取": True,
     "城市地产收益": True,
+    "城市地产派遣": True,
     "历练清体力": True,
     "侦探行令": True,
     "实验性日常项目": [],
@@ -126,6 +128,7 @@ ONEDRAGON_CONFIG_DESCRIPTION = {
     "待办事项": "领取待办事项「城中漫游」的日常奖励",
     "邮箱领取": "进入邮箱一键领取全部邮件奖励",
     "城市地产收益": "收取城市地产累计收益（冷却中或里程碑就绪时跳过）",
+    "城市地产派遣": "进入城市地产协助总览，自动挑选两名角色开始 12 小时协助（达上限或协助中时跳过）",
     "历练清体力": "按「历练清体力」任务里的副本、倍率与场次打本领奖，战斗参数读取「自动战斗」",
     "侦探行令": "一键收取侦探行令「纪事」与「行录」奖励（排在日常之后）",
     "实验性日常项目": "扩展日常步骤，默认不勾选；活动签到/漫游足迹礼盒已实机验收，其余待实机校准",
@@ -182,6 +185,16 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
 
     def _step_enabled(self, chinese_key: str, legacy_key: str, default: bool = True) -> bool:
         return cfg_bool(self.config, chinese_key, legacy_key, default)
+
+    def _estate_dispatch_enabled(self) -> bool:
+        if "城市地产派遣" in (self.config or {}):
+            return cfg_bool(self.config, "城市地产派遣", None, True)
+        if "Run Estate Dispatch" in (self.config or {}):
+            return cfg_bool(self.config, "Run Estate Dispatch", None, True)
+        selected = (self.config or {}).get("实验性日常项目")
+        if isinstance(selected, (list, tuple, set)) and "一键派遣" in selected:
+            return True
+        return True
 
     def _experimental_enabled(self, group_key: str, label: str, legacy_key: str) -> bool:
         selected = (self.config or {}).get(group_key)
@@ -285,13 +298,79 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
         outcome = self.run_resilient(action, label, sleep=self._safe_sleep)
         return outcome.value
 
+    def _record_daily_item(self, key, status, message="", current=None, total=None):
+        """往 task.info['DailyItems'] 写一条步骤明细（upsert-by-key，异常不外溢）。"""
+        try:
+            info = getattr(self, "info", None)
+            if not isinstance(info, dict):
+                info = {}
+                self.info = info
+            items = info.get("DailyItems")
+            if not isinstance(items, list):
+                items = []
+                info["DailyItems"] = items
+            item = {
+                "key": str(key),
+                "name": str(key),
+                "status": str(status),
+                "message": str(message or ""),
+                "current": current,
+                "total": total,
+            }
+            for index, existing in enumerate(items):
+                if isinstance(existing, dict) and str(existing.get("key")) == item["key"]:
+                    items[index] = item
+                    return
+            items.append(item)
+        except Exception:
+            pass
+
+    def _step_recorded(self, daily_key, label, action):
+        """执行弹性步骤；失败抛错前落一条 failed 明细，保留此前已完成步骤的证据。"""
+        try:
+            return self._step_resilient(label, action)
+        except BaseException as exc:
+            err = scrub_sensitive_text(str(exc) or type(exc).__name__)[:240]
+            self._record_daily_item(daily_key, "failed", err)
+            raise
+
+    @staticmethod
+    def _module_result_daily_status(result, default_note=""):
+        """把 ModuleResult / str 结果归约成 (status, message)。"""
+        status_val = getattr(result, "status", None)
+        note = str(getattr(result, "note", "") or result or default_note).strip()
+        if status_val == ModuleStatus.FAILED:
+            return "failed", note or "执行失败"
+        if status_val == ModuleStatus.COMPLETED:
+            return "success", note or "已完成"
+        if status_val == ModuleStatus.SKIPPED:
+            if any(k in note for k in ("无可领", "已领", "无需", "已满")):
+                return "already", note
+            return "skipped", note or "已跳过"
+        if status_val == ModuleStatus.COOLDOWN:
+            return "already", note or "冷却中，跳过"
+        if status_val in (ModuleStatus.NOT_IMPLEMENTED, ModuleStatus.NOT_AUTHORIZED,
+                          ModuleStatus.UNCONFIRMED, ModuleStatus.UNCERTAIN):
+            return "skipped", note or str(status_val.value)
+        if any(k in note for k in ("未启用", "未识别", "未进入", "读数未知")):
+            return "skipped", note
+        if any(k in note for k in ("无可领", "无需", "暂无", "冷却中", "已满", "已采购", "跳过")):
+            return "already", note
+        return "success", note or "已完成"
+
     def run(self):
         if not is_admin():
             raise TaskDisabledException(
                 "白银之城的游戏内操作需要管理员会话（右键程序 → 以管理员身份运行）")
+        self.info = dict(getattr(self, "info", None) or {})
+        self.info["DailyItems"] = []
         self._assert_claim_journal_clear()
         self._attach_game()
-        self._ensure_main_world("一条龙", "onedragon_not_main_world")
+        try:
+            self._ensure_main_world("一条龙", "onedragon_not_main_world")
+        except BaseException as exc:
+            self._record_daily_item("进入主世界", "failed", scrub_sensitive_text(str(exc))[:240])
+            raise
         self.log_info("一条龙：已确认在主世界，开始执行")
         self._seed_team_memory()
         self._training_claims = []
@@ -300,23 +379,40 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
         summary = []
         if self._step_enabled("商城月度采购", "Run Mall Monthly", True):
             self.log_info("一条龙：先检测商城月度采购（本月未购才执行，已购则跳过）")
-            summary.append(self._step_resilient("商城月度采购", self._run_mall_monthly_once))
+            mall_res = str(self._step_recorded("商城月度采购", "商城月度采购", self._run_mall_monthly_once) or "")
+            summary.append(mall_res)
+            mall_status = "already" if ("已采购" in mall_res or "跳过" in mall_res) else "success"
+            mall_msg = mall_res.removeprefix("商城月度采购").lstrip(" ：:") or mall_res
+            self._record_daily_item("商城月度采购", mall_status, mall_msg)
         if self._step_enabled("待办事项", "Run Todo Daily", True):
-            self._step_resilient("待办事项领取", self._run_todo_step)
+            self._step_recorded("待办事项", "待办事项领取", self._run_todo_step)
             summary.append(f"待办领取 {self._todo_claimed} 项")
+            if self._todo_claimed > 0:
+                self._record_daily_item("待办事项", "success", f"领取 {self._todo_claimed} 项")
+            else:
+                self._record_daily_item("待办事项", "already", "领取 0 项（当前无可领取）")
         if self._experimental_enabled("实验性日常项目", "漫游足迹礼盒", "Run Roam Gifts"):
             self.log_info("一条龙：开始城中漫游足迹礼盒（最高亮档，20/40/60/80/100）")
             # 校准常量放在子任务 json 之后（理由同下方活动签到）。
             with merged_task_config(
                 self, self._subtask_raw_overlay(RoamGiftTask), ROAM_CALIBRATED_DEFAULTS
             ):
-                roam_result = self._step_resilient(
-                    "漫游足迹礼盒", lambda: self.run_roam_flow(respect_enable_flag=False))
-            summary.append(f"漫游足迹礼盒 {getattr(roam_result, 'note', roam_result)}")
+                roam_result = self._step_recorded(
+                    "漫游足迹礼盒", "漫游足迹礼盒",
+                    lambda: self.run_roam_flow(respect_enable_flag=False))
+            roam_note = getattr(roam_result, "note", roam_result)
+            summary.append(f"漫游足迹礼盒 {roam_note}")
+            st, msg = self._module_result_daily_status(roam_result, "已执行")
+            self._record_daily_item("漫游足迹礼盒", st, msg)
         if self._step_enabled("邮箱领取", "Claim Mail", True):
             self.log_info("一条龙：开始邮箱领取（ESC → 邮件图标 →「领取全部」）")
-            self._step_resilient("邮箱领取", self._claim_mail_rewards)
+            self._mail_claim_outcome = ""
+            self._step_recorded("邮箱领取", "邮箱领取", self._claim_mail_rewards)
             summary.append("邮箱领取完成")
+            if getattr(self, "_mail_claim_outcome", "") == "gray":
+                self._record_daily_item("邮箱领取", "already", "按钮灰置（已领完）")
+            else:
+                self._record_daily_item("邮箱领取", "success", "邮箱领取完成")
         if self._experimental_enabled("实验性日常项目", "活动签到", "Run Sign In"):
             self.log_info("一条龙：开始活动签到（7 格待领取）")
             # 校准常量放在子任务 json 之后：这些壳在任务页是隐藏的，使用者改不了它的 json，
@@ -325,35 +421,60 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
             with merged_task_config(
                 self, self._subtask_raw_overlay(SignInTask), SIGNIN_CALIBRATED_DEFAULTS
             ):
-                sign_result = self._step_resilient(
-                    "活动签到", lambda: self.run_signin_flow(respect_enable_flag=False))
-            summary.append(f"活动签到 {getattr(sign_result, 'note', sign_result)}")
+                sign_result = self._step_recorded(
+                    "活动签到", "活动签到",
+                    lambda: self.run_signin_flow(respect_enable_flag=False))
+            sign_note = getattr(sign_result, "note", sign_result)
+            summary.append(f"活动签到 {sign_note}")
+            st, msg = self._module_result_daily_status(sign_result, "已执行")
+            self._record_daily_item("活动签到", st, msg)
         if self._step_enabled("城市地产收益", "Run Estate", True):
             self.log_info("一条龙：开始城市地产收益（ESC → 地产 → 可领则点标签）")
-            estate_result = self._step_resilient("城市地产收益", self._claim_city_estate)
+            estate_result = str(self._step_recorded("城市地产收益", "城市地产收益", self._claim_city_estate) or "")
             summary.append(f"城市地产{estate_result}")
-        if self._experimental_enabled("实验性日常项目", "一键派遣", "Run Estate Dispatch"):
-            self.log_info("一条龙：开始一键派遣（城市地产 → 协助 → 一键协助/两名空闲角色）")
-            # 2026-12-27 实机/代码走读：子任务配置默认 Run Estate Dispatch=False，一条龙勾选后
-            # 必须显式打开（旧实现没带 overlay → _claim_estate_dispatch 直接返回「未启用」）。
-            with merged_task_config(self, self._subtask_raw_overlay(DispatchDailyTask),
-                                    {"Run Estate Dispatch": True}):
-                dispatch_result = self._step_resilient("一键派遣", self._claim_estate_dispatch)
-            summary.append(f"一键派遣 {dispatch_result}")
+            if estate_result.startswith(("冷却中", "无可领取")):
+                estate_status = "already"
+            elif estate_result.startswith("里程碑就绪"):
+                estate_status = "skipped"
+            else:
+                estate_status = "success"
+            self._record_daily_item("城市地产收益", estate_status, estate_result or "普通收益已领取并核验")
+        if self._estate_dispatch_enabled():
+            self.log_info("一条龙：开始城市地产派遣（城市地产 → 协助总览 → 选两人 12 小时协助）")
+            with merged_task_config(
+                self,
+                self._subtask_raw_overlay(DispatchDailyTask),
+                {"Run Estate Dispatch": True, "Dispatch Claim Income": False},
+            ):
+                dispatch_result = self._step_recorded("城市地产派遣", "城市地产派遣", self._claim_estate_dispatch)
+            summary.append(f"城市地产派遣 {dispatch_result}")
+            st, msg = self._module_result_daily_status(dispatch_result, "已执行")
+            self._record_daily_item("城市地产派遣", st, msg)
         if self._experimental_enabled("实验性日常项目", "阶段计划", "Run Stage Plan"):
             self.log_info("一条龙：开始阶段计划奖励（只领最左可领）")
-            stage_result = self._step_resilient("阶段计划", self._claim_stage_plan)
+            stage_result = self._step_recorded("阶段计划", "阶段计划", self._claim_stage_plan)
             summary.append(f"阶段计划 {stage_result}")
+            st, msg = self._module_result_daily_status(stage_result, "已执行")
+            self._record_daily_item("阶段计划", st, msg)
         if self._experimental_enabled("实验性日常项目", "每日发报", "Run Daily Telegraph"):
             self.log_info("一条龙：开始每日发报（L形拖拽 4 栏讯息并交付领奖）")
             with merged_task_config(self, self._telegraph_overlay(), {"Run Daily Telegraph": True}):
-                telegraph_result = self._step_resilient("每日发报", self._run_daily_telegraph)
+                telegraph_result = self._step_recorded("每日发报", "每日发报", self._run_daily_telegraph)
             summary.append(f"每日发报 {telegraph_result}")
+            st, msg = self._module_result_daily_status(telegraph_result, "已执行")
+            self._record_daily_item("每日发报", st, msg)
         if self._experimental_enabled("实验性日常项目", "同谋赠礼", "Run Partner Gift"):
             self.log_info("一条龙：开始同谋赠礼（识别红心喜爱与品质条，严禁付费购买）")
             with merged_task_config(self, self._partner_gift_overlay(), {"Run Partner Gift": True}):
-                gift_result = self._step_resilient("同谋赠礼", self._run_partner_gift)
+                gift_result = str(self._step_recorded("同谋赠礼", "同谋赠礼", self._run_partner_gift) or "")
             summary.append(f"同谋赠礼 {gift_result}")
+            if any(k in gift_result for k in ("未识别到角色", "未进入赠礼页")):
+                gift_status = "skipped"
+            elif gift_result.startswith("共送出 0 份") or "跳过" in gift_result or "已满" in gift_result:
+                gift_status = "already"
+            else:
+                gift_status = "success"
+            self._record_daily_item("同谋赠礼", gift_status, gift_result or "已执行")
         if self._step_enabled("历练清体力", "Run Stamina", True):
             with merged_task_config(self, *self._stamina_combat_overlays()):
                 if self._is_legacy_training_config():
@@ -362,69 +483,127 @@ class OneDragonTask(ResilienceMixin, MallFlowMixin, DispatchFlowMixin, EstateFlo
                     runs = max(1, self._cfg_int("Max Dungeon Runs", 1))
                     for index in range(1, runs + 1):
                         self.log_info(f"一条龙：开始第 {index}/{runs} 轮历练副本")
-                        result = self._step_resilient(
-                            f"历练副本第 {index} 轮", lambda i=index: self._run_dungeon_round(i))
+                        result = self._step_recorded(
+                            "历练清体力", f"历练副本第 {index} 轮",
+                            lambda i=index: self._run_dungeon_round(i))
                         if isinstance(result, dict):
                             if result.get("revived"):
                                 self._training_revives.append(index)
                             else:
                                 self._training_claims.append(result)
-                    summary.append(self._training_summary(runs))
+                    t_msg = self._training_summary(runs)
+                    summary.append(t_msg)
+                    if self._training_revives and not self._training_claims:
+                        self._record_daily_item("历练清体力", "failed", t_msg)
+                    elif self._training_revives:
+                        self._record_daily_item("历练清体力", "pending", t_msg)
+                    else:
+                        self._record_daily_item("历练清体力", "success", t_msg)
                 else:
                     self.log_info("一条龙：开始增强历练会话（自选副本/难度/清空体力/预算/队列/周本）")
-                    session = self._step_resilient("历练会话", self.run_training_session)
+                    session = self._step_recorded("历练清体力", "历练会话", self.run_training_session)
                     if isinstance(session, dict):
                         self._training_claims.extend(session.get("claims") or [])
                         self._training_revives.extend(session.get("revives") or [])
                         rounds = int(session.get("rounds") or 0)
                         if session.get("skipped"):
-                            summary.append(f"历练跳过（{session.get('reason') or '无场次'}）")
+                            t_msg = f"历练跳过（{session.get('reason') or '无场次'}）"
+                            summary.append(t_msg)
                         elif session.get("weekly_trial"):
-                            summary.append("历练周本无奖励试炼完成（未领奖）")
+                            t_msg = "历练周本无奖励试炼完成（未领奖）"
+                            summary.append(t_msg)
                         else:
-                            summary.append(self._training_summary(max(1, rounds)))
+                            t_msg = self._training_summary(max(1, rounds))
+                            summary.append(t_msg)
+                        if session.get("stamina_incomplete"):
+                            rem = session.get("remaining_stamina")
+                            warn = getattr(self, "log_warning", None) or self.log_info
+                            note = (
+                                f"历练未清完，仍剩精力 {rem}"
+                                f"（{session.get('reason') or '提前停止'}）"
+                            )
+                            warn(f"一条龙：{note}")
+                            summary.append(f"⚠️ {note}")
+                            self._record_daily_item(
+                                "历练清体力", "pending",
+                                f"未清完，仍剩精力 {rem}（{session.get('reason') or '提前停止'}）",
+                                current=rem if isinstance(rem, int) else None,
+                            )
+                        elif session.get("revives") and not session.get("claims"):
+                            self._record_daily_item("历练清体力", "failed", t_msg)
+                        elif session.get("skipped"):
+                            self._record_daily_item(
+                                "历练清体力", "already",
+                                f"已跳过（{session.get('reason') or '无场次'}）",
+                            )
+                        else:
+                            targets = session.get("targets") or []
+                            if targets:
+                                t_msg = f"{t_msg}（{'、'.join(dict.fromkeys(str(x) for x in targets))}）"
+                            self._record_daily_item("历练清体力", "success", t_msg)
                     else:
                         summary.append("历练会话已执行")
+                        self._record_daily_item("历练清体力", "success", "历练会话已执行")
         if self._experimental_enabled("实验性日常项目", "自动悬赏", "Run Auto Bounty"):
             self.log_info("一条龙：开始自动悬赏（默认仅巡街清剿，证物界面安全中止）")
             with merged_task_config(self, *self._bounty_overlays(), {"Run Auto Bounty": True}):
-                bounty_result = self._step_resilient("自动悬赏", self._run_auto_bounty)
+                bounty_result = self._step_recorded("自动悬赏", "自动悬赏", self._run_auto_bounty)
             summary.append(f"自动悬赏 {bounty_result}")
+            st, msg = self._module_result_daily_status(bounty_result, "已执行")
+            self._record_daily_item("自动悬赏", st, msg)
         if self._experimental_enabled("实验性日常项目", "补活跃", "Run Active Boost"):
             self.log_info("一条龙：开始补活跃（活跃<100 且精力消耗<150 时，峰值咖啡/绿色消耗品）")
             # 同理：补活跃子任务默认 Run Active Boost=False，旧实现只合咖啡配置，勾选后必假死。
             with merged_task_config(self, self._subtask_raw_overlay(ActiveBoostDailyTask),
                                     {"Run Active Boost": True}, self._coffee_overlay()):
-                boost_result = self._step_resilient("补活跃", self._run_active_boost)
+                boost_result = self._step_recorded("补活跃", "补活跃", self._run_active_boost)
             summary.append(f"补活跃 {boost_result}")
+            st, msg = self._module_result_daily_status(boost_result, "已执行")
+            self._record_daily_item("补活跃", st, msg)
         if self._step_enabled("侦探行令", "Run Detective Pass", True):
             # 放在最后：当日记事的任务项（登录/消耗精力/盘币/施放技能）要靠前面的日常做完
             self.log_info(
                 "一条龙：最后一步，侦探行令收取（ESC → 侦探行令 →「纪事」一键收取 → "
                 "「行录」一键收取）")
-            chron, track = self._step_resilient("侦探行令", self._claim_detective_pass)
-            summary.append(
-                f"侦探行令 纪事{'已收' if chron else '无可收'}/行录{'已收' if track else '无可收'}")
+            chron, track = self._step_recorded("侦探行令", "侦探行令", self._claim_detective_pass)
+            pass_msg = f"纪事{'已收' if chron else '无可收'}/行录{'已收' if track else '无可收'}"
+            summary.append(f"侦探行令 {pass_msg}")
+            if chron or track:
+                self._record_daily_item("侦探行令", "success", pass_msg)
+            elif getattr(self, "_pass_weekly_cap_hit", False):
+                self._record_daily_item("侦探行令", "already", "已达本周经验上限，跳过")
+            else:
+                self._record_daily_item("侦探行令", "already", pass_msg)
         if self._experimental_enabled("实验性活动项目", "咖啡工坊", "Run Coffee Workshop"):
             self.log_info("一条龙：开始咖啡工坊自动营业（默认不领奖）")
             with merged_task_config(self, self._coffee_overlay()):
-                coffee_result = self._step_resilient("咖啡工坊", self._run_coffee_workshop)
+                coffee_result = self._step_recorded("咖啡工坊", "咖啡工坊", self._run_coffee_workshop)
             if isinstance(coffee_result, dict):
-                summary.append(f"咖啡工坊 {coffee_result.get('summary') or '已执行'}")
+                c_msg = str(coffee_result.get("summary") or "已执行")
+                summary.append(f"咖啡工坊 {c_msg}")
+                self._record_daily_item("咖啡工坊", "success", c_msg)
             else:
                 summary.append("咖啡工坊已执行")
+                self._record_daily_item("咖啡工坊", "success", "已执行")
         if self._experimental_enabled("实验性活动项目", "红藤秘弈", "Run Vine Gambit"):
             self.log_info("一条龙：开始红藤秘弈自动闯关（默认不领奖）")
             with merged_task_config(self, self._vine_overlay(), {"Run Vine Gambit": True}):
-                self._step_resilient("红藤秘弈", self._run_vine_gambit_step)
+                self._step_recorded("红藤秘弈", "红藤秘弈", self._run_vine_gambit_step)
             summary.append("红藤秘弈已执行")
+            self._record_daily_item("红藤秘弈", "success", "已执行")
         if self._experimental_enabled("实验性活动项目", "希尔伯特旅馆", "启用希尔伯特旅馆"):
             self.log_info("一条龙：开始希尔伯特旅馆（默认不领住宿激励）")
             with merged_task_config(self, *self._hotel_overlays()):
-                hotel_result = self._step_resilient("希尔伯特旅馆", self._run_hilbert_hotel)
+                hotel_result = self._step_recorded("希尔伯特旅馆", "希尔伯特旅馆", self._run_hilbert_hotel)
             summary.append(f"希尔伯特旅馆 {hotel_result}")
+            st, msg = self._module_result_daily_status(hotel_result, "已执行")
+            self._record_daily_item("希尔伯特旅馆", st, msg)
 
-        self._ensure_main_world("一条龙收尾", "onedragon_return_main_world_failed")
+        try:
+            self._ensure_main_world("一条龙收尾", "onedragon_return_main_world_failed")
+        except BaseException as exc:
+            self._record_daily_item("收尾回主世界", "failed", scrub_sensitive_text(str(exc))[:240])
+            raise
         detail = "；".join(summary) if summary else "未启用任何步骤"
         self.log_info(f"一条龙完成：{detail}")
 

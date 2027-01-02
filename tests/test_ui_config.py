@@ -144,7 +144,15 @@ class VisibleTaskSettingsContractTest(unittest.TestCase):
         self.assertIn("培养目标材料范围", keys_goal)
         self.assertNotIn("日常筹备副本", keys_goal)
         self.assertNotIn("重案回顾副本", keys_goal)
+        self.assertNotIn("无目标兜底副本", keys_goal)
         self.assertLessEqual(len(keys_goal), 9)
+
+        stamina.config["高级选项"] = True
+        fields_goal_adv = build_config_fields(
+            stamina.config, stamina.config_description, stamina.config_type, stamina.default_config)
+        keys_goal_adv = [f["key"] for f in fields_goal_adv]
+        self.assertIn("无目标兜底副本", keys_goal_adv)
+        self.assertIn("多副本队列", keys_goal_adv)
 
     def test_auto_combat_audio_sub_config_hides_when_flash_disabled(self):
         tasks = load_all_tasks()
@@ -203,9 +211,11 @@ class MasterSlaveConfigBridgeTest(unittest.TestCase):
 
         stamina.config["历练分类"] = "培养目标"
         stamina.config["培养目标材料范围"] = "跳过周本"
+        stamina.config["无目标兜底副本"] = "手法积累 / 英雄的道路"
         goal_overlay, _ = one_dragon._stamina_combat_overlays()
         self.assertTrue(goal_overlay["Training Follow Goal"])
         self.assertEqual(goal_overlay["Training Goal Scope"], "skip_weekly")
+        self.assertEqual(goal_overlay["Training Goal Fallback"], "手法积累/英雄的道路")
 
         self.assertFalse(combat_overlay["Use Ultimate"])
         self.assertFalse(combat_overlay["React to Flash"])
@@ -352,6 +362,7 @@ class ConfigMigrationTest(unittest.TestCase):
         od = json.loads((self.tmp / "OneDragonTask.json").read_text(encoding="utf-8"))
         self.assertEqual(od["商城月度采购"], False)
         self.assertEqual(od["邮箱领取"], False)
+        self.assertEqual(od["城市地产派遣"], True)
         self.assertEqual(od["实验性日常项目"], ["活动签到"])
         self.assertEqual(od["实验性活动项目"], ["咖啡工坊"])
         self.assertNotIn("Stage Plan Dot Offset X", od)
@@ -405,6 +416,34 @@ class ConfigMigrationTest(unittest.TestCase):
         for key in ("Sign Entry Open Key", "Sign Entry Open Esc", "Sign Page Title Texts"):
             data[key] = SIGNIN_EXTRA_DEFAULTS[key]
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(migrate_ui_configs(self.tmp), [])
+
+    def test_promotes_legacy_experimental_dispatch_and_resets_stale_dispatch_region(self):
+        od_path = self.tmp / "OneDragonTask.json"
+        od_path.write_text(json.dumps({
+            "商城月度采购": True,
+            "待办事项": True,
+            "邮箱领取": True,
+            "城市地产收益": True,
+            "历练清体力": True,
+            "侦探行令": True,
+            "实验性日常项目": ["活动签到", "一键派遣"],
+            "实验性活动项目": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        dp_path = self.tmp / "DispatchDailyTask.json"
+        dp_path.write_text(json.dumps({
+            "Dispatch Assist Entry Region": "0.5,0.0,1.0,0.5",
+        }, ensure_ascii=False), encoding="utf-8")
+
+        migrated = migrate_ui_configs(self.tmp)
+        self.assertIn("OneDragonTask.json", migrated)
+        self.assertTrue(any(item.startswith("DispatchDailyTask.json") for item in migrated))
+        od = json.loads(od_path.read_text(encoding="utf-8"))
+        self.assertEqual(od["城市地产派遣"], True)
+        self.assertEqual(od["实验性日常项目"], ["活动签到"])
+        dp = json.loads(dp_path.read_text(encoding="utf-8"))
+        self.assertNotIn("Dispatch Assist Entry Region", dp)
+        # 幂等
         self.assertEqual(migrate_ui_configs(self.tmp), [])
 
     def test_global_configs_are_pure_chinese_and_migrate_legacy_files(self):

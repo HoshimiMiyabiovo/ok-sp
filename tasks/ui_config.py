@@ -268,6 +268,14 @@ def stamina_config_to_runtime(config: dict | None) -> dict:
     goal_scope = training_goal.normalize_goal_scope(
         cfg_str(src, "培养目标材料范围", "Training Goal Scope", "全部材料")
     )
+    raw_fallback = cfg_get(
+        src,
+        "无目标兜底副本",
+        training_goal.CONFIG_GOAL_FALLBACK,
+        training_goal.GOAL_FALLBACK_AUTO_LABEL,
+    )
+    norm_fallback, fb_error = training_goal.normalize_goal_fallback(raw_fallback)
+    goal_fallback = raw_fallback if fb_error else norm_fallback
     category, dungeon = resolve_stamina_dungeon(src)
     mult_internal = normalize_training_multiplier(
         cfg_get(src, "领奖倍率", "Training Multiplier",
@@ -293,6 +301,7 @@ def stamina_config_to_runtime(config: dict | None) -> dict:
         "Training Dungeon": dungeon,
         "Training Follow Goal": follow_goal,
         "Training Goal Scope": goal_scope,
+        training_goal.CONFIG_GOAL_FALLBACK: goal_fallback,
         "Training Multiplier": mult_internal,
         "Claim Reward Multiplier": claim_mult,
         "Training Drain All": drain_all,
@@ -502,13 +511,13 @@ _ONEDRAGON_STEP_MIGRATION = (
     ("Run Todo Daily", "待办事项"),
     ("Claim Mail", "邮箱领取"),
     ("Run Estate", "城市地产收益"),
+    ("Run Estate Dispatch", "城市地产派遣"),
     ("Run Stamina", "历练清体力"),
     ("Run Detective Pass", "侦探行令"),
 )
 _ONEDRAGON_EXP_DAILY = (
     ("Run Roam Gifts", "漫游足迹礼盒"),
     ("Run Sign In", "活动签到"),
-    ("Run Estate Dispatch", "一键派遣"),
     ("Run Stage Plan", "阶段计划"),
     ("Run Daily Telegraph", "每日发报"),
     ("Run Partner Gift", "同谋赠礼"),
@@ -561,6 +570,8 @@ _CALIBRATION_RESETS: tuple[tuple[str, str, object], ...] = (
     ("RoamGiftTask", "Roam Points Region", ""),
     ("RoamGiftTask", "Roam Ready Feature", ""),
     ("RoamGiftTask", "Roam Checked Feature", ""),
+    # 城市地产派遣（2027-01-01 实机截图校准）：旧默认值里的入口区域过宽会撞右下角 0/1
+    ("DispatchDailyTask", "Dispatch Assist Entry Region", "0.5,0.0,1.0,0.5"),
 )
 
 
@@ -590,6 +601,14 @@ def _migrate_one_dragon_json(folder: Path) -> tuple[bool, dict]:
         "Max Dungeon Runs", "Fight In Dungeon", "Dungeon Timeout", "Main World Features",
     }
     if not any(k in old for k in legacy_markers):
+        # 已是中文版配置：若实验性日常项目里仍残留旧的「一键派遣」，提升到顶层「城市地产派遣」
+        exp_daily = old.get("实验性日常项目")
+        if isinstance(exp_daily, list) and "一键派遣" in exp_daily:
+            updated = dict(old)
+            updated["实验性日常项目"] = [x for x in exp_daily if x != "一键派遣"]
+            if "城市地产派遣" not in updated:
+                updated["城市地产派遣"] = True
+            return _write_json_dict(path, updated), {}
         return False, {}
 
     migrated = {}
@@ -598,11 +617,13 @@ def _migrate_one_dragon_json(folder: Path) -> tuple[bool, dict]:
             migrated[new_key] = bool(old[new_key])
         elif old_key in old:
             migrated[new_key] = bool(old[old_key])
+        elif new_key == "城市地产派遣" and isinstance(old.get("实验性日常项目"), list):
+            migrated[new_key] = True
         else:
             migrated[new_key] = True
 
     if isinstance(old.get("实验性日常项目"), list):
-        migrated["实验性日常项目"] = list(old["实验性日常项目"])
+        migrated["实验性日常项目"] = [x for x in old["实验性日常项目"] if x != "一键派遣"]
     else:
         migrated["实验性日常项目"] = [
             label for old_key, label in _ONEDRAGON_EXP_DAILY if bool(old.get(old_key, False))

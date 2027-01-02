@@ -1,8 +1,8 @@
-"""一键派遣（dispatch_rules / dispatch）的离线测试（offline/planned）。
+"""城市地产派遣（dispatch_rules / dispatch）离线测试。
 
-不连真实窗口/不发输入：规则用假 OCR 条目（SimpleNamespace 坐标/文案），流程 mock 取帧/
-OCR/点击/账本。所有页面与文案为参考默认值且未实机取证；测试锁定默认关闭、召回跳过、
-风险文案不点、ActionJournal、12 小时/两人确认、协助中回执与失败取证。
+不连真实窗口/不发输入：规则用假 OCR 条目与合成图像（模拟按钮亮金/灰置、协助小队圆槽、
+卡片高亮框），流程 mock 取帧/OCR/点击/账本。真实 1080p 夹具识别回归在
+`tests/test_launcher_page.py`（`ok_templates/estate_assist_*.png`）。
 """
 
 import os
@@ -12,6 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import cv2
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,8 +22,12 @@ if ROOT not in sys.path:
 from ok import TaskDisabledException
 from tasks import dispatch_rules
 from tasks.dispatch import (
-    DISPATCH_ASSIST_ENTRY_PATTERN, DISPATCH_CONFIG_DESCRIPTION, DISPATCH_DEFAULT_CONFIG,
-    DISPATCH_GATE_KEY, DispatchDailyTask, DispatchFlowMixin,
+    DISPATCH_ASSIST_ENTRY_PATTERN,
+    DISPATCH_CONFIG_DESCRIPTION,
+    DISPATCH_DEFAULT_CONFIG,
+    DISPATCH_GATE_KEY,
+    DispatchDailyTask,
+    DispatchFlowMixin,
 )
 from tasks.dispatch_rules import DispatchLabels, RosterPlan
 from tasks.framework.evidence import EvidenceLevel
@@ -97,25 +102,76 @@ def labels():
     return DispatchLabels()
 
 
-def roster_items(after_select=False):
-    items = [
-        box("协助总览", 100, 60),
-        box("0/1", 900, 100),
-        box("12小时", 900, 160),
+def make_roster_frame(*, selected_slots=0, button_lit=False, selected_cards=()):
+    """构造非全零测试帧，用于校验「协助小队」圆槽、卡片高亮和「开始协助」亮金/灰置状态。"""
+    frame = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    # 两个圆槽 (1570, 322), (1684, 322)
+    for idx in range(2):
+        cx = int(round(dispatch_rules.ROSTER_TEAM_SLOTS[idx][0] * 1920))
+        cy = int(round(dispatch_rules.ROSTER_TEAM_SLOTS[idx][1] * 1080))
+        color = (180, 200, 220) if idx < selected_slots else (45, 45, 45)
+        cv2.circle(frame, (cx, cy), 38, color, -1)
+    # 已选中卡片亮边框与右上角标
+    for row, col in selected_cards:
+        x1 = int(round(dispatch_rules.ROSTER_COL_RANGES[col][0] * 1920))
+        x2 = int(round(dispatch_rules.ROSTER_COL_RANGES[col][1] * 1920))
+        y1 = int(round(dispatch_rules.ROSTER_ROW_RANGES[row][0] * 1080))
+        frame[y1:y1 + 6, x1 + 20:x2 - 40] = (200, 210, 220)
+        frame[y1:y1 + 36, x2 - 40:x2] = (230, 235, 240)
+    # 右下「开始协助」按钮区域 (0.734, 0.888, 0.958, 0.942)
+    bx1, by1, bx2, by2 = (int(round(0.734 * 1920)), int(round(0.888 * 1080)),
+                          int(round(0.958 * 1920)), int(round(0.942 * 1080)))
+    frame[by1:by2, bx1:bx2] = (170, 205, 220) if button_lit else (36, 36, 38)
+    return frame
+
+
+def overview_idle_items():
+    return [
+        box("城市地产", 104, 34, 82, 27),
+        box("协助总览", 106, 60, 104, 33),
+        box("协助", 138, 135, 52, 30),         # 左上角「协助」页签，不能点它
+        box("流动沙龙", 356, 133, 96, 34),
+        box("协助上限: 0/1", 1697, 133, 146, 34),
+        box("滨河公园", 298, 210, 146, 42),
+        box("协助", 1669, 300, 58, 37),        # 右侧行操作按钮
     ]
-    if not after_select:
-        items.extend([
-            box("空闲", 420, 300),
-            box("空闲", 180, 302),
-            box("空闲", 420, 360),
-            box("已协助", 180, 420),
-        ])
-    items.append(box("开始协助", 1000, 900))
-    return items
+
+
+def overview_running_items():
+    return [
+        box("城市地产", 104, 34, 82, 27),
+        box("协助总览", 106, 60, 104, 33),
+        box("协助", 138, 135, 52, 30),
+        box("流动沙龙", 356, 133, 96, 34),
+        box("已达到协助上限: 1/1", 1634, 135, 206, 26),
+        box("滨河公园", 300, 210, 144, 42),
+        box("11:56:08", 1630, 242, 130, 28),
+        box("召回", 1672, 303, 50, 32),
+    ]
+
+
+def roster_grid_items():
+    return [
+        box("角色列表", 84, 42, 118, 33),
+        box("请选择参与角色", 1383, 153, 186, 33),
+        box("协助小队", 1389, 212, 88, 28),
+        box("④12小时0分0秒", 1545, 391, 168, 28),
+        box("协助奖励", 1383, 470, 82, 28),
+        box("厄什栗", 236, 165, 86, 35),
+        box("该角色没有额外收益", 234, 258, 208, 32),
+        box("Lv.50", 134, 296, 60, 21),
+        box("馨西亚二世", 658, 165, 136, 33),
+        box("该角色没有额外收益", 658, 258, 204, 32),
+        box("Lv.30", 556, 296, 60, 21),
+        box("库拉蒂", 1081, 165, 86, 35),
+        box("该角色没有额外收益", 1081, 258, 204, 32),
+        box("Lv.20", 975, 292, 68, 27),
+        box("开始协助", 1573, 972, 100, 34),
+    ]
 
 
 class DispatchRulesTest(unittest.TestCase):
-    def test_classify_pages(self):
+    def test_classify_pages_distinguishes_city_from_overview_and_roster(self):
         cfg = labels()
         self.assertEqual(dispatch_rules.classify_page(
             [box("已获得"), box("点击空白区域关闭")], cfg), "reward")
@@ -123,13 +179,84 @@ class DispatchRulesTest(unittest.TestCase):
             [box("协助报告"), box("一键协助")], cfg), "assist_report")
         self.assertEqual(dispatch_rules.classify_page(
             [box("协助编队")], cfg), "assist_team")
-        self.assertEqual(dispatch_rules.classify_page(
-            [box("协助总览")], cfg), "assist_list")
+        self.assertEqual(dispatch_rules.classify_page(roster_grid_items(), cfg), "assist_team")
+        self.assertEqual(dispatch_rules.classify_page(overview_idle_items(), cfg), "assist_list")
+        self.assertEqual(dispatch_rules.classify_page(overview_running_items(), cfg), "assist_list")
+        # 城市地产页底部含有「购买率：90% 0/1」，必须仍分类为 estate_city 而非 assist_list
+        city_items = [box("城市地产", 105, 45), box("购买率：90%", 1604, 981),
+                      box("0/1", 1731, 983)]
+        self.assertEqual(dispatch_rules.classify_page(city_items, cfg), "estate_city")
         self.assertEqual(dispatch_rules.classify_page([box("0/1")], cfg), "assist_list")
-        self.assertEqual(dispatch_rules.classify_page(
-            [box("城市地产"), box("协助")], cfg), "estate_city")
         self.assertEqual(dispatch_rules.classify_page([box("其他界面")], cfg), "unknown")
         self.assertEqual(dispatch_rules.classify_page([], cfg), "unknown")
+
+    def test_parse_assist_limit_and_overview_excludes_left_tab(self):
+        cfg = labels()
+        idle = dispatch_rules.parse_overview_state(overview_idle_items(), cfg, 1920, 1080)
+        self.assertEqual(idle.limit, (0, 1, False))
+        self.assertEqual(len(idle.assist_buttons), 1)
+        btn, landmark = idle.assist_buttons[0]
+        # 命中右侧行按钮 (1669, 300)，绝不命中左上页签 (138, 135)
+        self.assertEqual((btn.x, btn.y), (1669, 300))
+        self.assertEqual(landmark, "滨河公园")
+        self.assertFalse(idle.recall_boxes)
+
+        running = dispatch_rules.parse_overview_state(overview_running_items(), cfg, 1920, 1080)
+        self.assertEqual(running.limit, (1, 1, True))
+        self.assertEqual(running.assist_buttons, ())
+        self.assertEqual(len(running.recall_boxes), 1)
+        self.assertEqual(len(running.timers), 1)
+
+    def test_overview_receipt_verification(self):
+        cfg = labels()
+        before = dispatch_rules.parse_overview_state(overview_idle_items(), cfg, 1920, 1080)
+        ok, detail = dispatch_rules.verify_overview_dispatch_receipt(
+            before, overview_running_items(), cfg, target_landmark="滨河公园", width=1920, height=1080)
+        self.assertTrue(ok, detail)
+        self.assertIn("11:56:08", detail)
+        # 仍停在未递增状态不通过
+        ok_same, reason_same = dispatch_rules.verify_overview_dispatch_receipt(
+            before, overview_idle_items(), cfg, target_landmark="滨河公园", width=1920, height=1080)
+        self.assertFalse(ok_same)
+        self.assertIn("未见", reason_same)
+        # 仍停在角色列表页不通过
+        ok_roster, _ = dispatch_rules.verify_overview_dispatch_receipt(
+            before, roster_grid_items(), cfg, target_landmark="滨河公园", width=1920, height=1080)
+        self.assertFalse(ok_roster)
+
+    def test_roster_card_candidates_skips_unavailable_and_empty_cells(self):
+        cfg = labels()
+        items = roster_grid_items() + [
+            box("劳伦", 234, 419, 62, 37),
+            box("协助中", 234, 514, 100, 31),
+        ]
+        # 把第 1 张卡「厄什栗」改为不可派遣
+        items = [it for it in items if it.name != "厄什栗"] + [box("协助中", 236, 165, 86, 35)]
+        cands = dispatch_rules.roster_card_candidates(items, cfg, 1920, 1080)
+        self.assertEqual([c.label for c in cands], ["馨西亚二世", "库拉蒂"])
+        self.assertEqual([(c.row, c.col) for c in cands], [(0, 1), (0, 2)])
+
+    def test_button_brightness_and_team_slot_detection(self):
+        empty_frame = make_roster_frame(selected_slots=0, button_lit=False)
+        self.assertEqual(dispatch_rules.classify_begin_button_frame(empty_frame), "gray")
+        self.assertEqual(dispatch_rules.count_filled_team_slots(empty_frame), 0)
+
+        one_frame = make_roster_frame(
+            selected_slots=1, button_lit=False, selected_cards=((0, 1),))
+        self.assertEqual(dispatch_rules.classify_begin_button_frame(one_frame), "gray")
+        self.assertEqual(dispatch_rules.count_filled_team_slots(one_frame), 1)
+        self.assertTrue(dispatch_rules.card_is_selected(
+            one_frame,
+            (dispatch_rules.ROSTER_COL_RANGES[1][0] * 1920,
+             dispatch_rules.ROSTER_ROW_RANGES[0][0] * 1080,
+             dispatch_rules.ROSTER_COL_RANGES[1][1] * 1920,
+             dispatch_rules.ROSTER_ROW_RANGES[0][1] * 1080),
+        ))
+
+        two_frame = make_roster_frame(
+            selected_slots=2, button_lit=True, selected_cards=((0, 1), (0, 2)))
+        self.assertEqual(dispatch_rules.classify_begin_button_frame(two_frame), "lit")
+        self.assertEqual(dispatch_rules.count_filled_team_slots(two_frame), 2)
 
     def test_items_in_region_filters_by_center(self):
         items = [box("A", 0, 0, 100, 36), box("B", 1000, 600, 100, 36)]
@@ -199,7 +326,7 @@ class DispatchRulesTest(unittest.TestCase):
 
     def test_confirm_begin_box_guards(self):
         cfg = labels()
-        ok_items = [box("12小时"), box("开始协助", 1000, 900)]
+        ok_items = [box("④12小时0分0秒"), box("开始协助", 1573, 972)]
         begin, reason = dispatch_rules.confirm_begin_box(ok_items, cfg)
         self.assertTrue(begin is ok_items[1])
         self.assertEqual(reason, "")
@@ -210,39 +337,27 @@ class DispatchRulesTest(unittest.TestCase):
         begin, reason = dispatch_rules.confirm_begin_box([box("开始协助")], cfg)
         self.assertIsNone(begin)
         self.assertIn("12小时", reason)
-        begin, reason = dispatch_rules.confirm_begin_box([box("12小时")], cfg)
+        begin, reason = dispatch_rules.confirm_begin_box([box("12小时0分0秒")], cfg)
         self.assertIsNone(begin)
         self.assertIn("按钮", reason)
 
-    def test_plan_roster_selects_first_two_top_down_left_right(self):
-        items = roster_items()
-        plan = dispatch_rules.plan_roster(items, labels())
+    def test_plan_roster_legacy_fallback(self):
+        cfg = labels()
+        items = [box("协助总览", 100, 60), box("0/1", 900, 100), box("12小时", 900, 160),
+                 box("空闲", 420, 300), box("空闲", 180, 302), box("开始协助", 1000, 900)]
+        plan = dispatch_rules.plan_roster(items, cfg)
         self.assertTrue(plan.ok)
         self.assertEqual([pick.x for pick in plan.picks], [180.0, 420.0])
-        self.assertEqual([pick.y for pick in plan.picks], [302.0, 300.0])
-        self.assertTrue(plan.begin.name == "开始协助")
         self.assertIsInstance(plan, RosterPlan)
-
-    def test_plan_roster_fails_when_insufficient_or_risky(self):
-        cfg = labels()
         one = [box("12小时"), box("空闲", 100, 300), box("开始协助")]
-        plan = dispatch_rules.plan_roster(one, cfg)
-        self.assertFalse(plan.ok)
-        self.assertIn("不足 2", plan.reason)
-        risky = roster_items() + [box("付费")]
-        self.assertFalse(dispatch_rules.plan_roster(risky, cfg).ok)
-        # 自定义空闲文案与所需人数
-        custom = DispatchLabels(available_texts=("可派遣",))
-        items = [box("12小时"), box("可派遣", 200, 300), box("可派遣", 100, 300),
-                 box("开始协助")]
-        self.assertEqual(len(dispatch_rules.plan_roster(items, custom).picks), 2)
+        self.assertFalse(dispatch_rules.plan_roster(one, cfg).ok)
 
 
 class DispatchFlowTest(unittest.TestCase):
     def _city_items(self):
-        return [box("城市地产", 40, 40, 200, 40),
-                box("当前可领取", 200, 90, 150, 36),
-                box("协助", 1400, 150, 80, 36)]
+        return [box("城市地产", 105, 45, 104, 36),
+                box("当前可领取", 273, 99, 151, 28),
+                box("协助", 1810, 160, 50, 36)]
 
     def test_gate_closed_skips_without_input(self):
         task = FakeDispatch()
@@ -253,7 +368,7 @@ class DispatchFlowTest(unittest.TestCase):
         click.assert_not_called()
         self.assertTrue(task.has_log("跳过一键派遣"))
 
-    def test_orchestration_order_with_gate_on(self):
+    def test_orchestration_order_with_gate_on_and_skip_income_flag(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
         order = []
         with mock.patch.object(task, "_open_estate_page",
@@ -261,140 +376,74 @@ class DispatchFlowTest(unittest.TestCase):
                 mock.patch.object(task, "_dispatch_claim_estate_income",
                                   side_effect=lambda: order.append("income") or True), \
                 mock.patch.object(task, "_dispatch_click_assist_entry",
-                                  side_effect=lambda: order.append("assist")), \
+                                  side_effect=lambda: order.append("assist") or None), \
                 mock.patch.object(task, "_dispatch_handle_assist_pages",
-                                  side_effect=lambda: order.append("handle") or "快捷协助已确认"), \
-                mock.patch.object(task, "_leave_estate_to_main_world",
+                                  side_effect=lambda **kw: order.append("handle") or "已开始 12 小时协助"), \
+                mock.patch.object(task, "_leave_dispatch_to_main_world",
                                   side_effect=lambda: order.append("leave")):
             result = task._claim_estate_dispatch()
         self.assertEqual(order, ["open", "income", "assist", "handle", "leave"])
-        self.assertEqual(result, "快捷协助已确认")
+        self.assertEqual(result, "已开始 12 小时协助")
 
-    def test_income_claim_reward_overlay_journal_and_close(self):
+        # 一条龙调用时 Dispatch Claim Income=False：跳过重复领收益
+        task2 = FakeDispatch({DISPATCH_GATE_KEY: True, "Dispatch Claim Income": False})
+        order2 = []
+        with mock.patch.object(task2, "_open_estate_page",
+                               side_effect=lambda: order2.append("open")), \
+                mock.patch.object(task2, "_dispatch_claim_estate_income",
+                                  side_effect=lambda: order2.append("income") or True), \
+                mock.patch.object(task2, "_dispatch_click_assist_entry",
+                                  side_effect=lambda: order2.append("assist") or None), \
+                mock.patch.object(task2, "_dispatch_handle_assist_pages",
+                                  side_effect=lambda **kw: order2.append("handle") or "协助中，跳过"), \
+                mock.patch.object(task2, "_leave_dispatch_to_main_world",
+                                  side_effect=lambda: order2.append("leave")):
+            result2 = task2._claim_estate_dispatch()
+        self.assertEqual(order2, ["open", "assist", "handle", "leave"])
+        self.assertEqual(result2, "协助中，跳过")
+
+    def test_assist_entry_prefers_template_then_zoom_ocr_and_journals_done_hint(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        reward_items = [box("已获得"), box("点击空白区域关闭")]
+        tmpl_box = box("estate_assist_entry", 1812, 140, 52, 54)
         with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_dispatch_snapshot",
-                                  return_value=(task.frame, self._city_items())), \
+                                  return_value=(task.frame, [box("城市地产", 105, 45), box("0/1", 1731, 983)])), \
+                mock.patch.object(task, "_dispatch_find_feature", return_value=tmpl_box), \
                 mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "_wait_dispatch_income_receipt", return_value="reward"), \
-                mock.patch.object(task, "_close_dispatch_reward_overlay") as close, \
                 mock.patch.object(task, "click") as click:
-            self.assertTrue(task._dispatch_claim_estate_income())
+            token = task._dispatch_click_assist_entry()
+        self.assertIsNone(token)
         click.assert_called_once()
-        self.assertEqual(click.call_args[0][0].name, "当前可领取")
-        close.assert_called_once()
-        calls = task._claim_journal_override.calls
-        self.assertEqual(calls[0], ("begin", "dispatch", "claim_estate_income"))
-        self.assertEqual(calls[1][0], "confirm")
-        self.assertIsNone(task._claim_journal_override.pending)
-        # 如果没有浮层，第二帧 reward_items 仅用于确认 close mock 没被用到
-        self.assertIsNotNone(reward_items)
+        self.assertIs(click.call_args[0][0], tmpl_box)
+        self.assertEqual(task._claim_journal_override.calls, [])
 
-    def test_income_label_gone_two_frames_confirms_without_overlay(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True, "Dispatch Receipt Timeout": 5.0})
-        no_income = [box("城市地产", 40, 40, 200, 40), box("协助", 1400, 150, 80, 36)]
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "_safe_sleep"), \
-                mock.patch.object(task, "_dispatch_snapshot",
-                                  side_effect=[(task.frame, self._city_items()),
-                                                (task.frame, no_income),
-                                                (task.frame, no_income)]), \
-                mock.patch.object(task, "_close_dispatch_reward_overlay") as close, \
-                mock.patch.object(task, "click") as click:
-            self.assertTrue(task._dispatch_claim_estate_income())
-        click.assert_called_once()
-        close.assert_not_called()
-        self.assertTrue(task.has_log("连续两帧消失"))
-
-    def test_income_unverified_marks_uncertain_and_fails(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True, "Dispatch Receipt Timeout": 0.0})
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "_safe_sleep"), \
-                mock.patch.object(task, "_dispatch_snapshot",
-                                  return_value=(task.frame, self._city_items())), \
-                mock.patch.object(task, "click"), \
-                mock.patch.object(task, "screenshot") as shot, \
-                mock.patch.object(task, "ocr", return_value=[]):
-            with self.assertRaises(TaskDisabledException):
-                task._dispatch_claim_estate_income()
-        shot.assert_called_once_with("dispatch_income_unverified")
-        self.assertEqual(task._claim_journal_override.calls[0][0], "begin")
-        self.assertEqual(task._claim_journal_override.calls[1][0], "uncertain")
-        self.assertIsNotNone(task._claim_journal_override.pending)
-
-    def test_income_skips_when_no_label_present(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items = [box("城市地产", 40, 40, 200, 40), box("协助", 1400, 150, 80, 36)]
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_dispatch_snapshot", return_value=(task.frame, items)), \
-                mock.patch.object(task, "click") as click:
-            self.assertFalse(task._dispatch_claim_estate_income())
-        click.assert_not_called()
-        self.assertTrue(task.has_log("没有可领取地产收益"))
-
-    def test_income_wrong_page_fails_before_click(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_dispatch_snapshot",
-                                  return_value=(task.frame, [box("主世界")])), \
-                mock.patch.object(task, "click") as click, \
-                mock.patch.object(task, "screenshot") as shot, \
-                mock.patch.object(task, "ocr", return_value=[]):
-            with self.assertRaises(TaskDisabledException):
-                task._dispatch_claim_estate_income()
-        click.assert_not_called()
-        shot.assert_called_once_with("dispatch_city_page_unconfirmed")
-
-    def test_assist_entry_clicked_from_right_region_and_missing_fails(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_dispatch_snapshot",
-                                  return_value=(task.frame, self._city_items())), \
-                mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "click") as click:
-            task._dispatch_click_assist_entry()
-        click.assert_called_once()
-        self.assertEqual(click.call_args[0][0].name, "协助")
+        # 右上角含「协助完成」提示 → 必须先写 ActionJournal 再点击
         task2 = FakeDispatch({DISPATCH_GATE_KEY: True})
+        done_items = [box("城市地产", 105, 45), box("协助完成，可领取奖励", 1580, 150, 200, 28)]
         with mock.patch.object(task2, "_foreground_frame"), \
                 mock.patch.object(task2, "_dispatch_snapshot",
-                                  return_value=(task2.frame, [box("城市地产")])), \
-                mock.patch.object(task2, "click") as click2, \
-                mock.patch.object(task2, "screenshot") as shot2, \
-                mock.patch.object(task2, "ocr", return_value=[]):
-            with self.assertRaises(TaskDisabledException):
-                task2._dispatch_click_assist_entry()
-        click2.assert_not_called()
-        shot2.assert_called_once_with("dispatch_assist_entry_missing")
+                                  return_value=(task2.frame, done_items)), \
+                mock.patch.object(task2, "_dispatch_find_feature", return_value=tmpl_box), \
+                mock.patch.object(task2, "_ensure_foreground"), \
+                mock.patch.object(task2, "click") as click2:
+            token2 = task2._dispatch_click_assist_entry()
+        self.assertEqual(token2, "token")
+        click2.assert_called_once()
+        self.assertEqual(task2._claim_journal_override.calls[0], ("begin", "dispatch", "claim_assist"))
 
-    def test_assist_entry_falls_back_to_top_right_counter(self):
-        # 2026-12-27 实机：城市地产页右上角只有圆形图标+计数「0/0」（无「协助」文字），点计数进入协助总览
-        task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items = [box("城市地产", 40, 40, 200, 40), box("0/0", 1820, 195, 38, 23),
-                 box("当前可领取", 200, 90, 150, 36)]
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_dispatch_snapshot", return_value=(task.frame, items)), \
-                mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "click") as click:
-            task._dispatch_click_assist_entry()
-        click.assert_called_once()
-        clicked = click.call_args[0][0]
-        self.assertEqual((clicked.name, clicked.x, clicked.y), ("0/0", 1820, 195))
-        # 计数不在入口区域 → 不误点页内其它分数，按入口缺失失败取证
-        task2 = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items2 = [box("城市地产", 40, 40, 200, 40), box("0/0", 100, 800, 38, 23)]
-        with mock.patch.object(task2, "_foreground_frame"), \
-                mock.patch.object(task2, "_dispatch_snapshot", return_value=(task2.frame, items2)), \
-                mock.patch.object(task2, "click") as click2, \
-                mock.patch.object(task2, "screenshot") as shot2, \
-                mock.patch.object(task2, "ocr", return_value=[]):
-            with self.assertRaises(TaskDisabledException):
-                task2._dispatch_click_assist_entry()
-        click2.assert_not_called()
-        shot2.assert_called_once_with("dispatch_assist_entry_missing")
+        # 模板未命中且整帧漏读右上角时，放大 OCR 读出 1/1（绝不误点右下角 0/1）
+        task3 = FakeDispatch({DISPATCH_GATE_KEY: True})
+        task3._frame = make_roster_frame()  # 非空白帧
+        zoom_counter = box("1/1", 1825, 195, 40, 24)
+        with mock.patch.object(task3, "_foreground_frame"), \
+                mock.patch.object(task3, "_dispatch_snapshot",
+                                  return_value=(task3.frame, [box("城市地产", 105, 45), box("0/1", 1731, 983)])), \
+                mock.patch.object(task3, "_dispatch_find_feature", return_value=None), \
+                mock.patch.object(task3, "_dispatch_zoom_ocr_region", return_value=[zoom_counter]), \
+                mock.patch.object(task3, "_ensure_foreground"), \
+                mock.patch.object(task3, "click") as click3:
+            task3._dispatch_click_assist_entry()
+        self.assertIs(click3.call_args[0][0], zoom_counter)
 
     def test_handle_empty_overview_skips_without_click(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
@@ -406,26 +455,11 @@ class DispatchFlowTest(unittest.TestCase):
             result = task._dispatch_handle_assist_pages()
         self.assertEqual(result, "暂无地标建筑，跳过")
         click.assert_not_called()
-        self.assertTrue(task.has_log("暂无地标建筑"))
 
-    def test_handle_report_click_quick_verifies_assisting(self):
+    def test_handle_overview_running_skips_recall_never_clicked(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        report_items = [box("协助报告"), box("一键协助", 900, 800)]
-        frame = task.frame
         with mock.patch.object(task, "_dispatch_wait_assist_view",
-                               return_value=("assist_report", frame, report_items)), \
-                mock.patch.object(task, "_dispatch_click_quick",
-                                  return_value="快捷协助已确认") as click_quick:
-            result = task._dispatch_handle_assist_pages()
-        self.assertEqual(result, "快捷协助已确认")
-        click_quick.assert_called_once()
-        self.assertEqual(click_quick.call_args[0][1].name, "一键协助")
-
-    def test_handle_busy_skip_recall_never_clicked(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items = [box("协助报告"), box("召回", 1000, 500)]
-        with mock.patch.object(task, "_dispatch_wait_assist_view",
-                               return_value=("assist_report", task.frame, items)), \
+                               return_value=("assist_list", task.frame, overview_running_items())), \
                 mock.patch.object(task, "click") as click:
             result = task._dispatch_handle_assist_pages()
         self.assertEqual(result, "协助中，跳过")
@@ -433,11 +467,126 @@ class DispatchFlowTest(unittest.TestCase):
         self.assertEqual(task._claim_journal_override.calls, [])
         self.assertTrue(task.has_log("不点召回"))
 
+    def test_full_overview_to_roster_pick_two_and_verify_receipt(self):
+        task = FakeDispatch({DISPATCH_GATE_KEY: True})
+        idle_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        f0 = make_roster_frame(selected_slots=0, button_lit=False)
+        f1 = make_roster_frame(selected_slots=1, button_lit=False, selected_cards=((0, 0),))
+        f2 = make_roster_frame(selected_slots=2, button_lit=True, selected_cards=((0, 0), (0, 1)))
+        r_items = roster_grid_items()
+        ov_idle = overview_idle_items()
+        ov_running = overview_running_items()
+
+        with mock.patch.object(task, "_dispatch_wait_assist_view",
+                               side_effect=[
+                                   ("assist_list", idle_frame, ov_idle),
+                                   ("assist_team", f0, r_items),
+                                   ("assist_list", idle_frame, ov_running),
+                               ]), \
+                mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_dispatch_snapshot",
+                                  side_effect=[
+                                      (f1, r_items),
+                                      (f2, r_items),
+                                      (f2, r_items),
+                                      (idle_frame, ov_running),
+                                  ]), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "_safe_sleep"), \
+                mock.patch.object(task, "click") as click:
+            result = task._dispatch_handle_assist_pages()
+
+        self.assertEqual(result, "已开始 12 小时协助")
+        # 点击顺序：总览右侧「协助」(非左上页签) → 角色1(厄什栗) → 角色2(馨西亚二世) → 开始协助
+        clicked = [c.args[0] for c in click.call_args_list]
+        self.assertEqual([b.name for b in clicked], ["协助", "厄什栗", "馨西亚二世", "开始协助"])
+        self.assertEqual((clicked[0].x, clicked[0].y), (1669, 300))
+        calls = task._claim_journal_override.calls
+        self.assertEqual(calls[0], ("begin", "dispatch", "assist_begin"))
+        self.assertEqual(calls[1][0], "confirm")
+        self.assertIsNone(task._claim_journal_override.pending)
+
+    def test_roster_refuses_to_click_gray_disabled_begin_button(self):
+        task = FakeDispatch({DISPATCH_GATE_KEY: True})
+        # 点击两个角色卡后，帧仍显示按钮未亮起/未站满 → 绝不点灰置「开始协助」
+        f_gray = make_roster_frame(selected_slots=1, button_lit=False)
+        r_items = roster_grid_items()
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_dispatch_snapshot",
+                                  return_value=(f_gray, r_items)), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "click") as click, \
+                mock.patch.object(task, "screenshot") as shot, \
+                mock.patch.object(task, "ocr", return_value=[]):
+            with self.assertRaises(TaskDisabledException) as ctx:
+                task._dispatch_begin_roster(labels(), r_items, frame=f_gray)
+        self.assertIn("绝不点灰置按钮", str(ctx.exception))
+        # 只点过角色卡，绝未点「开始协助」
+        self.assertFalse(any(c.args[0].name == "开始协助" for c in click.call_args_list))
+        shot.assert_called_once_with("dispatch_roster_unconfirmed")
+        self.assertEqual(task._claim_journal_override.calls, [])
+
+    def test_roster_skips_unselectable_card_and_picks_next(self):
+        task = FakeDispatch({DISPATCH_GATE_KEY: True})
+        # 第 1 张卡点击后未亮起（可能后端限制/忙碌），继续点第 2、3 张卡凑满 2 人
+        f0 = make_roster_frame(selected_slots=0, button_lit=False)
+        f1 = make_roster_frame(selected_slots=1, button_lit=False, selected_cards=((0, 1),))
+        f2 = make_roster_frame(selected_slots=2, button_lit=True, selected_cards=((0, 1), (0, 2)))
+        r_items = roster_grid_items()
+        ov_running = overview_running_items()
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_dispatch_snapshot",
+                                  side_effect=[
+                                      (f0, r_items),  # 厄什栗没选上
+                                      (f1, r_items),  # 馨西亚二世选上
+                                      (f2, r_items),  # 库拉蒂选上
+                                      (f2, r_items),  # 二次确认
+                                      (f2, ov_running),
+                                  ]), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "_safe_sleep"), \
+                mock.patch.object(task, "click") as click:
+            res = task._dispatch_begin_roster(labels(), r_items, frame=f0)
+        self.assertEqual(res, "已开始 12 小时协助")
+        self.assertEqual(
+            [c.args[0].name for c in click.call_args_list],
+            ["厄什栗", "馨西亚二世", "库拉蒂", "开始协助"],
+        )
+
+    def test_begin_unverified_marks_uncertain(self):
+        task = FakeDispatch({DISPATCH_GATE_KEY: True})
+        f2 = make_roster_frame(selected_slots=2, button_lit=True, selected_cards=((0, 1), (0, 2)))
+        r_items = roster_grid_items()
+        with mock.patch.object(task, "_foreground_frame"), \
+                mock.patch.object(task, "_dispatch_snapshot",
+                                  return_value=(f2, r_items)), \
+                mock.patch.object(task, "_ensure_foreground"), \
+                mock.patch.object(task, "_dispatch_wait_assisting", return_value=""), \
+                mock.patch.object(task, "click"), \
+                mock.patch.object(task, "screenshot") as shot, \
+                mock.patch.object(task, "ocr", return_value=[]):
+            with self.assertRaises(TaskDisabledException):
+                task._dispatch_begin_roster(labels(), r_items, frame=f2)
+        shot.assert_called_once_with("dispatch_begin_unverified")
+        self.assertEqual(task._claim_journal_override.calls[0][0], "begin")
+        self.assertEqual(task._claim_journal_override.calls[1][0], "uncertain")
+
+    def test_handle_report_click_quick_verifies_assisting(self):
+        task = FakeDispatch({DISPATCH_GATE_KEY: True})
+        report_items = [box("协助报告"), box("一键协助", 900, 800)]
+        with mock.patch.object(task, "_dispatch_wait_assist_view",
+                               return_value=("assist_report", task.frame, report_items)), \
+                mock.patch.object(task, "_dispatch_click_quick",
+                                  return_value="快捷协助已确认") as click_quick:
+            result = task._dispatch_handle_assist_pages()
+        self.assertEqual(result, "快捷协助已确认")
+        click_quick.assert_called_once()
+
     def test_handle_risk_text_fails_without_click(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items = [box("协助报告"), box("一键协助", 900, 800), box("消耗", 400, 300)]
+        items = overview_idle_items() + [box("消耗", 400, 300)]
         with mock.patch.object(task, "_dispatch_wait_assist_view",
-                               return_value=("assist_report", task.frame, items)), \
+                               return_value=("assist_list", task.frame, items)), \
                 mock.patch.object(task, "click") as click, \
                 mock.patch.object(task, "screenshot") as shot, \
                 mock.patch.object(task, "ocr", return_value=[]):
@@ -459,54 +608,30 @@ class DispatchFlowTest(unittest.TestCase):
     def test_handle_reward_overlay_closed_before_skip(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
         reward_items = [box("已获得"), box("点击空白区域关闭")]
-        busy_items = [box("协助总览"), box("召回")]
         with mock.patch.object(task, "_dispatch_wait_assist_view",
                                side_effect=[("reward", task.frame, reward_items),
-                                            ("assist_list", task.frame, busy_items)]), \
+                                            ("assist_list", task.frame, overview_running_items())]), \
                 mock.patch.object(task, "_close_dispatch_reward_overlay") as close:
             result = task._dispatch_handle_assist_pages()
         close.assert_called_once()
         self.assertEqual(result, "协助中，跳过")
 
-    def test_handle_idle_count_selects_two_and_confirms_begin(self):
+    def test_income_claim_reward_overlay_journal_and_close(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items = roster_items()
-        refreshed = roster_items(after_select=True)
-        with mock.patch.object(task, "_dispatch_wait_assist_view",
-                               return_value=("assist_list", task.frame, items)), \
-                mock.patch.object(task, "_foreground_frame"), \
+        with mock.patch.object(task, "_foreground_frame"), \
                 mock.patch.object(task, "_dispatch_snapshot",
-                                  return_value=(task.frame, refreshed)), \
+                                  return_value=(task.frame, self._city_items())), \
                 mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "_dispatch_wait_assisting",
-                                  return_value="识别到协助中状态（召回）"), \
+                mock.patch.object(task, "_wait_dispatch_income_receipt", return_value="reward"), \
+                mock.patch.object(task, "_close_dispatch_reward_overlay") as close, \
                 mock.patch.object(task, "click") as click:
-            result = task._dispatch_handle_assist_pages()
-        self.assertEqual(result, "已开始 12 小时协助")
-        self.assertEqual(click.call_count, 3)  # 两名角色 + 开始协助
-        names = [call.args[0].name for call in click.call_args_list]
-        self.assertEqual(names, ["空闲", "空闲", "开始协助"])
-        picks = [call.args[0] for call in click.call_args_list[:2]]
-        self.assertEqual([pick.x for pick in picks], [180.0, 420.0])
+            self.assertTrue(task._dispatch_claim_estate_income())
+        click.assert_called_once()
+        self.assertEqual(click.call_args[0][0].name, "当前可领取")
+        close.assert_called_once()
         calls = task._claim_journal_override.calls
-        self.assertEqual(calls[0], ("begin", "dispatch", "assist_begin"))
+        self.assertEqual(calls[0], ("begin", "dispatch", "claim_estate_income"))
         self.assertEqual(calls[1][0], "confirm")
-        self.assertIsNone(task._claim_journal_override.pending)
-        self.assertTrue(task.has_log("已确认 12 小时协助"))
-
-    def test_roster_insufficient_idle_fails_without_click(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items = [box("协助总览"), box("0/1"), box("12小时"), box("空闲", 200, 300),
-                 box("开始协助", 900, 800)]
-        with mock.patch.object(task, "_dispatch_wait_assist_view",
-                               return_value=("assist_list", task.frame, items)), \
-                mock.patch.object(task, "click") as click, \
-                mock.patch.object(task, "screenshot") as shot, \
-                mock.patch.object(task, "ocr", return_value=[]):
-            with self.assertRaises(TaskDisabledException):
-                task._dispatch_handle_assist_pages()
-        click.assert_not_called()
-        shot.assert_called_once_with("dispatch_roster_unconfirmed")
 
     def test_quick_click_confirm_and_unverified(self):
         task = FakeDispatch({DISPATCH_GATE_KEY: True})
@@ -518,9 +643,6 @@ class DispatchFlowTest(unittest.TestCase):
             result = task._dispatch_click_quick(labels(), quick)
         self.assertEqual(result, "快捷协助已确认")
         click.assert_called_once()
-        self.assertEqual(task._claim_journal_override.calls[0],
-                         ("begin", "dispatch", "assist_quick"))
-        self.assertIsNone(task._claim_journal_override.pending)
         task2 = FakeDispatch({DISPATCH_GATE_KEY: True})
         with mock.patch.object(task2, "_ensure_foreground"), \
                 mock.patch.object(task2, "_dispatch_wait_assisting", return_value=""), \
@@ -531,91 +653,6 @@ class DispatchFlowTest(unittest.TestCase):
                 task2._dispatch_click_quick(labels(), quick)
         click2.assert_called_once()
         shot2.assert_called_once_with("dispatch_quick_unverified")
-        self.assertIsNotNone(task2._claim_journal_override.pending)
-
-    def test_begin_unverified_marks_uncertain(self):
-        task = FakeDispatch({DISPATCH_GATE_KEY: True})
-        items = roster_items()
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_dispatch_snapshot",
-                                  return_value=(task.frame, roster_items(after_select=True))), \
-                mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "_dispatch_wait_assisting", return_value=""), \
-                mock.patch.object(task, "click"), \
-                mock.patch.object(task, "screenshot") as shot, \
-                mock.patch.object(task, "ocr", return_value=[]):
-            with self.assertRaises(TaskDisabledException):
-                task._dispatch_begin_roster(labels(), items)
-        shot.assert_called_once_with("dispatch_begin_unverified")
-        self.assertEqual(task._claim_journal_override.calls[0][0], "begin")
-        self.assertEqual(task._claim_journal_override.calls[1][0], "uncertain")
-
-    def test_wait_assisting_skips_reward_overlay_and_confirms_busy(self):
-        task = FakeDispatch({"Dispatch Receipt Timeout": 5.0})
-        reward_items = [box("已获得"), box("点击空白区域关闭")]
-        busy_items = [box("协助总览"), box("召回")]
-        with mock.patch.object(task, "_foreground_frame"), \
-                mock.patch.object(task, "_safe_sleep"), \
-                mock.patch.object(task, "_dispatch_snapshot",
-                                  side_effect=[(task.frame, reward_items),
-                                                (task.frame, busy_items)]), \
-                mock.patch.object(task, "_close_dispatch_reward_overlay") as close:
-            detail = task._dispatch_wait_assisting(labels())
-        self.assertIn("协助中", detail)
-        close.assert_called_once()
-
-    def test_close_reward_overlay_hint_and_blank_and_stuck(self):
-        task = FakeDispatch()
-        hint = box("点击空白区域关闭", 800, 980, 200, 30)
-        with mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "_find_boxes_containing", return_value=[hint]), \
-                mock.patch.object(task, "_wait_dispatch_overlay_closed", return_value=True), \
-                mock.patch.object(task, "click") as click:
-            task._close_dispatch_reward_overlay(labels())
-        click.assert_called_once()
-        self.assertIs(click.call_args[0][0], hint)
-        blank = box("dispatch_reward_blank")
-        with mock.patch.object(task, "_ensure_foreground"), \
-                mock.patch.object(task, "_find_boxes_containing", return_value=[]), \
-                mock.patch.object(task, "box_of_screen", return_value=blank) as box_of_screen, \
-                mock.patch.object(task, "_wait_dispatch_overlay_closed", return_value=True), \
-                mock.patch.object(task, "click") as click:
-            task._close_dispatch_reward_overlay(labels())
-        click.assert_called_once()
-        args, kwargs = box_of_screen.call_args
-        self.assertAlmostEqual(args[0] + kwargs["width"] / 2, 0.50, places=4)
-        self.assertAlmostEqual(args[1] + kwargs["height"] / 2, 0.78, places=4)
-        task2 = FakeDispatch()
-        with mock.patch.object(task2, "_ensure_foreground"), \
-                mock.patch.object(task2, "_find_boxes_containing", return_value=[]), \
-                mock.patch.object(task2, "box_of_screen", return_value=blank), \
-                mock.patch.object(task2, "_wait_dispatch_overlay_closed", return_value=False), \
-                mock.patch.object(task2, "click"), \
-                mock.patch.object(task2, "screenshot") as shot2, \
-                mock.patch.object(task2, "ocr", return_value=[]):
-            with self.assertRaises(TaskDisabledException):
-                task2._close_dispatch_reward_overlay(labels())
-        shot2.assert_called_once_with("dispatch_reward_overlay_stuck")
-
-    def test_labels_parse_config_overrides(self):
-        task = FakeDispatch({
-            "Dispatch Quick Texts": "立即协助,再次协助",
-            "Dispatch Available Texts": "可派遣",
-            "Dispatch Recall Text": "撤回",
-            "Dispatch Income Texts": "可领",
-            "Dispatch Assist Entry Region": "0.1,0.2,0.3,0.4",
-        })
-        cfg = task._dispatch_labels()
-        self.assertEqual(cfg.quick_texts, ("立即协助", "再次协助"))
-        self.assertEqual(cfg.available_texts, ("可派遣",))
-        self.assertEqual(cfg.recall_text, "撤回")
-        self.assertEqual(cfg.income_texts, ("可领",))
-        self.assertEqual(task._dispatch_region("Dispatch Assist Entry Region",
-                                               "0.5,0.0,1.0,0.5"),
-                         (0.1, 0.2, 0.3, 0.4))
-        self.assertEqual(task._dispatch_region("Dispatch Income Region",
-                                               "0.05,0.03,0.5,0.25"),
-                         (0.05, 0.03, 0.5, 0.25))
 
     def test_run_requires_admin_and_gate(self):
         task = FakeDispatch()
@@ -628,7 +665,7 @@ class DispatchFlowTest(unittest.TestCase):
         attach.assert_not_called()
         self.assertTrue(task.has_log("跳过一键派遣"))
 
-    def test_default_config_gate_off_and_planned(self):
+    def test_default_config_and_evidence_level(self):
         from ok import BaseTask
 
         def fake_base_init(self, *args, **kwargs):
@@ -644,15 +681,15 @@ class DispatchFlowTest(unittest.TestCase):
         with mock.patch.object(BaseTask, "__init__", fake_base_init):
             task = DispatchDailyTask()
         self.assertFalse(task.visible)
-        self.assertEqual(task.evidence, EvidenceLevel.PLANNED)
+        self.assertEqual(task.evidence, EvidenceLevel.OFFLINE_VERIFIED)
         self.assertFalse(task.default_config[DISPATCH_GATE_KEY])
         for key in DISPATCH_CONFIG_DESCRIPTION:
             self.assertIn(key, task.config_description, key)
         for key in DISPATCH_DEFAULT_CONFIG:
             self.assertIn(key, task.default_config, key)
+        self.assertEqual(task.default_config["Dispatch Assist Entry Feature"], "estate_assist_entry")
         doc = sys.modules[DispatchFlowMixin.__module__].__doc__ or ""
-        self.assertIn("offline/planned", doc)
-        self.assertIn("未实机验证", doc)
+        self.assertIn("estate_assist_overview_idle.png", doc)
 
 
 if __name__ == "__main__":

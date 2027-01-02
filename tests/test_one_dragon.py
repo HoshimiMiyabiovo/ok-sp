@@ -74,8 +74,8 @@ class FakeOneDragon(OneDragonTask):
     """绕过 BaseTask.__init__（它会拉起运行时），只保留被测方法要用的字段。"""
 
     def __init__(self, config=None):
-        # 既有步骤测试默认关掉商城月度检测；需要验证时单独传 True。
-        self.config = {"Run Mall Monthly": False}
+        # 既有步骤测试默认关掉商城月度检测与城市地产派遣；需要验证时单独传 True。
+        self.config = {"Run Mall Monthly": False, "Run Estate Dispatch": False}
         self.config.update(config or {})
         self._executor = FakeExecutor()
         self.logs = []
@@ -132,11 +132,11 @@ class RegistrationAndDefaultsTest(unittest.TestCase):
         with mock.patch.object(BaseTask, "__init__", fake_base_init):
             task = OneDragonTask()
         expected_steps = [
-            "商城月度采购", "待办事项", "邮箱领取", "城市地产收益", "历练清体力", "侦探行令",
-            "实验性日常项目", "实验性活动项目",
+            "商城月度采购", "待办事项", "邮箱领取", "城市地产收益", "城市地产派遣",
+            "历练清体力", "侦探行令", "实验性日常项目", "实验性活动项目",
         ]
         self.assertEqual(list(task.default_config), expected_steps)
-        for key in expected_steps[:6]:
+        for key in expected_steps[:7]:
             self.assertTrue(task.default_config[key], key)
             self.assertIn(key, task.config_description, key)
         self.assertEqual(task.default_config["实验性日常项目"], [])
@@ -161,7 +161,7 @@ class RunFlowTest(unittest.TestCase):
         self.assertIn("管理员", str(ctx.exception))
 
     def test_run_order_all_steps(self):
-        task = FakeOneDragon({"Run Mall Monthly": True})
+        task = FakeOneDragon({"Run Mall Monthly": True, "Run Estate Dispatch": True})
         order = []
 
         def mark(name, result=None):
@@ -182,6 +182,7 @@ class RunFlowTest(unittest.TestCase):
                 mock.patch.object(task, "_return_to_main_world", mark("back_home")), \
                 mock.patch.object(task, "_claim_mail_rewards", mark("mail")), \
                 mock.patch.object(task, "_claim_city_estate", mark("estate", "普通收益已领取并核验")), \
+                mock.patch.object(task, "_claim_estate_dispatch", mark("dispatch", "已开始 12 小时协助")), \
                 mock.patch.object(task, "_run_dungeon_round", mark("dungeon")) as dungeon, \
                 mock.patch.object(task, "_claim_detective_pass", mark("pass", (True, False))):
             task.run()
@@ -189,7 +190,7 @@ class RunFlowTest(unittest.TestCase):
         self.assertEqual(
             order,
             ["journal", "attach", "main_world", "seed", "mall", "todo_page", "city_tab",
-             "claim", "back_home", "mail", "estate", "dungeon", "pass", "main_world"],
+             "claim", "back_home", "mail", "estate", "dispatch", "dungeon", "pass", "main_world"],
         )
         self.assertEqual(ensure.call_args_list, [
             mock.call("一条龙", "onedragon_not_main_world"),
@@ -202,6 +203,7 @@ class RunFlowTest(unittest.TestCase):
         self.assertTrue(task.has_log("待办领取 2 项"))
         self.assertTrue(task.has_log("邮箱领取完成"))
         self.assertTrue(task.has_log("城市地产普通收益已领取并核验"))
+        self.assertTrue(task.has_log("城市地产派遣 已开始 12 小时协助"))
         self.assertTrue(task.has_log("历练副本 1 轮"))
         self.assertTrue(task.has_log("纪事已收"))
         self.assertTrue(task.has_log("一条龙完成"))
@@ -209,7 +211,7 @@ class RunFlowTest(unittest.TestCase):
     def test_run_skips_disabled_steps(self):
         task = FakeOneDragon({
             "Run Todo Daily": False, "Claim Mail": False, "Run Estate": False,
-            "Run Stamina": False, "Run Detective Pass": False,
+            "Run Estate Dispatch": False, "Run Stamina": False, "Run Detective Pass": False,
         })
         with mock.patch("tasks.one_dragon.is_admin", return_value=True), \
                 mock.patch.object(task, "_assert_claim_journal_clear"), \
@@ -219,12 +221,14 @@ class RunFlowTest(unittest.TestCase):
                 mock.patch.object(task, "_open_todo_page") as todo, \
                 mock.patch.object(task, "_claim_mail_rewards") as mail, \
                 mock.patch.object(task, "_claim_city_estate") as estate, \
+                mock.patch.object(task, "_claim_estate_dispatch") as dispatch, \
                 mock.patch.object(task, "_run_dungeon_round") as dungeon, \
                 mock.patch.object(task, "_claim_detective_pass") as detective_pass:
             task.run()
         todo.assert_not_called()
         mail.assert_not_called()
         estate.assert_not_called()
+        dispatch.assert_not_called()
         dungeon.assert_not_called()
         detective_pass.assert_not_called()
         self.assertEqual(ensure.call_count, 2)
@@ -587,6 +591,122 @@ class ReviveTest(unittest.TestCase):
                 self.assertIn(name, leaf.__dict__, f"{leaf.__name__}.{name}")
         for name in bare:
             self.assertIsNone(getattr(OneDragonTask, name, None), name)
+
+
+class DailyItemsTest(unittest.TestCase):
+    """确认一条龙会结构化产出 DailyItems，供 GameAuto 进度卡逐项落库展示。"""
+
+    def test_daily_items_recorded_for_full_run(self):
+        task = FakeOneDragon({
+            "Run Mall Monthly": True,
+            "Run Todo Daily": True,
+            "Claim Mail": True,
+            "Run Estate": True,
+            "Run Estate Dispatch": True,
+            "Run Stamina": True,
+            "Max Dungeon Runs": 1,
+            "Run Detective Pass": True,
+        })
+        def _fake_mail():
+            task._mail_claim_outcome = "gray"
+
+        with mock.patch("tasks.one_dragon.is_admin", return_value=True), \
+                mock.patch.object(task, "_assert_claim_journal_clear"), \
+                mock.patch.object(task, "_attach_game"), \
+                mock.patch.object(task, "_ensure_main_world"), \
+                mock.patch.object(task, "_seed_team_memory"), \
+                mock.patch.object(task, "_run_mall_monthly_once",
+                                  return_value="商城月度采购 2027-01 已采购（跳过）"), \
+                mock.patch.object(task, "_run_todo_step"), \
+                mock.patch.object(task, "_claim_mail_rewards", side_effect=_fake_mail), \
+                mock.patch.object(task, "_claim_city_estate",
+                                  return_value="普通收益已领取并核验"), \
+                mock.patch.object(task, "_claim_estate_dispatch",
+                                  return_value="已开始 12 小时协助"), \
+                mock.patch.object(task, "_run_dungeon_round",
+                                  return_value={"run": 1, "multiplier": 1, "cost": 30}), \
+                mock.patch.object(task, "_claim_detective_pass",
+                                  return_value=(False, False)):
+            task.run()
+
+        items = {item["key"]: item for item in task.info["DailyItems"]}
+        self.assertEqual(
+            list(items.keys()),
+            ["商城月度采购", "待办事项", "邮箱领取", "城市地产收益", "城市地产派遣", "历练清体力", "侦探行令"],
+        )
+        self.assertEqual(items["商城月度采购"]["status"], "already")
+        self.assertEqual(items["待办事项"]["status"], "already")
+        self.assertEqual(items["邮箱领取"]["status"], "already")
+        self.assertEqual(items["城市地产收益"]["status"], "success")
+        self.assertEqual(items["城市地产派遣"]["status"], "success")
+        self.assertEqual(items["历练清体力"]["status"], "success")
+        self.assertEqual(items["侦探行令"]["status"], "already")
+
+    def test_daily_items_marks_stamina_pending_when_incomplete(self):
+        task = FakeOneDragon({
+            "Run Mall Monthly": False,
+            "Run Todo Daily": False,
+            "Claim Mail": False,
+            "Run Estate": False,
+            "Run Stamina": True,
+            "Run Detective Pass": False,
+        })
+        session = {
+            "claims": [],
+            "revives": [],
+            "rounds": 0,
+            "skipped": True,
+            "reason": "培养目标无可刷条目",
+            "stamina_incomplete": True,
+            "remaining_stamina": 240,
+        }
+        with mock.patch("tasks.one_dragon.is_admin", return_value=True), \
+                mock.patch.object(task, "_assert_claim_journal_clear"), \
+                mock.patch.object(task, "_attach_game"), \
+                mock.patch.object(task, "_ensure_main_world"), \
+                mock.patch.object(task, "_seed_team_memory"), \
+                mock.patch.object(task, "_is_legacy_training_config", return_value=False), \
+                mock.patch.object(task, "run_training_session", return_value=session):
+            task.run()
+
+        items = task.info["DailyItems"]
+        self.assertEqual(len(items), 1)
+        stamina = items[0]
+        self.assertEqual(stamina["key"], "历练清体力")
+        self.assertEqual(stamina["status"], "pending")
+        self.assertEqual(stamina["current"], 240)
+        self.assertIsNone(stamina["total"])
+        self.assertIn("仍剩精力 240", stamina["message"])
+
+    def test_daily_items_marks_failed_step_and_preserves_prior_items(self):
+        task = FakeOneDragon({
+            "Run Mall Monthly": True,
+            "Run Todo Daily": False,
+            "Claim Mail": True,
+            "Run Estate": True,
+            "Run Stamina": False,
+            "Run Detective Pass": False,
+        })
+        with mock.patch("tasks.one_dragon.is_admin", return_value=True), \
+                mock.patch.object(task, "_assert_claim_journal_clear"), \
+                mock.patch.object(task, "_attach_game"), \
+                mock.patch.object(task, "_ensure_main_world"), \
+                mock.patch.object(task, "_seed_team_memory"), \
+                mock.patch.object(task, "_run_mall_monthly_once",
+                                  return_value="商城月度采购 2027-01 已采购（跳过）"), \
+                mock.patch.object(task, "_claim_mail_rewards"), \
+                mock.patch.object(task, "_claim_city_estate",
+                                  side_effect=TaskDisabledException("地产页面未打开")), \
+                mock.patch.object(task, "_step_resilient",
+                                  side_effect=lambda _label, action: action()):
+            with self.assertRaises(TaskDisabledException):
+                task.run()
+
+        items = {item["key"]: item for item in task.info["DailyItems"]}
+        self.assertEqual(items["商城月度采购"]["status"], "already")
+        self.assertEqual(items["邮箱领取"]["status"], "success")
+        self.assertEqual(items["城市地产收益"]["status"], "failed")
+        self.assertIn("地产页面未打开", items["城市地产收益"]["message"])
 
 
 if __name__ == "__main__":

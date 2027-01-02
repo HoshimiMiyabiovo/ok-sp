@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
+
 ROOT = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
 for _path in (str(ROOT), str(HERE)):
@@ -1480,6 +1482,194 @@ class BuiltinRotationTest(unittest.TestCase):
         cyn_exec.perform()
         self.assertNotIn("execute", task_exec.pressed_actions)
         self.assertTrue(task_exec.chars[0].is_current_char, "轮盘等待中见处决提示应立即切主 C")
+
+    def test_detective_no_cd_skill_with_hud_readout_does_not_repress_or_break_chain(self):
+        # 2027-01-02 修复回归：侦探短按 E 无冷却只耗弹，实机战斗帧（combat_hud_full_ammo.png）
+        # HUD 上的 E 图标始终亮起（skill_ready=True）。开启 HUD Skill Readout 后，
+        # 单次 click_skill 不得把 E 常亮误判成被吞而 0.1s 连按爆弹或落入普攻补救打断 E1→E2→E3。
+        frame = cv2.imread(str(ROOT / "ok_templates" / "combat_hud_full_ammo.png"))
+        self.assertIsNotNone(frame)
+
+        task = FakeBlindCombatTask(
+            config={
+                "Quickswap Mode": True,
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "HUD Skill Readout": True,
+                "Assumed Action Cooldown": 0.05,
+            },
+            team_index=0,
+        )
+        task.chars = [
+            cls(task, index, char_name=CLASS_TEMPLATES[cls], char_type=CLASS_TYPES[cls])
+            for index, cls in enumerate(BUILTIN_CLASSES[:4])
+        ]
+        for char in task.chars:
+            char.is_current_char = char.index == 0
+        det = task.chars[0]
+        self._shorten_rotation(det)
+        det.MAX_CYCLES = 1
+        det.HEAVY_ATTACK_HITS = 0
+        det.SKILL_TIMEOUT = 0.25
+        det.SKILL_CHAIN_INTERVAL = 0.01
+        det.SKILL_COOLDOWN_WAIT_CAP = 0.15
+        det.CONFIRM_PRESS_INTERVAL = 0.01
+        det.perform_window = 0.8
+
+        ammo = {"val": 6}
+        task._current_frame = lambda: frame
+        task.next_frame = lambda: frame
+        task.get_player_ammo_count = lambda f=None: ammo["val"]
+        seq: list[str] = []
+        orig_send = task.send_action_key
+        orig_click = task.click
+
+        def track_send(action, char=None):
+            res = orig_send(action, char)
+            if res and action == "skill":
+                seq.append("E")
+                ammo["val"] = max(0, ammo["val"] - 1)
+            return res
+
+        def track_click(*args, **kwargs):
+            seq.append("LMB")
+            return orig_click(*args, **kwargs)
+
+        task.send_action_key = track_send
+        task.click = track_click
+
+        # 先核验真实夹具确实命中 [Q] 锚点且 skill_ready=True
+        self.assertTrue(task.get_hud_skill_ready())
+        det.perform()
+        self.assertEqual(seq[:3], ["E", "E", "E"], f"E1→E2→E3 段间不得被误判失败插普攻: {seq}")
+        self.assertEqual(ammo["val"], 3, f"3 段短 E 只应消耗 3 发子弹，不得在单次 click_skill 内连按爆弹: {seq}")
+        self.assertFalse(task.has_log("warning", "仍显示可用"))
+
+        # 即使弹药读数静止（未及时更新），click_skill 也不得 0.1s 间隔连按多次 E
+        task2 = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "HUD Skill Readout": True,
+                "Assumed Action Cooldown": 0.2,
+            },
+            team_index=0,
+        )
+        task2.chars = [
+            Detective(task2, 0, char_name="char_detective", char_type=CharType.MAIN_DPS),
+        ]
+        det2 = task2.chars[0]
+        det2.is_current_char = True
+        det2.CONFIRM_PRESS_INTERVAL = 0.01
+        task2._current_frame = lambda: frame
+        task2.next_frame = lambda: frame
+        task2.get_player_ammo_count = lambda f=None: 6
+        self.assertTrue(det2.click_skill(time_out=0.25))
+        self.assertEqual(task2.keys.count("e"), 1)
+
+    def test_cinderella_quickswap_assist_never_represses_when_hud_skill_stays_ready(self):
+        # 灰姑娘微切入场只点一次脱手短 E：即使 HUD 仍显示 skill_ready=True，也不得 0.1s 间隔连按。
+        frame = cv2.imread(str(ROOT / "ok_templates" / "combat_hud_full_ammo.png"))
+        self.assertIsNotNone(frame)
+        task = FakeBlindCombatTask(
+            config={
+                "React to Flash": False,
+                "React to Flash Audio": False,
+                "HUD Skill Readout": True,
+                "Assumed Action Cooldown": 0.2,
+            },
+            team_index=0,
+        )
+        cind = Cinderella(task, 0, char_name="char_cinderella", char_type=CharType.MAIN_DPS)
+        cind.is_current_char = True
+        cind.CONFIRM_PRESS_INTERVAL = 0.01
+        task.chars = [cind]
+        task._current_frame = lambda: frame
+        task.next_frame = lambda: frame
+        self.assertTrue(task.get_hud_skill_ready())
+        self.assertTrue(cind.quickswap_assist())
+        self.assertEqual(task.keys.count("e"), 1)
+
+    def test_cordelia_micro_swap_handles_partner_cd_and_return_cd_without_backoff_poison(self):
+        team = (Cinderella, Cordelia, CynthiaII, Gratia)
+
+        # 1) 队友（灰姑娘）刚下场还在切人冷却期内 → 考狄莱直接跳过微切，照常进蓄力飞锯切人
+        task_cd = FakeCombatTask(
+            config={"Quickswap Mode": True, "React to Flash": False, "React to Flash Audio": False},
+            team_index=1,
+        )
+        task_cd.chars = [
+            cls(task_cd, index, char_name=CLASS_TEMPLATES[cls], char_type=CLASS_TYPES[cls])
+            for index, cls in enumerate(team)
+        ]
+        for char in task_cd.chars:
+            char.is_current_char = char.index == 1
+            self._shorten_rotation(char)
+            char.perform_window = 1.0
+        task_cd.action_state = {"skill": True, "ultimate": True, "execute": False, "parry": False}
+        task_cd.chars[0].last_switch_time = time.time()  # 灰姑娘仍在 1s 切人冷却内
+        task_cd.chars[1].perform()
+        self.assertNotIn(("switch", 0), task_cd.events, "队友还在切人冷却期时不应触发微切")
+        self.assertIn("mouse_down", task_cd.events, "跳过微切后考狄莱仍应完成蓄力切人")
+
+        # 2) 回切阶段遇到短暂切人 CD（前 2 次拒绝、第 3 次允许）→ 在窗口内等过 CD 成功回切考狄莱
+        task_retry = FakeCombatTask(
+            config={"Quickswap Mode": True, "React to Flash": False, "React to Flash Audio": False},
+            team_index=1,
+        )
+        task_retry.chars = [
+            cls(task_retry, index, char_name=CLASS_TEMPLATES[cls], char_type=CLASS_TYPES[cls])
+            for index, cls in enumerate(team)
+        ]
+        for char in task_retry.chars:
+            char.is_current_char = char.index == 1
+            self._shorten_rotation(char)
+            char.perform_window = 1.5
+        task_retry.SWITCH_MIN_INTERVAL = 0.01
+        task_retry.action_state = {"skill": True, "ultimate": True, "execute": False, "parry": False}
+        return_attempts = {"n": 0}
+        orig_press_retry = task_retry.press_switch
+
+        def delayed_return(index):
+            if index == 1:
+                return_attempts["n"] += 1
+                if return_attempts["n"] < 3:
+                    return False
+            return orig_press_retry(index)
+
+        task_retry.press_switch = delayed_return
+        task_retry.chars[1].perform()
+        self.assertGreaterEqual(return_attempts["n"], 3)
+        self.assertIn("mouse_down", task_retry.events, "等过短暂切人 CD 回切考狄莱后应完成收尾蓄力切人")
+        self.assertEqual(task_retry._next_switch_allowed_at, 0.0)
+
+        # 3) 回切一直处于游戏冷却超时 → 受 return_time_out（<3s）快速收口，不污染退避冷却也不屏蔽考狄莱
+        task_fail = FakeCombatTask(
+            config={"Quickswap Mode": True, "React to Flash": False, "React to Flash Audio": False},
+            team_index=1,
+        )
+        task_fail.chars = [
+            cls(task_fail, index, char_name=CLASS_TEMPLATES[cls], char_type=CLASS_TYPES[cls])
+            for index, cls in enumerate(team)
+        ]
+        for char in task_fail.chars:
+            char.is_current_char = char.index == 1
+            self._shorten_rotation(char)
+            char.perform_window = 1.0
+        task_fail.switch_time_out = 3.0
+        task_fail.chars[1].QUICKSWAP_RETURN_TIMEOUT = 0.08
+        task_fail.action_state = {"skill": True, "ultimate": True, "execute": False, "parry": False}
+        orig_press_fail = task_fail.press_switch
+        task_fail.press_switch = lambda idx: False if idx == 1 else orig_press_fail(idx)
+
+        started = time.time()
+        task_fail.chars[1].perform()
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5, "微切回切超时应受 QUICKSWAP_RETURN_TIMEOUT 快速放弃，不卡满 3s")
+        self.assertTrue(task_fail.chars[0].is_current_char)
+        self.assertFalse(task_fail.chars[1].is_current_char)
+        self.assertEqual(task_fail._next_switch_allowed_at, 0.0)
+        self.assertNotIn(1, task_fail._switch_target_block_until)
 
 
 if __name__ == "__main__":

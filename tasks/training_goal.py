@@ -24,6 +24,11 @@ GOAL_TAB_TEXT = "培养目标"
 GOAL_EMPTY_TEXTS = ("当前暂无培养目标", "暂无培养目标")
 GOAL_COMPLETED_TEXTS = ("已达成", "已完成", "已满足", "已集齐")
 GOAL_GO_TEXT = "前往"
+GOAL_CHROME_TEXTS = (
+    "培养还需获取资源",
+    "仅显示当前危情等级所需材料",
+    "更换培养目标",
+)
 # 不消耗体力的获取途径关键词（条目文本未命中副本地名/分类名时才用）：
 # 「采集」覆盖「于采集区获取」类文案；「大世界」「击败」覆盖 2026-12-28 实机截图
 # 「培养目标 厄什栗」第三条「大世界击败「狼人」类敌人后获取」。
@@ -65,10 +70,23 @@ GOAL_SCOPE_FROM_INTERNAL = {
 }
 
 DEFAULT_GOAL_LEFT_RATIO = 0.28
-DEFAULT_GOAL_TOP_RATIO = 0.16
+# 2027-01-01 实机：顶部导航条「城中漫游 / 历练 / 假想实验 / 作战范式」位于 ~0.20..0.24 屏高，
+# 而内容区标题与材料卡片均从 >=0.27 屏高开始；0.16 会把顶栏「作战范式」抓进首张卡片并误当条目标签。
+DEFAULT_GOAL_TOP_RATIO = 0.25
+
+GOAL_FALLBACK_AUTO = "auto"
+GOAL_FALLBACK_NONE = "none"
+GOAL_FALLBACK_AUTO_LABEL = "自动 (队列或日常筹备副本)"
+GOAL_FALLBACK_NONE_LABEL = "仅跳过 (不兜底)"
+GOAL_FALLBACK_LABELS = (
+    GOAL_FALLBACK_AUTO_LABEL,
+    *(f"{cat} / {item['name']}" for cat, item in training_dungeons.all_dungeons()),
+    GOAL_FALLBACK_NONE_LABEL,
+)
 
 CONFIG_FOLLOW_GOAL = "Training Follow Goal"
 CONFIG_GOAL_SCOPE = "Training Goal Scope"
+CONFIG_GOAL_FALLBACK = "Training Goal Fallback"
 CONFIG_GOAL_SKIP_NON_STAMINA = "Training Goal Skip Non Stamina"
 CONFIG_GOAL_EMPTY_TEXTS = "Training Goal Empty Texts"
 CONFIG_GOAL_COMPLETED_TEXTS = "Training Goal Completed Texts"
@@ -78,6 +96,7 @@ CONFIG_GOAL_TOP_RATIO = "Training Goal Top Ratio"
 TRAINING_GOAL_DEFAULT_CONFIG = {
     CONFIG_FOLLOW_GOAL: False,
     CONFIG_GOAL_SCOPE: GOAL_SCOPE_ALL,
+    CONFIG_GOAL_FALLBACK: GOAL_FALLBACK_AUTO,
     CONFIG_GOAL_SKIP_NON_STAMINA: True,
     CONFIG_GOAL_EMPTY_TEXTS: ",".join(GOAL_EMPTY_TEXTS),
     CONFIG_GOAL_COMPLETED_TEXTS: ",".join(GOAL_COMPLETED_TEXTS),
@@ -93,13 +112,17 @@ TRAINING_GOAL_CONFIG_DESCRIPTION = {
     CONFIG_GOAL_SCOPE: (
         "培养目标材料范围：all=全部材料 / skip_weekly=跳过周本 / 或 5 个历练分类名之一"
     ),
+    CONFIG_GOAL_FALLBACK: (
+        "培养目标暂无可刷体力副本时的兜底目标：auto=按多副本队列或固定分类/副本执行（默认），"
+        "「分类/副本」=改刷指定固定副本，none=仅跳过不兜底"
+    ),
     CONFIG_GOAL_SKIP_NON_STAMINA: (
         "培养目标筛选时是否自动跳过商店/合成/探索/委托/采集/大世界击败等不消耗体力的获取途径（默认 True）"
     ),
     CONFIG_GOAL_EMPTY_TEXTS: "培养目标为空时的提示文案（逗号分隔）",
     CONFIG_GOAL_COMPLETED_TEXTS: "培养目标单条或总览已达成/已完成状态文案（逗号分隔）",
     CONFIG_GOAL_LEFT_RATIO: "培养目标内容区左侧起点比例（屏蔽左侧分类栏，默认 0.28）",
-    CONFIG_GOAL_TOP_RATIO: "培养目标内容区顶部起点比例（屏蔽顶栏与右上角精力，默认 0.16）",
+    CONFIG_GOAL_TOP_RATIO: "培养目标内容区顶部起点比例（屏蔽顶栏、导航栏与右上角精力，默认 0.25）",
 }
 
 _PROGRESS_RE = re.compile(r"(?<!\d)([\d,，]+)\s*/\s*([\d,，]+)(?!\d)")
@@ -176,6 +199,113 @@ def normalize_goal_scope(value) -> str:
 def goal_scope_label(scope) -> str:
     internal = normalize_goal_scope(scope)
     return GOAL_SCOPE_FROM_INTERNAL.get(internal, "全部材料")
+
+
+def normalize_goal_fallback(value) -> tuple[str, str]:
+    """规整培养目标无可用体力副本时的兜底设置；返回 (内部值, 错误原因)。"""
+    if isinstance(value, bool):
+        return (GOAL_FALLBACK_AUTO if value else GOAL_FALLBACK_NONE), ""
+    raw = str(value if value is not None else "").strip()
+    if not raw or raw in (
+        GOAL_FALLBACK_AUTO,
+        GOAL_FALLBACK_AUTO_LABEL,
+        "跟随默认",
+        "自动",
+    ):
+        return GOAL_FALLBACK_AUTO, ""
+    lowered = raw.lower()
+    if lowered in ("true", "auto"):
+        return GOAL_FALLBACK_AUTO, ""
+    if lowered in ("false", "none", "skip", "off") or raw in (
+        GOAL_FALLBACK_NONE_LABEL,
+        "仅跳过不兜底",
+        "不兜底",
+    ):
+        return GOAL_FALLBACK_NONE, ""
+    if "/" in raw or "／" in raw:
+        cat_raw, dungeon_raw = re.split(r"[/／]", raw, maxsplit=1)
+        cat = cat_raw.strip()
+        dungeon = dungeon_raw.strip()
+        error = training_dungeons.validate_selection(cat, dungeon)
+        if error:
+            return "", error
+        return f"{cat}/{dungeon}", ""
+    cat = training_dungeons.category_of(raw)
+    if cat:
+        return f"{cat}/{raw}", ""
+    return "", f"未知培养目标兜底副本「{raw}」（请选「{GOAL_FALLBACK_AUTO_LABEL}」、「分类 / 副本」或「{GOAL_FALLBACK_NONE_LABEL}」）"
+
+
+def goal_fallback_label(value) -> str:
+    normalized, error = normalize_goal_fallback(value)
+    if error or normalized == GOAL_FALLBACK_AUTO:
+        return GOAL_FALLBACK_AUTO_LABEL
+    if normalized == GOAL_FALLBACK_NONE:
+        return GOAL_FALLBACK_NONE_LABEL
+    cat, dungeon = normalized.split("/", 1)
+    return f"{cat} / {dungeon}"
+
+
+def resolve_goal_fallback_config(
+    config,
+    *,
+    remaining_runs: Optional[int] = None,
+    remaining_budget: Optional[int] = None,
+) -> tuple[Optional[dict], str]:
+    """根据当前配置构造兜底固定刷本配置；禁用兜底返回 (None, '')，非法返回 (None, error)。"""
+    src = dict(config or {})
+    raw_fb = src.get(CONFIG_GOAL_FALLBACK)
+    if raw_fb is None or (isinstance(raw_fb, str) and not raw_fb.strip()):
+        raw_fb = src.get("无目标兜底副本", GOAL_FALLBACK_AUTO)
+    mode, error = normalize_goal_fallback(raw_fb)
+    if error:
+        return None, error
+    if mode == GOAL_FALLBACK_NONE:
+        return None, ""
+
+    fb = dict(src)
+    fb[CONFIG_FOLLOW_GOAL] = False
+    if "/" in mode:
+        cat, dungeon = mode.split("/", 1)
+    else:
+        # 基础目标副本：优先信调用方已解析好的 Training Category / Training Dungeon
+        # （stamina_config_to_runtime 已把「日常筹备副本」等中文键解析进去），
+        # 其次看显式非「培养目标」的中文「历练分类」+ 对应 <分类>副本 键。
+        cat = str(src.get("Training Category") or "").strip()
+        if not cat or cat == GOAL_TAB_TEXT:
+            raw_zh_cat = str(src.get("历练分类") or "").strip()
+            if raw_zh_cat in training_dungeons.TRAINING_CATEGORIES:
+                cat = raw_zh_cat
+        if not cat or cat == GOAL_TAB_TEXT or training_dungeons.get_category(cat) is None:
+            cat = "日常筹备"
+        zh_key = {
+            "日常筹备": "日常筹备副本",
+            "潜质探索": "潜质探索副本",
+            "行装整顿": "行装整顿副本",
+            "手法积累": "手法积累副本",
+            "重案回顾": "重案回顾副本",
+        }.get(cat, "")
+        zh_dungeon = str(src.get(zh_key) or "").strip() if zh_key else ""
+        dungeon = zh_dungeon
+        if not dungeon or training_dungeons.validate_selection(cat, dungeon):
+            dungeon = str(src.get("Training Dungeon") or "").strip()
+        if not dungeon or training_dungeons.validate_selection(cat, dungeon):
+            dungeon = training_dungeons.dungeon_names(cat)[0]
+    fb["Training Category"] = cat
+    fb["Training Dungeon"] = dungeon
+    # 清掉中文「历练分类/队列」键，避免下游函数优先读中文旧键盖过上面的兜底分类/队列设置
+    fb.pop("历练分类", None)
+    fb.pop("多副本队列", None)
+    if "/" in mode:
+        fb["Training Queue"] = ""
+    fb["Training Follow Goal"] = False
+
+    if not _truthy(fb.get("Training Drain All", False)):
+        if remaining_runs is not None:
+            fb["Training Max Runs"] = max(1, int(remaining_runs))
+        if remaining_budget is not None:
+            fb["Training Stamina Budget"] = max(0, int(remaining_budget))
+    return fb, ""
 
 
 def config_follow_goal(config) -> bool:
@@ -335,12 +465,15 @@ def parse_goal_overview(
 
     min_x = float(left_ratio) * width
     min_y = float(top_ratio) * height
+    chrome_needles = {_normalize_text(item) for item in GOAL_CHROME_TEXTS if _normalize_text(item)}
     content_boxes = []
     for box in boxes:
         if not hasattr(box, "x") or not hasattr(box, "y"):
             continue
         cx, cy = _box_center(box)
         if cx >= min_x and cy >= min_y:
+            if _normalize_text(_box_text(box)) in chrome_needles:
+                continue
             content_boxes.append(box)
 
     if not content_boxes:

@@ -91,17 +91,17 @@ class OneDragonDefaultsTest(unittest.TestCase):
 
         with mock.patch.object(BaseTask, "__init__", fake_base_init):
             task = OneDragonTask()
-        # 前 6 个已实机日常步骤排最前、默认开；未实机扩展项收进两个多选组、默认空
+        # 前 7 个已实机/已校准日常步骤排最前、默认开；其余实验性扩展项收进两个多选组、默认空
         self.assertEqual(
             list(task.default_config),
-            ["商城月度采购", "待办事项", "邮箱领取", "城市地产收益", "历练清体力", "侦探行令",
-             "实验性日常项目", "实验性活动项目"],
+            ["商城月度采购", "待办事项", "邮箱领取", "城市地产收益", "城市地产派遣",
+             "历练清体力", "侦探行令", "实验性日常项目", "实验性活动项目"],
         )
         self.assertEqual(task.default_config["实验性日常项目"], [])
         self.assertEqual(task.default_config["实验性活动项目"], [])
         self.assertEqual(
             task.config_type["实验性日常项目"]["options"],
-            ["漫游足迹礼盒", "活动签到", "一键派遣", "阶段计划", "每日发报", "同谋赠礼", "自动悬赏", "补活跃"],
+            ["漫游足迹礼盒", "活动签到", "阶段计划", "每日发报", "同谋赠礼", "自动悬赏", "补活跃"],
         )
         self.assertEqual(
             task.config_type["实验性活动项目"]["options"],
@@ -178,7 +178,7 @@ class OneDragonExtendedFlowTest(unittest.TestCase):
         joined = "；".join(task.logs)
         self.assertIn("漫游足迹礼盒 已领 40", joined)
         self.assertIn("活动签到 已签到", joined)
-        self.assertIn("一键派遣 已派遣", joined)
+        self.assertIn("城市地产派遣 已派遣", joined)
         self.assertIn("阶段计划 已处理 1 张", joined)
         self.assertIn("每日发报 已交付", joined)
         self.assertIn("同谋赠礼 共送出 1 份", joined)
@@ -190,16 +190,18 @@ class OneDragonExtendedFlowTest(unittest.TestCase):
 
     def test_dispatch_and_active_boost_subtask_gates_forced_on(self):
         # 2026-12-27 实机/走读：子任务默认 Run Estate Dispatch / Run Active Boost=False，
-        # 一条龙勾选后旧实现没打开子任务开关 → 步骤直接返回「未启用」假死。
+        # 一条龙勾选后必须显式打开（且一条龙跑派遣时关掉 Dispatch Claim Income 避免重复领普通收益）。
         task = FakeOneDragon({
             "商城月度采购": False, "待办事项": False, "邮箱领取": False,
-            "城市地产收益": False, "历练清体力": False, "侦探行令": False,
-            "实验性日常项目": ["一键派遣", "补活跃"],
+            "城市地产收益": False, "城市地产派遣": True,
+            "历练清体力": False, "侦探行令": False,
+            "实验性日常项目": ["补活跃"],
         })
         seen = {}
 
         def dispatch():
             seen["dispatch"] = task.config.get("Run Estate Dispatch")
+            seen["claim_income"] = task.config.get("Dispatch Claim Income")
             return "暂无地标建筑，跳过"
 
         def boost():
@@ -215,18 +217,20 @@ class OneDragonExtendedFlowTest(unittest.TestCase):
                 mock.patch.object(task, "_run_active_boost", side_effect=boost):
             task.run()
         self.assertIs(seen["dispatch"], True)
+        self.assertIs(seen["claim_income"], False)
         self.assertIs(seen["boost"], True)
         joined = "；".join(task.logs)
-        self.assertIn("一键派遣 暂无地标建筑，跳过", joined)
+        self.assertIn("城市地产派遣 暂无地标建筑，跳过", joined)
         self.assertIn("补活跃 已补活跃", joined)
         # 临时合并视图结束后恢复，不污染宿主配置
         self.assertNotIn("Run Estate Dispatch", task.config)
+        self.assertNotIn("Dispatch Claim Income", task.config)
         self.assertNotIn("Run Active Boost", task.config)
 
     def test_enhanced_training_uses_session_instead_of_legacy_loop(self):
         task = FakeOneDragon({
             "Run Mall Monthly": False, "Run Todo Daily": False, "Claim Mail": False,
-            "Run Estate": False, "Run Detective Pass": False,
+            "Run Estate": False, "Run Estate Dispatch": False, "Run Detective Pass": False,
             "Run Stamina": True, "Training Max Runs": 2, "Training Stamina Budget": 120,
             "Training Category": "日常筹备", "Training Dungeon": "实战锻炼",
         })
@@ -279,8 +283,8 @@ class OneDragonExtendedFlowTest(unittest.TestCase):
 
         task = FakeOneDragon({
             "Run Mall Monthly": False, "Run Todo Daily": False, "Claim Mail": False,
-            "Run Estate": False, "Run Stamina": False, "Run Detective Pass": False,
-            "Run Roam Gifts": True, "Run Sign In": True,
+            "Run Estate": False, "Run Estate Dispatch": False, "Run Stamina": False,
+            "Run Detective Pass": False, "Run Roam Gifts": True, "Run Sign In": True,
         })
         seen_roam_cfg = {}
         seen_signin_cfg = {}

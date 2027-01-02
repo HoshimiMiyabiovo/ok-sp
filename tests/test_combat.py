@@ -44,7 +44,13 @@ from tasks.combat.character import (  # noqa: E402
     SwitchPriority,
 )
 from tasks.combat.hotkeys import DEFAULT_HOTKEYS  # noqa: E402
-from tasks.combat.party_state import slot_is_exhausted  # noqa: E402
+from tasks.combat.party_state import (  # noqa: E402
+    downed_slot_indices,
+    inspect_slot,
+    slot_is_downed,
+    slot_is_exhausted,
+    slot_portrait_is_gray,
+)
 from tasks.combat.execute_prompt import (  # noqa: E402
     EXECUTE_PROMPT_FEATURE,
     execute_prompt_ring_present,
@@ -619,6 +625,63 @@ class SwitchExecutionTest(unittest.TestCase):
         task3 = FakeCombatTask(config={"Switch to Healer before and after Combat": True})
         _, _, healer3 = build_team(task3, current_index=2)
         self.assertFalse(task3.switch_healer())
+
+    def test_perform_switch_refreshes_frame_with_flash_disabled_and_syncs_gauge(self):
+        # 关闭闪光反应时，发送切人键后仍必须抓新帧再调 in_team()，避免拿切人前的旧缓存帧误判；
+        # 同时 switch_next_char 在读取反应釜奇袭槽前也先拉取最新帧。
+        task = FakeCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        main, sub, healer = build_team(task, current_index=0)
+        cached = {"team_index": 0, "gauge": 0.0}
+        pending = {"team_index": 0, "gauge": 0.0}
+        press_count = {"n": 0}
+        seen_after_press: list[int] = []
+        orig_in_team = task.in_team
+
+        def tracked_in_team():
+            res = orig_in_team()
+            if press_count["n"] > 0:
+                seen_after_press.append(res[1])
+            return res
+
+        task.in_team = tracked_in_team
+        task.get_team_state = lambda: (True, cached["team_index"], 3)
+        task.get_switch_gauge = lambda: cached["gauge"]
+
+        def fake_next_frame():
+            task.next_frames += 1
+            cached["team_index"] = pending["team_index"]
+            cached["gauge"] = pending["gauge"]
+            return np.zeros((10, 10, 3), dtype=np.uint8)
+
+        def fake_press_switch(index):
+            press_count["n"] += 1
+            task.events.append(("switch", index))
+            pending["team_index"] = index
+            return True
+
+        task.next_frame = fake_next_frame
+        task.press_switch = fake_press_switch
+
+        # 1) switch_to_char（click_on_retry=False）：旧缓存是 0，发切换键后立即刷新新帧，
+        #    首次 post-press in_team() 就必须直接读到 1 并一次确认退出，不走第二次重试。
+        self.assertTrue(task.switch_to_char(main, sub, click_on_retry=False))
+        self.assertEqual(press_count["n"], 1, "刷新新帧后应一次切人成功，不应重复按切换键")
+        self.assertEqual(seen_after_press, [1], "发键后首次 in_team() 必须读到新帧上的目标下标 1")
+        self.assertEqual(task.clicks, [])
+        self.assertTrue(sub.is_current_char)
+
+        # 2) switch_next_char（click_on_retry=True）：缓存 gauge=0.0 但新帧已满格 1.0 →
+        #    关闭闪光反应时也必须判为 has_intro=True，且切人一次确认退出（仅首轮常规点击 1 次）
+        cached["gauge"] = 0.0
+        pending["gauge"] = 1.0
+        press_count["n"] = 0
+        seen_after_press.clear()
+        self.assertTrue(task.switch_next_char(sub))
+        self.assertEqual(press_count["n"], 1)
+        self.assertEqual(seen_after_press, [2])
+        self.assertEqual(len(task.clicks), 1)
+        self.assertTrue(healer.is_current_char)
+        self.assertTrue(healer.has_intro, "switch_next_char 前应刷新新帧读到最新满格奇袭槽")
 
 
 class BaseCharacterActionTest(unittest.TestCase):
@@ -1806,6 +1869,201 @@ class ExhaustedTargetTest(unittest.TestCase):
         self.assertFalse(slot_is_exhausted(None, boxes[0]))
         self.assertFalse(slot_is_exhausted(frame, None))
 
+    def test_downed_detector_requires_gray_portrait_plus_red_arc(self):
+        # 2026-12-31 使用者口径：头像区域呈灰度 + 外圈饱和红弧 同时成立才是阵亡/力竭
+        boxes = self._slot_boxes()
+        # 2026-12-19 夹具：4 号考狄莱灰度 + 红弧；1 号侦探只有红圈、头像彩色（旧口径误报源）
+        frame = cv2.imread(str(FIXTURE_DIR / "combat_party_exhausted.png"))
+        self.assertIsNotNone(frame)
+        self.assertEqual(
+            [slot_is_exhausted(frame, box) for box in boxes],
+            [True, False, False, True],
+        )
+        self.assertEqual(
+            [slot_is_downed(frame, box) for box in boxes],
+            [False, False, False, True],
+            "1 号侦探只有红色描边、头像仍是彩色，不算阵亡",
+        )
+        self.assertEqual(downed_slot_indices(frame, boxes), [3])
+        gray_state = inspect_slot(frame, boxes[3])
+        self.assertTrue(gray_state.red_arc and gray_state.portrait_gray and gray_state.downed)
+        self.assertLessEqual(gray_state.mean_chroma, 10.0)
+        self.assertGreaterEqual(gray_state.achromatic_frac, 0.60)
+        self.assertEqual(gray_state.arc_box, (64, 23, 24, 59))
+        colored_state = inspect_slot(frame, boxes[0])
+        self.assertTrue(colored_state.red_arc)
+        self.assertFalse(colored_state.portrait_gray)
+        self.assertFalse(colored_state.downed)
+        self.assertGreater(colored_state.mean_chroma, 10.0)
+        self.assertLess(colored_state.achromatic_frac, 0.60)
+
+        # 2026-12-19 同刻处决提示帧：同样 1 号侦探彩色+红弧、4 号考狄莱灰度+红弧
+        prompt_frame = cv2.imread(str(FIXTURE_DIR / "combat_execute_prompt.png"))
+        self.assertIsNotNone(prompt_frame)
+        self.assertEqual(
+            [slot_is_exhausted(prompt_frame, box) for box in boxes],
+            [True, False, False, True],
+        )
+        self.assertEqual(
+            [slot_is_downed(prompt_frame, box) for box in boxes],
+            [False, False, False, True],
+        )
+
+        # 2026-12-31 使用者实机截图：3 号槽位头像灰度 + 右侧红弧（1 号当前位、2/4 号正常）
+        downed_frame = cv2.imread(str(FIXTURE_DIR / "combat_party_downed_1231.png"))
+        self.assertIsNotNone(downed_frame)
+        self.assertEqual(
+            [slot_is_exhausted(downed_frame, box) for box in boxes],
+            [False, False, True, False],
+        )
+        self.assertEqual(
+            [slot_is_downed(downed_frame, box) for box in boxes],
+            [False, False, True, False],
+        )
+        self.assertEqual(downed_slot_indices(downed_frame, boxes), [2])
+        state_3 = inspect_slot(downed_frame, boxes[2])
+        self.assertTrue(state_3.red_arc and state_3.portrait_gray)
+        self.assertLessEqual(state_3.mean_chroma, 10.0)
+        self.assertGreaterEqual(state_3.achromatic_frac, 0.60)
+        for index in (0, 1, 3):
+            self.assertFalse(slot_portrait_is_gray(downed_frame, boxes[index]), index)
+
+    def test_downed_detector_negative_fixtures(self):
+        boxes = self._slot_boxes()
+        for name in (
+            "party_hud.png", "party_hud_cinderella.png", "party_hud_firtho.png",
+            "main_world.png", "main_world_beige_1229.png", "combat_hud.png",
+            "combat_hud_full_ammo.png", "combat_hud_energy_full.png",
+            "combat_hud_energy_partial.png", "daily_training_combat.png",
+            "daily_training_open_prompt.png", "combat_out_of_combat.jpg",
+            "combat_flash_fire_negative_bv1fk_1055.jpg",
+            "combat_flash_fire_negative_n8_10515.jpg", "title_screen.png", "esc_menu.png",
+        ):
+            image = cv2.imread(str(FIXTURE_DIR / name))
+            self.assertIsNotNone(image, name)
+            with self.subTest(fixture=name):
+                self.assertEqual(downed_slot_indices(image, boxes), [])
+                self.assertFalse(any(slot_portrait_is_gray(image, box) for box in boxes))
+
+    def test_downed_detector_synthetic_and_invalid_inputs(self):
+        frame = np.full((1079, 1919, 3), (120, 90, 60), dtype=np.uint8)
+        boxes = [SimpleNamespace(x=x, y=y, width=w, height=h)
+                 for x, y, w, h in PARTY_SLOT_BOXES]
+        for box in boxes:
+            cv2.circle(frame, (box.x + box.width // 2, box.y + box.height // 2), 28,
+                       (40, 80, 160), -1)
+        arc_box = boxes[2]
+        cx = arc_box.x + arc_box.width // 2
+        cy = arc_box.y + arc_box.height // 2
+        cv2.ellipse(frame, (cx, cy), (34, 34), 0, -50, 50, (20, 20, 230), 4)
+        # 彩色头像 + 红弧：只红弧命中，不判阵亡
+        state = inspect_slot(frame, arc_box)
+        self.assertTrue(state.red_arc)
+        self.assertFalse(state.portrait_gray)
+        self.assertFalse(state.downed)
+        self.assertEqual(downed_slot_indices(frame, boxes), [])
+
+        # 同一槽位头像改画成灰度：红弧 + 灰度同时成立才判阵亡
+        cv2.circle(frame, (cx, cy), 28, (128, 128, 128), -1)
+        self.assertTrue(slot_portrait_is_gray(frame, arc_box))
+        self.assertTrue(slot_is_downed(frame, arc_box))
+        self.assertEqual(downed_slot_indices(frame, boxes), [2])
+
+        # 纯黑（如隐私涂黑/无头像）不算灰度头像
+        black = np.zeros((1079, 1919, 3), dtype=np.uint8)
+        cv2.ellipse(black, (cx, cy), (34, 34), 0, -50, 50, (20, 20, 230), 4)
+        black_state = inspect_slot(black, arc_box)
+        self.assertTrue(black_state.red_arc)
+        self.assertFalse(black_state.portrait_gray)
+        self.assertFalse(slot_is_downed(black, arc_box))
+
+        self.assertFalse(slot_is_downed(None, boxes[0]))
+        self.assertFalse(slot_is_downed(frame, None))
+        self.assertFalse(slot_portrait_is_gray(None, boxes[0]))
+        self.assertIsNone(inspect_slot(None, boxes[0]))
+        self.assertEqual(downed_slot_indices(None, boxes), [])
+        self.assertEqual(downed_slot_indices(frame, None), [])
+        self.assertEqual(downed_slot_indices(frame, [None, "bad", boxes[2]]), [2])
+
+    def test_get_downed_slots_reads_frame_and_respects_config(self):
+        task = FakeCombatTask()
+        frame = np.full((1079, 1919, 3), (120, 90, 60), dtype=np.uint8)
+        boxes = [SimpleNamespace(x=x, y=y, width=w, height=h)
+                 for x, y, w, h in PARTY_SLOT_BOXES]
+        for box in boxes:
+            cv2.circle(frame, (box.x + box.width // 2, box.y + box.height // 2), 28,
+                       (40, 80, 160), -1)
+        target = boxes[1]
+        cx = target.x + target.width // 2
+        cy = target.y + target.height // 2
+        cv2.circle(frame, (cx, cy), 28, (128, 128, 128), -1)
+        cv2.ellipse(frame, (cx, cy), (34, 34), 0, -50, 50, (20, 20, 230), 4)
+        task.char_box = lambda index: boxes[index] if 0 <= index < 4 else None
+        task._current_frame = lambda: frame
+        self.assertEqual(task.get_downed_slots(), [1])
+        self.assertTrue(task.is_char_downed(1))
+        self.assertFalse(task.is_char_downed(0))
+        self.assertFalse(task.is_char_downed(9))
+        self.assertFalse(task.is_char_downed(-1))
+        # 真实帧直接传入时不再依赖缓存帧
+        task._current_frame = lambda: None
+        self.assertEqual(task.get_downed_slots(frame), [1])
+        self.assertEqual(task.get_downed_slots(), [])
+        # 关闭读屏 / 无帧一律保守返回空集
+        task._current_frame = lambda: frame
+        task.config["Party Downed Readout"] = False
+        self.assertEqual(task.get_downed_slots(), [])
+        task.config["Party Downed Readout"] = True
+        task._current_frame = lambda: None
+        self.assertEqual(task.get_downed_slots(), [])
+
+    def test_team_state_uses_downed_slots_for_current_index(self):
+        task = FakeCombatTask()
+        frame = np.full((1079, 1919, 3), (120, 90, 60), dtype=np.uint8)
+        boxes = [SimpleNamespace(x=x, y=y, width=w, height=h)
+                 for x, y, w, h in PARTY_SLOT_BOXES]
+        for box in boxes:
+            cv2.circle(frame, (box.x + box.width // 2, box.y + box.height // 2), 28,
+                       (40, 80, 160), -1)
+        target = boxes[2]
+        cx = target.x + target.width // 2
+        cy = target.y + target.height // 2
+        cv2.circle(frame, (cx, cy), 28, (128, 128, 128), -1)
+        cv2.ellipse(frame, (cx, cy), (34, 34), 0, -50, 50, (20, 20, 230), 4)
+        task.char_box = lambda index: boxes[index] if 0 <= index < 4 else None
+        task._current_frame = lambda: frame
+        task._slot_char_memory = ["char_a", "char_b", "char_c", "char_d"]
+        # 2 号/4 号角标可见；1 号当前位无角标；3 号阵亡无角标（被红弧遮挡/隐藏）
+        badge_boxes = (boxes[1], boxes[3])
+        task._slot_badge_visible = lambda box: box in badge_boxes
+        in_team, current_index, count = BaseCombatTask.get_team_state(task)
+        self.assertTrue(in_team)
+        self.assertEqual(current_index, 0)
+        self.assertEqual(count, 4)
+        self.assertEqual(task.get_downed_slots(), [2])
+
+        # 1 号阵亡（无角标）+ 4 号当前位（无角标）：不排除阵亡槽位会落到 1 号（错误）
+        task.get_downed_slots = lambda frame=None: [1]
+        task._slot_badge_visible = lambda box: box in (boxes[0], boxes[2])
+        in_team2, current_index2, count2 = BaseCombatTask.get_team_state(task)
+        self.assertTrue(in_team2)
+        self.assertEqual(current_index2, 3)
+        self.assertEqual(count2, 4)
+
+    def test_switch_selection_skips_downed_targets(self):
+        task = FakeCombatTask()
+        main, sub, healer, extra = build_team(
+            task, classes=(CharA, CharB, CharC, CharD), current_index=0
+        )
+        task.get_downed_slots = lambda frame=None: [1]
+        self.assertIs(task._choose_switch_target(main, has_intro=False), healer)
+        self.assertFalse(task.switch_to_char(main, sub))
+        self.assertTrue(task.has_log("warning", "阵亡/力竭"))
+        self.assertIsNone(task.find_char(CharB, exclude=main))
+        # 主 C + 副主 C 都在队时，阵亡的主 C 不能被当作处决让位目标
+        task.get_downed_slots = lambda frame=None: [0]
+        self.assertIs(task.get_execute_handoff_target(sub), extra)
+
     def test_switch_selection_skips_blocked_targets(self):
         task = FakeCombatTask()
         main, sub, healer, extra = build_team(
@@ -2017,6 +2275,44 @@ class QuickswapPrimitiveTest(unittest.TestCase):
         self.assertFalse(returned2)
         self.assertFalse(sub2.is_current_char)
         self.assertTrue(main2.is_current_char)
+        self.assertEqual(task2._next_switch_allowed_at, 0.0, "微切回切失败不应触发全局切人退避")
+        self.assertNotIn(sub2.index, task2._switch_target_block_until, "微切回切失败不应把原角色屏蔽 8s")
+
+    def test_heavy_attack_and_switch_post_switch_hold_skips_stale_execute_handoff(self):
+        # 切人已成功切换到 healer 后，在 hold_after_switch（0.04s）等待松开左键期间，
+        # 即使场上出现处决提示也不得拿着已下场的 sub 再次触发 ExecuteHandoffException 让位切人。
+        task = FakeCombatTask(config={"React to Flash": False, "React to Flash Audio": False})
+        main, sub, healer = build_team(task, current_index=1)
+        task.action_state = {"execute": False}
+
+        class _HoldSwitchSub(CharB):
+            def do_perform(self):
+                self.heavy_attack_and_switch(
+                    hold_before_switch=0.01,
+                    hold_after_switch=0.04,
+                    target=healer,
+                )
+
+        sub_hold = _HoldSwitchSub(task, 1, char_name="char_1", char_type=CharType.SUB_DPS)
+        sub_hold.is_current_char = True
+        task.chars[1] = sub_hold
+
+        orig_press_switch = task.press_switch
+
+        def press_and_show_execute(index):
+            ok = orig_press_switch(index)
+            if ok and index == healer.index:
+                task.action_state["execute"] = True
+                task._last_execute_handoff_poll = 0.0
+            return ok
+
+        task.press_switch = press_and_show_execute
+        sub_hold.perform()
+        self.assertTrue(healer.is_current_char, "应停留在目标 healer 位，不得被已下场旧角色误让位抢切")
+        self.assertFalse(main.is_current_char)
+        self.assertEqual([e for e in task.events if isinstance(e, tuple)], [("switch", healer.index)])
+        self.assertEqual(task.events, ["mouse_down", ("switch", healer.index), "mouse_up"])
+        self.assertIsNone(task._performing_char)
 
 
 class HudStateAndInterruptTest(unittest.TestCase):

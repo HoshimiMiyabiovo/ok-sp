@@ -213,6 +213,7 @@ class MailClaimMixin:
     """
 
     def _claim_mail_rewards(self):
+        self._mail_claim_outcome = ""
         self._open_esc_menu()
         self._open_mail_page()
         self._claim_all_mails()
@@ -373,6 +374,7 @@ class MailClaimMixin:
         # 连续两帧稳定灰置 = 已领完：不点击、不写 ActionJournal（严格回执模式也不再误报 mail_claim_unconfirmed）。
         state, box, detail = self._observe_mail_button_state()
         if state == MAIL_BUTTON_STATE_GRAY:
+            self._mail_claim_outcome = "gray"
             self.log_info(
                 "邮件「%s」按钮灰置（已领完，两帧稳定）：不点击、不写账本，按幂等口径跳过" % CLAIM_ALL_TEXT)
             return
@@ -404,6 +406,7 @@ class MailClaimMixin:
             raise
         result = self._wait_claim_result()
         if result:
+            self._mail_claim_outcome = "claimed"
             self.log_info(f"「{CLAIM_ALL_TEXT}」已点，领取结果标记：{result}")
             self._confirm_claim(token, f"点击后识别到领取结果标记：{result}")
         elif self._cfg_bool("Require Claim Confirmation", False):
@@ -417,6 +420,7 @@ class MailClaimMixin:
                 f"（{'/'.join(CLAIM_NOTICE_TEXTS)}）或「{CLAIM_REWARD_TEXT}」奖励浮层；"
                 "按现场截图补对应文案，或关掉 Require Claim Confirmation", "mail_claim_unconfirmed")
         else:
+            self._mail_claim_outcome = "claimed"
             self.log_info(
                 f"「{CLAIM_ALL_TEXT}」已点，但没有识别到确认框/结果提示（「{CLAIM_REWARD_TEXT}」"
                 "浮层也没有）：按默认口径继续；要强校验请打开 Require Claim Confirmation")

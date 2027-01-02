@@ -81,6 +81,9 @@ class BaseChar:
     # 只有普通冷却技能（E）允许在 HUD 明确显示仍可用时补按；Q 常是开关型终结技
     # （灰姑娘一段 Q 进淬火 / 二段 Q 退淬火），读屏滞后时补按会提前退淬火或空开大。
     AUTO_REPRESS_ACTIONS = frozenset({"skill"})
+    # E 技能默认通过 HUD 图标暗化进入冷却来确认释放；无 CD/多段消耗型技能（如侦探短 E）
+    # 在子类覆写为 False，避免 E 图标常亮被误判成被吞而连按爆弹。
+    SKILL_HUD_CD_CONFIRM = True
 
     def __init__(
         self,
@@ -440,7 +443,19 @@ class BaseChar:
                 )
             if switched:
                 if hold_after_switch > 0:
-                    self.sleep(hold_after_switch)
+                    # 已切到新角色后到松开左键前的极短保持窗口：清空 _performing_char，
+                    # 防止旧角色在已下场状态下被 combat_sleep 内的 check_execute_handoff 误判让位。
+                    has_state = hasattr(self.task, "_performing_char")
+                    prev_performing = getattr(self.task, "_performing_char", None)
+                    if has_state:
+                        self.task._performing_char = None
+                    try:
+                        self.sleep(hold_after_switch)
+                    finally:
+                        if has_state and not self.is_current_char:
+                            self.task._performing_char = None
+                        elif has_state:
+                            self.task._performing_char = prev_performing
             elif fallback_hold > 0:
                 self._sleep_abortable(fallback_hold)
         finally:
@@ -544,12 +559,22 @@ class BaseChar:
                 return None
         return None
 
+    def _capture_action_baseline(self, action: str, frame=None):
+        """发键前可选基线采集（如无 CD 消耗型技能采集弹药数）；默认返回 None。"""
+        return None
+
+    def _action_confirmed_without_cd(self, action: str, baseline, frame=None) -> bool | None:
+        """非 HUD CD 判定的自定义释放确认；返回 True 表示已确认生效，None 走默认判定。"""
+        return None
+
     def _press_action(
         self,
         action: str,
         time_out: float,
         *,
         expected_states: tuple[str, ...] | None = None,
+        allow_repress: bool | None = None,
+        confirm_hud: bool | None = None,
     ) -> bool:
         """按下动作键并确认它进入不可用/状态跃迁（先验后按、发键后只认新帧）。
 
@@ -557,7 +582,9 @@ class BaseChar:
           （initial_ult_state），不拿上一帧旧画面做决定；
         - 后验只认新帧：发键后每轮先取新帧，再调 hud_action_confirmed_used，避免确认时读到
           发键前的缓存帧；出手前先等待闪避/化解后摇保护窗（不计入 time_out 预算）；
-        - skill：HUD 明确显示仍就绪（疑似被吞）时按 CONFIRM_PRESS_INTERVAL（0.1s）自动补按；
+        - skill：默认在 HUD 明确显示仍就绪（疑似被吞）时按 CONFIRM_PRESS_INTERVAL（0.1s）
+          自动补按；传入 allow_repress=False 或子类设 SKILL_HUD_CD_CONFIRM=False 时最多只按一次
+          且不拿「E 图标未暗化」否定无 CD/消耗型技能（如侦探短 E、灰姑娘微切短 E）；
         - ultimate：Q 常是开关型（灰姑娘一段 Q 进淬火 / 二段 Q 退淬火），读屏滞后时补按会
           提前退淬火或空开大，因此每次调用最多发一次键，之后只凭新帧轮询状态跃迁；
           超时仍未确认返回 False（不盲补），由下一次先验后按的调用重新决策；
@@ -568,14 +595,14 @@ class BaseChar:
         """
         name = str(action or "").strip().lower()
         # 先验：刷新一帧再判可用性与发键前状态（读屏滞后时旧缓存会误判可用/状态）
-        self._refresh_hud_frame()
+        before_frame = self._refresh_hud_frame()
         if not self.action_available(action):
             return False
         initial_ult_state = None
         if name in ("skill", "ultimate"):
             if self._wait_flash_recovery() > 0:
                 # 后摇保护窗等待可能持续零点几秒：结束前再刷一次新帧，确保发键前状态不是旧画面
-                self._refresh_hud_frame()
+                before_frame = self._refresh_hud_frame()
         if name == "ultimate":
             ult_getter = getattr(self.task, "get_hud_ultimate_state", None)
             if callable(ult_getter):
@@ -590,14 +617,22 @@ class BaseChar:
         if time_out <= 0:
             self.send_action_key(action)
             return True
+        baseline = self._capture_action_baseline(name, before_frame)
         confirm_fn = getattr(self.task, "hud_action_confirmed_used", None)
-        allow_repress = name in self.AUTO_REPRESS_ACTIONS
+        allow_repress_eff = (
+            (name in self.AUTO_REPRESS_ACTIONS) if allow_repress is None else bool(allow_repress)
+        )
+        confirm_hud_eff = (
+            (name != "skill" or bool(self.SKILL_HUD_CD_CONFIRM))
+            if confirm_hud is None
+            else bool(confirm_hud)
+        )
         start = time.time()
         last_press = 0.0
         pressed = False
         while time.time() - start < time_out:
             now = time.time()
-            if not pressed or (allow_repress and now - last_press >= self.CONFIRM_PRESS_INTERVAL):
+            if not pressed or (allow_repress_eff and now - last_press >= self.CONFIRM_PRESS_INTERVAL):
                 self.send_action_key(action)
                 last_press = now
                 pressed = True
@@ -606,8 +641,10 @@ class BaseChar:
             poll_flash = getattr(self.task, "poll_flash", None)
             if callable(poll_flash):
                 poll_flash(frame)
+            if self._action_confirmed_without_cd(name, baseline, frame) is True:
+                return True
             confirmed = None
-            if name in ("skill", "ultimate") and callable(confirm_fn):
+            if confirm_hud_eff and name in ("skill", "ultimate") and callable(confirm_fn):
                 confirmed = confirm_fn(name, initial_ult_state, frame)
             if confirmed is True:
                 return True
@@ -618,9 +655,20 @@ class BaseChar:
             self.logger.warning(f"{self} {action} 按下后仍显示可用（{time_out:.1f}s 超时）")
         return False
 
-    def click_skill(self, time_out: float = 1.5) -> bool:
+    def click_skill(
+        self,
+        time_out: float = 1.5,
+        *,
+        allow_repress: bool | None = None,
+        confirm_hud: bool | None = None,
+    ) -> bool:
         """释放技能并确认生效（默认对应 ok-ww 的 click_resonance）。"""
-        return self._press_action("skill", time_out)
+        return self._press_action(
+            "skill",
+            time_out,
+            allow_repress=allow_repress,
+            confirm_hud=confirm_hud,
+        )
 
     def hold_skill(self, duration: float = 1.0, require_available: bool = True) -> bool:
         """长按 E 战技 duration 秒（部分角色长按 E 为蓄力/第二形态）。
@@ -709,12 +757,17 @@ class BaseChar:
             return finder(target, exclude=self, require_switchable=require_switchable)
         return None
 
+    QUICKSWAP_RETURN_TIMEOUT = 1.5
+
     def quickswap_assist(self) -> bool:
-        """被队友微切入场时执行的脱手速切动作（默认短按 E，子类可覆写）。"""
+        """被队友微切入场时执行的脱手速切动作（默认短按 E，子类可覆写）。
+
+        微切窗口禁止 0.1s 间隔补按 E（防止短 E 起手动画未暗化时连续双按），也不阻塞等 HUD 暗化。
+        """
         self.check_combat()
         self.try_execute()
         if self.skill_available():
-            return self.click_skill(time_out=0.35)
+            return self.click_skill(time_out=0.35, allow_repress=False, confirm_hud=False)
         return False
 
     def quickswap_cast_and_return(
@@ -723,15 +776,23 @@ class BaseChar:
         action=None,
         *,
         post_cast_sleep: float = 0.0,
+        return_time_out: float | None = None,
     ) -> bool:
         """微切合轴：切到协同队友执行脱手技能后立刻切回自身（如考狄莱 A4 起跳 → 灰姑娘短 E → 回考狄莱）。
 
+        - 先检查队友是否处于切人冷却（``_target_has_switch_cd``），避免切给刚下场还在冷却的队友；
+        - 回切阶段受 ``return_time_out``（默认 ``min(task.switch_time_out, 1.5)``）限制以适配游戏内
+          短暂切人冷却，且回切失败时传 ``backoff_on_fail=False``：不触发全局 2s 切人退避、不把自身
+          屏蔽 8s，直接让留在场上的队友平滑接管后续输出；
         返回 True 表示完整执行并成功切回自身；
         返回 False 时，调用方需检查 ``self.is_current_char``：
-        - 仍为 True：切向队友失败，本角色仍在场可继续后续动作；
+        - 仍为 True：切向队友失败或队友仍在冷却，本角色仍在场可继续后续动作；
         - 已为 False：已停留在队友位（切回失败），调用方应立刻结束当前轴让队友接管。
         """
         if partner is None or partner is self:
+            return False
+        cd_checker = getattr(self.task, "_target_has_switch_cd", None)
+        if callable(cd_checker) and cd_checker(partner):
             return False
         if not self.switch_to_char(partner):
             return False
@@ -739,6 +800,7 @@ class BaseChar:
         prev_performing = getattr(self.task, "_performing_char", None)
         if has_state:
             self.task._performing_char = partner
+        returned = False
         try:
             if callable(action):
                 action(partner)
@@ -746,10 +808,22 @@ class BaseChar:
                 partner.quickswap_assist()
             if post_cast_sleep > 0:
                 partner.sleep(post_cast_sleep)
-            returned = partner.switch_to_char(self)
+            task_timeout = float(getattr(self.task, "switch_time_out", self.QUICKSWAP_RETURN_TIMEOUT))
+            cap = self.QUICKSWAP_RETURN_TIMEOUT if return_time_out is None else float(return_time_out)
+            eff_timeout = min(task_timeout, cap)
+            returned = partner.switch_to_char(
+                self,
+                time_out=eff_timeout,
+                backoff_on_fail=False,
+            )
         finally:
             if has_state:
-                self.task._performing_char = self if self.is_current_char else prev_performing
+                if self.is_current_char:
+                    self.task._performing_char = prev_performing
+                elif partner.is_current_char:
+                    self.task._performing_char = partner
+                else:
+                    self.task._performing_char = None
         return bool(returned)
 
     def switch_next_char(self, post_action=None, free_intro: bool = False,
@@ -766,7 +840,8 @@ class BaseChar:
         )
 
     def switch_to_char(self, target: "BaseChar | None", *, free_intro: bool = False,
-                       post_action=None, click_on_retry: bool = True) -> bool:
+                       post_action=None, click_on_retry: bool = True,
+                       time_out: float | None = None, backoff_on_fail: bool = True) -> bool:
         """强制切到指定队友（跳过投票；用于微切合轴与蓄力切人）。"""
         if target is None or target is self:
             return False
@@ -779,6 +854,8 @@ class BaseChar:
                 free_intro=free_intro,
                 post_action=post_action,
                 click_on_retry=click_on_retry,
+                time_out=time_out,
+                backoff_on_fail=backoff_on_fail,
             )
         )
 

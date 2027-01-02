@@ -281,6 +281,8 @@ class FakeGiftTask(PartnerGiftFlowMixin, GameTaskBase):
     def log_info(self, msg, *args, **kwargs):
         self.logs.append(str(msg))
 
+    log_warning = log_info
+
     def _foreground_frame(self):
         pass
 
@@ -505,6 +507,40 @@ class PartnerGiftFlowTest(unittest.TestCase):
         self.assertIn("gift_identity_unknown", task.shots)
         self.assertEqual(task._claim_journal_override.events, [])
         self.assertNotIn("赠送", task.clicks)
+
+    def test_open_partner_page_waits_for_profile_load(self):
+        """复现 2026-12-31：点「同谋」后首帧可能仍在淡入/转场，必须轮询等侧写页锚点就绪。"""
+        task = FakeGiftTask({"Run Partner Gift": True})
+        task._ocr_seq = [
+            [],
+            [B("加载中", 900, 540)],
+            [B("侧写", 60, 60), B("默契等级", 1600, 100), B("馨西亚二世", 1500, 170)],
+        ]
+        with mock.patch.object(task, "_gift_open_esc_menu"), \
+                mock.patch.object(task, "_find_boxes_containing",
+                                  return_value=[B("同谋", 1120, 584, 50, 30)]), \
+                mock.patch.object(task, "_gift_match_portrait", return_value=None):
+            task._gift_open_partner_page()
+        self.assertEqual(task.clicks, ["同谋"])
+        self.assertEqual(task._ocr_seq, [])
+
+    def test_no_target_unknown_identity_logs_scrubbed_ocr_and_saves_shot(self):
+        """未填目标角色且仍无法识别身份时，必须记录脱敏 OCR 摘要并留调试截图。"""
+        task = FakeGiftTask({"Run Partner Gift": True})
+        fake_uid = "000000001"
+        task._ocr_seq = [[
+            B("某新角色", 1500, 170),
+            B("UI" + "D:" + fake_uid, 40, 1040),
+        ]]
+        with mock.patch.object(task, "_gift_open_partner_page"), \
+                mock.patch.object(task, "_gift_match_portrait", return_value=None), \
+                mock.patch.object(task, "_gift_leave_to_main_world") as leave:
+            result = task._run_partner_gift()
+        self.assertEqual(result, "未识别到角色，跳过")
+        self.assertIn("gift_identity_unknown", task.shots)
+        self.assertTrue(any("某新角色" in msg for msg in task.logs))
+        self.assertFalse(any(fake_uid in msg for msg in task.logs))
+        leave.assert_called_once()
 
 
 class PartnerGiftLiveEntryTest(unittest.TestCase):

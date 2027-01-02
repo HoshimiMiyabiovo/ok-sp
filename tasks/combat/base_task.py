@@ -86,6 +86,7 @@ from tasks.combat.switch_gauge import (
     CauldronGaugeState,
     inspect_switch_gauge as _inspect_switch_gauge,
 )
+from tasks.combat.party_state import downed_slot_indices as _downed_slot_indices
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,7 @@ DEFAULT_COMBAT_CONFIG = {
     "Quickswap Mode": True,
     "HUD Skill Readout": True,
     "Switch Gauge Readout": True,
+    "Party Downed Readout": True,
     "Switch to Healer before and after Combat": False,
     "Switch Retry Cooldown": 2.0,
     "Assumed Actions": DEFAULT_ASSUMED_ACTIONS,
@@ -233,6 +235,8 @@ OPENING_TEAM_SEQUENCES: dict[frozenset[str], tuple[str, ...]] = {
 # 切人超时后先屏蔽该目标一段时间（避免每轮只盯着同一个切不进去的角色反复按切换键）。
 # 2026-12-21 使用者拍板：去掉力竭判定（红弧跳过目标 / 「角色已经力竭」提示延长屏蔽），
 # 切人失败一律只按本超时屏蔽，不再区分是否力竭。
+# 2026-12-31 使用者新口径：阵亡/力竭判据改为「头像灰度（低饱和度）+ 外圈红弧」同时成立
+# （tasks/combat/party_state.py::slot_is_downed），重新用于当前位消歧与切人跳过；切人失败屏蔽仍按本超时。
 SWITCH_TARGET_FAILURE_BLOCK_SECONDS = 8.0
 
 
@@ -586,7 +590,8 @@ class BaseCombatTask(GameTaskBase):
         - count = 最远已知槽位 + 1（四个头像都在时 4；main_world.png 只有 3 个头像时 3）；
         - current_index：各槽位优先读自己的数字角标模板（party_slot_badge_1..4），取「未检测到
           角标」的槽位；2026-12-19 实机当前位可以在左侧 2 号位（无角标）。
-          2026-12-21 起不再做力竭（红弧）判定，不再按力竭跳过槽位；
+          2026-12-31 起按「头像灰度 + 外圈红弧」识别阵亡/力竭槽位（get_downed_slots）：阵亡槽位
+          没有数字角标，不能当「当前位」候选（旧逻辑只看无角标会把阵亡槽位误判成当前操作角色）；
         - 头像模板缺失/未注册时保守返回 False（不进入 load_chars，不发任何输入）。
         """
         # 注册表里可能先注册角色、后补模板（模板未导出前不在 FeatureSet 里）；FeatureSet 对缺失特征会抛
@@ -627,7 +632,16 @@ class BaseCombatTask(GameTaskBase):
                 badge_hit[index] = self._slot_badge_visible_for(index, slot_boxes[index])
         # 当前位：优先取没有数字键角标的槽位；若多槽位均低于阈值（或均命中），按角标匹配置信度
         # 最低者判为当前位（录像实测在场槽位稳定最低，消除原 candidates[0] 永远偏置 0 号位的问题）。
-        candidates = [i for i in active_slots if not badge_hit.get(i, False)]
+        # 2026-12-31：阵亡/力竭槽位（头像灰度 + 红弧）同样没有数字角标，先排除再选当前位，
+        # 否则「当前位 + 阵亡槽位」两个无角标候选会按置信度随机决胜（2026-12-31 实机截图：
+        # 1 号当前位 + 3 号阵亡槽位，3 号无角标）。
+        downed_slots = set(self.get_downed_slots())
+        candidates = [
+            i for i in active_slots
+            if not badge_hit.get(i, False) and i not in downed_slots
+        ]
+        if not candidates:
+            candidates = [i for i in active_slots if i not in downed_slots]
         if not candidates:
             candidates = active_slots
         if len(candidates) == 1:
@@ -756,6 +770,35 @@ class BaseCombatTask(GameTaskBase):
                 reference_width, reference_height, x, y, x + w, y + h
             )
         return None
+
+    def party_downed_readout_enabled(self) -> bool:
+        """是否启用队伍轮盘阵亡读屏（头像灰度 + 外圈红弧）；默认开，关闭/无帧一律返回空集。"""
+        return self._cfg_bool("Party Downed Readout", True)
+
+    def get_downed_slots(self, frame=None) -> list[int]:
+        """读当前帧队伍轮盘，返回判为阵亡/力竭（头像灰度 + 外圈红弧）的槽位下标列表。
+
+        判据见 tasks/combat/party_state.py::slot_is_downed：只认「头像内盘低色度（呈灰度）
+        且槽位框右半有饱和红色竖弧」同时成立的槽位；无帧/读屏关闭/读屏异常返回 []（保守不跳过）。
+        """
+        if not self.party_downed_readout_enabled():
+            return []
+        if frame is None:
+            frame = self._current_frame()
+        if frame is None:
+            return []
+        boxes = [self.char_box(index) for index in range(TEAM_SIZE)]
+        try:
+            return _downed_slot_indices(frame, boxes)
+        except Exception as exc:  # noqa: BLE001 - 单帧读屏异常不能打断战斗
+            self._log_debug(f"队伍阵亡读屏失败（忽略）: {exc}")
+            return []
+
+    def is_char_downed(self, index: int, frame=None) -> bool:
+        """指定槽位角色是否判为阵亡/力竭（头像灰度 + 外圈红弧）；非法 index 返回 False。"""
+        if not isinstance(index, int) or index < 0 or index >= TEAM_SIZE:
+            return False
+        return index in self.get_downed_slots(frame)
 
     def switch_gauge_readout_enabled(self) -> bool:
         """是否启用反应釜「奇袭就绪」切换槽读屏；默认开，关闭/无帧时回退 0.0。"""
@@ -980,6 +1023,7 @@ class BaseCombatTask(GameTaskBase):
         """按角色类、类名或模板规范名（如 'char_cinderella'）在当前队伍中查找协同队友。"""
         if require_switchable and self._switch_backoff_active():
             return None
+        downed_slots = set(self.get_downed_slots()) if require_switchable else set()
         for char in getattr(self, "chars", []):
             if char is None or char is exclude:
                 continue
@@ -993,6 +1037,8 @@ class BaseCombatTask(GameTaskBase):
             if not matched:
                 continue
             if require_switchable:
+                if char.index in downed_slots:
+                    continue
                 if self._switch_target_blocked(char):
                     continue
                 if char.get_switch_priority(current_char=exclude, has_intro=False) <= SwitchPriority.NO:
@@ -1452,11 +1498,14 @@ class BaseCombatTask(GameTaskBase):
         """非主 C 在场时返回可立刻接手处决的已知主 C；当前已是主 C 或无可用主 C 时返回 None。"""
         if current_char is None or current_char.is_main_dps or self._switch_backoff_active():
             return None
+        downed_slots = set(self.get_downed_slots())
         candidates = []
         for char in self.chars:
             if char is None or char is current_char or not char.is_main_dps:
                 continue
             if char.char_name is None:
+                continue
+            if char.index in downed_slots:
                 continue
             if self._switch_target_blocked(char):
                 continue
@@ -1831,6 +1880,7 @@ class BaseCombatTask(GameTaskBase):
             opener is None
             or opener is current
             or self._switch_target_blocked(opener)
+            or self.is_char_downed(opener.index)
             or opener.healer_full_gauge_switch_locked()
             or opener.get_switch_priority(current_char=current, has_intro=False) <= SwitchPriority.NO
         ):
@@ -1843,8 +1893,12 @@ class BaseCombatTask(GameTaskBase):
     def _choose_switch_target(self, current_char: BaseChar, has_intro: bool,
                               target_low_con: bool = False) -> BaseChar | None:
         candidates = []
+        downed_slots = set(self.get_downed_slots())
         for char in self.chars:
             if char is None or char == current_char:
+                continue
+            if char.index in downed_slots:
+                self._log_debug(f"switch skip downed target index={char.index} name={char}")
                 continue
             if self._switch_target_blocked(char):
                 self._log_debug(f"switch skip blocked target index={char.index} name={char}")
@@ -1920,6 +1974,24 @@ class BaseCombatTask(GameTaskBase):
     def _switch_backoff_active(self) -> bool:
         return time.time() < getattr(self, "_next_switch_allowed_at", 0.0)
 
+    def _refresh_switch_frame(self):
+        """抓最新一帧供切人状态/奇袭判定使用；开启闪光反应时顺带检测红黄闪光。"""
+        next_frame = getattr(self, "next_frame", None)
+        frame = None
+        if callable(next_frame):
+            try:
+                frame = next_frame()
+            except TaskDisabledException:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._log_debug(f"切人取新帧失败（忽略）: {exc}")
+                frame = None
+        if frame is not None and self._flash_polling_enabled():
+            self.poll_flash(frame)
+        elif frame is None and self._flash_audio_monitor is not None and self.flash_audio_enabled():
+            self.poll_flash_audio()
+        return frame
+
     def switch_next_char(self, current_char: BaseChar, post_action=None, free_intro: bool = False,
                          target_low_con: bool = False, click_on_retry: bool = True) -> bool:
         """切到当前最优角色：读满槽/入场 → 投票 → 发切换键 → 确认头像栏当前下标变化。
@@ -1933,12 +2005,14 @@ class BaseCombatTask(GameTaskBase):
                 current_char.continues_normal_attack(0.2)
             return False
         has_intro = bool(free_intro)
+        if not has_intro and self.switch_gauge_readout_enabled():
+            self._refresh_switch_frame()
         gauge = 1.0 if has_intro else self.get_switch_gauge()
         if not has_intro:
             current_char.current_gauge = gauge
             if self.GAUGE_RECHECK < gauge < GAUGE_FULL_EPSILON:
                 self.sleep(0.05)
-                self.next_frame()
+                self._refresh_switch_frame()
                 gauge = self.get_switch_gauge()
                 current_char.current_gauge = gauge
             has_intro = gauge >= GAUGE_FULL_EPSILON
@@ -1963,9 +2037,16 @@ class BaseCombatTask(GameTaskBase):
 
     def switch_to_char(self, current_char: BaseChar, target: BaseChar | None,
                        free_intro: bool = False, post_action=None,
-                       click_on_retry: bool = True) -> bool:
+                       click_on_retry: bool = True,
+                       time_out: float | None = None,
+                       backoff_on_fail: bool = True) -> bool:
         """强制切到指定角色（跳过投票）。"""
         if target is None or target == current_char or self._switch_backoff_active():
+            return False
+        if not free_intro and self.switch_gauge_readout_enabled():
+            self._refresh_switch_frame()
+        if self.is_char_downed(target.index):
+            self._log_warning(f"目标 {target} 判为阵亡/力竭（头像灰度 + 红弧），不切人")
             return False
         gauge = 1.0 if free_intro else self.get_switch_gauge()
         current_char.current_gauge = gauge
@@ -1976,6 +2057,8 @@ class BaseCombatTask(GameTaskBase):
             has_intro,
             post_action=post_action,
             click_on_retry=click_on_retry,
+            time_out=time_out,
+            backoff_on_fail=backoff_on_fail,
         )
 
     def _backoff_switch(self, message: str, switch_to: BaseChar | None = None) -> bool:
@@ -1997,7 +2080,9 @@ class BaseCombatTask(GameTaskBase):
 
     def _perform_switch(self, current_char: BaseChar, switch_to: BaseChar, has_intro: bool,
                         target_low_con: bool = False, post_action=None,
-                        click_on_retry: bool = True) -> bool:
+                        click_on_retry: bool = True,
+                        time_out: float | None = None,
+                        backoff_on_fail: bool = True) -> bool:
         prev_switching = getattr(self, "_switching_char", False)
         self._switching_char = True
         try:
@@ -2008,26 +2093,42 @@ class BaseCombatTask(GameTaskBase):
                 target_low_con=target_low_con,
                 post_action=post_action,
                 click_on_retry=click_on_retry,
+                time_out=time_out,
+                backoff_on_fail=backoff_on_fail,
             )
         finally:
             self._switching_char = prev_switching
 
     def _perform_switch_body(self, current_char: BaseChar, switch_to: BaseChar, has_intro: bool,
                              target_low_con: bool = False, post_action=None,
-                             click_on_retry: bool = True) -> bool:
+                             click_on_retry: bool = True,
+                             time_out: float | None = None,
+                             backoff_on_fail: bool = True) -> bool:
         self._apply_intro_flags(current_char, switch_to, has_intro)
+        switch_timeout = self.switch_time_out if time_out is None else max(0.01, float(time_out))
+        team_lost_timeout = (
+            min(self.switch_char_time_out, switch_timeout)
+            if time_out is not None
+            else self.switch_char_time_out
+        )
         start = time.time()
         last_click = 0.0
         while True:
             now = time.time()
-            if now - start > self.switch_time_out:
+            if now - start > switch_timeout:
+                if not backoff_on_fail:
+                    self._log_info(
+                        f"回切 {switch_to} 超时（{now - start:.2f}s，可能仍在切人冷却中），"
+                        f"放弃回切并交由 {current_char} 继续输出"
+                    )
+                    return False
                 return self._backoff_switch(
                     f"切换角色超时: {current_char} -> {switch_to} ({now - start:.2f}s)，"
                     "保持当前角色继续输出",
                     switch_to=switch_to,
                 )
-            # 切人确认循环里 in_team()/头像模板匹配会占掉几十毫秒，先取新帧做一次闪光检测
-            self.poll_flash()
+            # 无论是否开启闪光反应，每轮判读前都先拉取新帧（开启时顺带检测红黄闪光）
+            frame = self._refresh_switch_frame()
             in_team, current_index, _ = self.in_team()
             already_switched = bool(in_team) and current_index == switch_to.index
             if not already_switched:
@@ -2035,7 +2136,7 @@ class BaseCombatTask(GameTaskBase):
             if in_team and current_index == current_char.index:
                 if not has_intro and self.is_switch_gauge_full():
                     self.sleep(0.02)
-                    self.next_frame()
+                    self._refresh_switch_frame()
                     if self.is_switch_gauge_full():
                         has_intro = True
                         switch_to = self._choose_switch_target(
@@ -2061,22 +2162,29 @@ class BaseCombatTask(GameTaskBase):
                 else:
                     self._log_debug("switch not detected (hold-mouse quickswap), send switch key only")
                     self.combat_sleep(0.01)
+                # 关闭闪光反应时 combat_sleep 不会抓新帧：发切换键后显式刷新一次再读 in_team()，
+                # 避免用切人前的旧缓存帧误判未切出而多发一遍切换键与重试点击
+                frame = self._refresh_switch_frame()
                 in_team, current_index, _ = self.in_team()
             if not in_team:
-                if time.time() - start > self.switch_char_time_out:
+                if time.time() - start > team_lost_timeout:
+                    if not backoff_on_fail:
+                        self._log_info(
+                            f"回切 {switch_to} 时 {team_lost_timeout:.1f}s 未识别到队伍，"
+                            f"放弃回切并交由 {current_char} 继续输出"
+                        )
+                        return False
                     return self._backoff_switch(
                         f"切换角色时 {self.switch_char_time_out:.1f}s 未识别到队伍: "
                         f"{current_char} -> {switch_to}，放弃本次切人并保持当前角色",
                         switch_to=switch_to,
                     )
-                frame = self.next_frame()
-                if frame is not None:
-                    self.poll_flash(frame)
+                if frame is None:
+                    self.sleep(0.005)
                 continue
             if current_index != switch_to.index:
-                frame = self.next_frame()
-                if frame is not None:
-                    self.poll_flash(frame)
+                if frame is None:
+                    self.sleep(0.005)
                 continue
             # 确认切换成功：更新双方状态
             self.in_ultimate = False
@@ -2111,10 +2219,12 @@ class BaseCombatTask(GameTaskBase):
         current = self.get_current_char(raise_exception=False)
         if current is None or current.is_healer:
             return False
+        downed_slots = set(self.get_downed_slots())
         for char in self.chars:
             if (
                 char is not None
                 and char is not current
+                and char.index not in downed_slots
                 and char.is_healer
                 and char.get_switch_priority(current_char=current, has_intro=False) > SwitchPriority.NO
             ):

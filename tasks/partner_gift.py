@@ -39,6 +39,7 @@ from tasks import partner_gift_rules as gift_rules
 from tasks.framework.evidence import EvidenceLevel
 from tasks.game_base import GameTaskBase
 from tasks.mail import ESC_MENU_MARKER_TEXTS
+from tasks.privacy import scrub_text
 from tasks.task_ui import apply_task_ui
 from tasks.ui_config import (
     GIFT_POLICY_LABELS,
@@ -60,6 +61,9 @@ GIFT_TAB_TEXTS = ("赠礼", "送礼", "礼物", "喜好")
 # 才按校准点 (0.43125, 0.225) 兜底点击。
 GIFT_PROFILE_MARKER_TEXTS = ("侧写", "默契等级")
 GIFT_TAB_WAIT_SEC = 2.5
+GIFT_PARTNER_PAGE_WAIT_SEC = 8.0
+GIFT_PARTNER_PAGE_POLL_SEC = 0.4
+GIFT_UNKNOWN_OCR_PREVIEW = 12
 GIFT_GIVE_BUTTON_TEXTS = ("赠送", "赠礼", "送礼", "确认赠送")
 GIFT_RECEIPT_TEXTS = ("好感提升", "亲密提升", "赠礼成功", "已获得")
 GIFT_DISMISS_TEXT = "点击空白区域关闭"
@@ -206,6 +210,50 @@ class PartnerGiftFlowMixin:
                 self.send_key("esc", after_sleep=ESC_SETTLE_SEC)
         self._fail_with_evidence("同谋赠礼：按 ESC 后未识别到 ESC 菜单", "gift_esc_menu_failed")
 
+    def _gift_ocr_preview(self, ocr_boxes):
+        items = []
+        for box in (ocr_boxes or ()):
+            text = scrub_text(str(getattr(box, "name", "") or "").strip())
+            if text:
+                items.append(text)
+            if len(items) >= GIFT_UNKNOWN_OCR_PREVIEW:
+                break
+        return " | ".join(items) if items else "<空>"
+
+    def _gift_wait_partner_page_ready(self, timeout=GIFT_PARTNER_PAGE_WAIT_SEC):
+        """等待 ESC「同谋」跳转后的侧写页/角色列表加载完成，避免首帧淡入时误判 unknown。"""
+        warn = getattr(self, "log_warning", None) or self.log_info
+        targets = self._gift_target_partners()
+        deadline = time.time() + max(0.5, float(timeout))
+        last_boxes = []
+        while True:
+            self._foreground_frame()
+            boxes = list(self.ocr(log=False) or [])
+            last_boxes = boxes
+            texts = [gift_rules.normalize_text(getattr(b, "name", "")) for b in boxes]
+            has_marker = any(
+                marker in text
+                for text in texts
+                for marker in (*GIFT_PROFILE_MARKER_TEXTS, *GIFT_TAB_TEXTS)
+            )
+            has_target = bool(targets) and any(
+                gift_rules.normalize_text(name) in text
+                for name in targets
+                for text in texts
+            )
+            if has_marker or has_target:
+                return True
+            partner_name, source, _ = self._gift_identify_current_partner(boxes)
+            if partner_name and source in ("both", "portrait", "ocr", "conflict"):
+                return True
+            if time.time() >= deadline:
+                warn(
+                    f"同谋赠礼：点击「同谋」后 {float(timeout):.1f}s 内未确认页面加载完成"
+                    f"（OCR 摘要：{self._gift_ocr_preview(last_boxes)}）"
+                )
+                return False
+            self._safe_sleep(GIFT_PARTNER_PAGE_POLL_SEC)
+
     def _gift_open_partner_page(self):
         self._gift_open_esc_menu()
         entry_box = None
@@ -222,7 +270,7 @@ class PartnerGiftFlowMixin:
         self.log_info(f"同谋赠礼：点击入口「{getattr(entry_box, 'name', '')}」")
         self._ensure_foreground()
         self.click(entry_box, after_sleep=ESC_SETTLE_SEC)
-        self._foreground_frame()
+        self._gift_wait_partner_page_ready()
 
     def _gift_leave_to_main_world(self):
         if not self._main_world_features():
@@ -630,7 +678,12 @@ class PartnerGiftFlowMixin:
             if source == "conflict":
                 self._fail_with_evidence(f"同谋赠礼：角色身份冲突——{reason}", "gift_identity_conflict")
             if not partner_name:
-                self.log_info(f"同谋赠礼：{reason}，跳过")
+                warn = getattr(self, "log_warning", None) or self.log_info
+                warn(
+                    f"同谋赠礼：{reason}，跳过"
+                    f"（OCR 摘要：{self._gift_ocr_preview(boxes)}）"
+                )
+                self.screenshot("gift_identity_unknown")
                 self._gift_leave_to_main_world()
                 return "未识别到角色，跳过"
             if not self._gift_open_tab():

@@ -55,6 +55,13 @@ GOAL_SCROLL_Y_RATIO = 0.55
 GOAL_SCROLL_WHEEL = -6
 GOAL_SCROLL_MAX_STEPS = 6
 GOAL_SCROLL_SETTLE_SEC = 0.8
+# 2026-12-31 实机：第 1 轮可滚出「凶手的执意」，第 2 轮重进培养目标（仍剩 180/240 精力）
+# 仅滚 1 次即因内容未变化停本。首次无变化时偏移滚动点、加大滚轮幅度并延长等待复核一次，
+# 避免偶发滚轮未生效/动画未稳被误判为「清单已到底」。
+GOAL_SCROLL_RETRY_WHEEL = -10
+GOAL_SCROLL_RETRY_Y_OFFSET = 0.04
+GOAL_SCROLL_RETRY_SETTLE_SEC = 1.2
+GOAL_SCROLL_UNCHANGED_TEXT = "清单滚动后内容不再变化"
 
 
 class LockedWaypointError(Exception):
@@ -534,17 +541,19 @@ class StaminaFlowMixin:
                     "stamina_goal_arrive_failed")
             self._safe_sleep(0.8)
 
-    def _goal_scroll_point(self):
+    def _goal_scroll_point(self, y_offset=0.0):
         size = self._goal_frame_size()
         width, height = size if size else (1920, 1080)
-        return int(width * GOAL_SCROLL_X_RATIO), int(height * GOAL_SCROLL_Y_RATIO)
+        y_ratio = max(0.2, min(0.85, GOAL_SCROLL_Y_RATIO + float(y_offset or 0.0)))
+        return int(width * GOAL_SCROLL_X_RATIO), int(height * y_ratio)
 
-    def _scroll_goal_list(self, wheel=GOAL_SCROLL_WHEEL):
+    def _scroll_goal_list(self, wheel=GOAL_SCROLL_WHEEL, y_offset=0.0,
+                          settle_sec=GOAL_SCROLL_SETTLE_SEC):
         """在培养目标资源清单区域滚轮（负数向下），让折叠在下方的可刷条目进入视野。"""
-        x, y = self._goal_scroll_point()
+        x, y = self._goal_scroll_point(y_offset=y_offset)
         self._ensure_foreground()
         self.scroll(x, y, int(wheel))
-        self._safe_sleep(GOAL_SCROLL_SETTLE_SEC)
+        self._safe_sleep(settle_sec)
 
     @staticmethod
     def _goal_overview_signature(overview):
@@ -557,13 +566,24 @@ class StaminaFlowMixin:
             for entry in entries
         )
 
+    def _goal_scroll_step_and_read(self, *, wheel=GOAL_SCROLL_WHEEL, y_offset=0.0,
+                                   settle_sec=GOAL_SCROLL_SETTLE_SEC):
+        if wheel == GOAL_SCROLL_WHEEL and not y_offset and settle_sec == GOAL_SCROLL_SETTLE_SEC:
+            self._scroll_goal_list()
+        else:
+            self._scroll_goal_list(wheel=wheel, y_offset=y_offset, settle_sec=settle_sec)
+        self._foreground_frame()
+        return self._read_goal_overview()
+
     def _find_goal_entry_by_scrolling(self, select_entry, overview, reason):
-        """当前视野选不到可刷条目时向下滚动培养目标清单继续选（有界，内容不再变化即停）。
+        """当前视野选不到可刷条目时向下滚动培养目标清单继续选（有界，二次复核仍无变化即停）。
 
         返回 ``(entry, overview, reason)``；找到时 entry 为当前滚到视野内、可直接点
         「前往」的条目。找不到时 entry=None，reason 为各滚动位置「无符合条件的可刷条目」
-        去重合并。
+        去重合并；若因连续两次滚动后清单内容仍未变化退出，会置 ``self._goal_scroll_unchanged=True``。
         """
+        self._goal_scroll_unchanged = False
+        warn = getattr(self, "log_warning", None) or self.log_info
         reasons = [reason] if reason else []
         last_overview = overview
         last_ready_overview = overview if getattr(overview, "state", "") == "ready" else None
@@ -571,15 +591,29 @@ class StaminaFlowMixin:
         self.log_info(
             f"培养目标：当前视野无可刷条目（{reason}），向下滚动清单查找（最多 {GOAL_SCROLL_MAX_STEPS} 步）")
         for _ in range(GOAL_SCROLL_MAX_STEPS):
-            self._scroll_goal_list()
-            self._foreground_frame()
-            current = self._read_goal_overview()
+            current = self._goal_scroll_step_and_read()
             if current.state == "unreadable":
                 continue
             signature = self._goal_overview_signature(current)
             if signature == last_signature:
-                self.log_info("培养目标：清单滚动后内容不再变化，停止查找")
-                break
+                warn(
+                    "培养目标：首次滚动后内容未变化，执行二次滚动复核"
+                    f"（wheel={GOAL_SCROLL_RETRY_WHEEL}, y_offset=+{GOAL_SCROLL_RETRY_Y_OFFSET:.2f}, "
+                    f"wait={GOAL_SCROLL_RETRY_SETTLE_SEC:.1f}s）"
+                )
+                current = self._goal_scroll_step_and_read(
+                    wheel=GOAL_SCROLL_RETRY_WHEEL,
+                    y_offset=GOAL_SCROLL_RETRY_Y_OFFSET,
+                    settle_sec=GOAL_SCROLL_RETRY_SETTLE_SEC,
+                )
+                if current.state == "unreadable":
+                    continue
+                signature = self._goal_overview_signature(current)
+                if signature == last_signature:
+                    self._goal_scroll_unchanged = True
+                    warn(f"培养目标：{GOAL_SCROLL_UNCHANGED_TEXT}（已二次滚动复核），停止查找")
+                    break
+                self.log_info("培养目标：二次滚动复核后清单内容已变化，继续筛选")
             last_signature = signature
             last_overview = current
             if current.state != "ready":
@@ -594,7 +628,13 @@ class StaminaFlowMixin:
             if step_reason and step_reason not in reasons:
                 reasons.append(step_reason)
         final_overview = last_ready_overview or last_overview
-        return None, final_overview, "；".join(r for r in reasons if r)
+        final_reason = "；".join(r for r in reasons if r)
+        if self._goal_scroll_unchanged:
+            final_reason = (
+                f"{final_reason}（{GOAL_SCROLL_UNCHANGED_TEXT}）"
+                if final_reason else GOAL_SCROLL_UNCHANGED_TEXT
+            )
+        return None, final_overview, final_reason
 
     def _open_goal_entry_with_skips(self, select_entry, excluded_keys, skip_state, after_open_tab=None):
         """从培养目标总览选并打开一个可用条目；未解锁传送点自动排除并回主世界重选。
@@ -605,6 +645,7 @@ class StaminaFlowMixin:
         `entry` 非 None 表示入口已打开，否则 `reason` 为停止原因，跳过次数达到
         `MAX_GOAL_SKIPS` 时为 `GOAL_SKIP_LIMIT_TEXT`。
         """
+        self._goal_scroll_unchanged = False
         while True:
             self._training_detail_open = False
             self._open_training_tab()
@@ -1172,6 +1213,7 @@ STAMINA_UI_DEFAULT_CONFIG = {
     "副本内自动战斗": True,
     "高级选项": False,
     "多副本队列": "",
+    "无目标兜底副本": training_goal.GOAL_FALLBACK_AUTO_LABEL,
     "结算直接再来一次": False,
     "未解锁自动换本": True,
 }
@@ -1192,6 +1234,7 @@ STAMINA_UI_CONFIG_DESCRIPTION = {
     "副本内自动战斗": "进本后自动战斗；关闭时仅等待副本结束（用于排查流程）",
     "高级选项": "展开多副本队列与原地续战等进阶设置",
     "多副本队列": "按顺序刷多个副本，如「实战锻炼x2;动机分析x1」，留空则只刷上方单个副本",
+    "无目标兜底副本": "选择「培养目标」且当前没有可消耗精力刷取的副本时，自动改刷此固定副本（多副本队列非空时优先按队列执行）",
     "结算直接再来一次": "领奖结算页直接点「再来一次」继续挑战（未实机校准，默认关闭）",
     "未解锁自动换本": "目标副本传送点未解锁时自动切换同分类下一座已解锁副本",
 }
@@ -1230,8 +1273,12 @@ STAMINA_UI_CONFIG_TYPE = {
     "预留精力": {"min": 0, "max": 240, "step": 10},
     "高级选项": {
         "sub_configs": {
-            True: ["多副本队列", "结算直接再来一次", "未解锁自动换本"],
+            True: ["多副本队列", "无目标兜底副本", "结算直接再来一次", "未解锁自动换本"],
         },
+    },
+    "无目标兜底副本": {
+        "type": "drop_down",
+        "options": list(training_goal.GOAL_FALLBACK_LABELS),
     },
 }
 
@@ -1276,7 +1323,7 @@ class StaminaTask(StaminaFlowMixin, GameTaskBase):
                 % self._training_dungeon_name())
 
     def _enter_goal_dungeon_from_goal_tab(self):
-        """清体力单跑：按培养目标总览选可用条目并进入副本（未解锁自动换下一个）。"""
+        """清体力单跑：按培养目标总览选可用条目并进入副本（无可用条目则按固定配置兜底）。"""
         excluded_keys = set()
         skip_state = {"count": 0}
         mult_mode = training_plan.normalize_multiplier(
@@ -1298,6 +1345,43 @@ class StaminaTask(StaminaFlowMixin, GameTaskBase):
             entry, overview, reason = self._open_goal_entry_with_skips(
                 select_entry, excluded_keys, skip_state)
             if entry is None:
+                if overview is not None and overview.state == "unreadable":
+                    self._fail_with_evidence(
+                        f"培养目标总览页无法识别：{overview.reason}",
+                        "stamina_goal_overview_unreadable")
+                fb_cfg, fb_err = training_goal.resolve_goal_fallback_config(self.config)
+                if fb_err:
+                    self._fail_with_evidence(
+                        f"培养目标兜底配置非法：{fb_err}",
+                        "stamina_selection_invalid")
+                if fb_cfg is not None:
+                    queue_items, q_err = training_plan.normalize_queue(
+                        fb_cfg.get("Training Queue"))
+                    if q_err:
+                        self._fail_with_evidence(
+                            f"培养目标兜底队列非法：{q_err}",
+                            "stamina_selection_invalid")
+                    if queue_items:
+                        fb_cat, fb_dungeon = queue_items[0].category, queue_items[0].dungeon
+                    else:
+                        fb_cat = fb_cfg["Training Category"]
+                        fb_dungeon = fb_cfg["Training Dungeon"]
+                    self.log_info(
+                        f"培养目标无可刷体力副本（{reason}），"
+                        f"改用固定配置「{fb_cat}/{fb_dungeon}」开启副本")
+                    if reason == GOAL_SKIP_LIMIT_TEXT:
+                        self._open_training_tab()
+                    self._set_active_training_target(fb_cat, fb_dungeon)
+                    self._training_goal_dynamic_target = False
+                    self._select_training_category()
+                    self._open_dungeon_entry_with_fallback()
+                    self._approach_open_prompt()
+                    self._press_open_prompt()
+                    self._enter_dungeon()
+                    self.log_info(
+                        "已进入历练副本「%s」（培养目标无可用副本，按固定配置开启；战斗/回主世界请用一条龙）"
+                        % self._training_dungeon_name())
+                    return
                 if overview is not None and overview.state in ("empty", "completed"):
                     self.log_info(f"培养目标：{overview.reason}，跳过开启副本")
                     return
